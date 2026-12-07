@@ -6,6 +6,8 @@
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use crate::config::Region;
+
 /// Cloneable handle to the shared state (a reference-counted mutex).
 #[derive(Clone)]
 pub struct Shared {
@@ -30,6 +32,8 @@ pub enum Command {
     ShowHide,
     SelectArea,
     TranslateNow,
+    /// Одноразовый перевод произвольной области экрана (версия 0.83).
+    SnipTranslate,
     ToggleOverlay,
     PauseResume,
     Quit,
@@ -42,6 +46,7 @@ impl Command {
             "toggle" | "show-hide" => Some(Command::ShowHide),
             "select-area" => Some(Command::SelectArea),
             "translate-now" => Some(Command::TranslateNow),
+            "snip-translate" => Some(Command::SnipTranslate),
             "overlay" => Some(Command::ToggleOverlay),
             "pause" => Some(Command::PauseResume),
             "quit" => Some(Command::Quit),
@@ -55,6 +60,7 @@ impl Command {
             Command::ShowHide => "toggle",
             Command::SelectArea => "select-area",
             Command::TranslateNow => "translate-now",
+            Command::SnipTranslate => "snip-translate",
             Command::ToggleOverlay => "overlay",
             Command::PauseResume => "pause",
             Command::Quit => "quit",
@@ -183,6 +189,15 @@ pub struct State {
     pub paused: bool,
     /// Одноразовый запрос на повторный выбор монитора / окна в портале.
     pub reselect_source: bool,
+    /// Режим одноразового выделения области для перевода (лёгкое затемнение
+    /// экрана, версия 0.83). В отличие от обычного выбора, область не
+    /// сохраняется в [`Config::region`] и не включает постоянный мониторинг.
+    pub one_shot_translate: bool,
+    /// Одноразовый запрос OCR/перевода указанного прямоугольника (физические
+    /// пиксели потока). Его забирает capture-поток и отправляет кадр в OCR.
+    pub one_shot_region: Option<Region>,
+    /// Одноразовый запрос вывода окна перевода на передний план.
+    pub translation_focus: bool,
     /// Актуальный экранный прямоугольник главного окна MST (физические
     /// пиксели рабочего стола, `[x, y, w, h]`), пока оно видимо. OCR-воркер
     /// закрашивает его в кадре, чтобы не распознавать собственный интерфейс.
@@ -254,6 +269,9 @@ impl Default for State {
             // и окно ручного перевода работают и в этом режиме.
             paused: true,
             reselect_source: false,
+            one_shot_translate: false,
+            one_shot_region: None,
+            translation_focus: false,
             main_window_rect: None,
             translation_window_rect: None,
             manual_window_rect: None,
@@ -381,6 +399,44 @@ impl Shared {
             }
             self.reselect.notified().await;
         }
+    }
+
+    /// Включить режим одноразового выделения области для перевода.
+    pub fn start_one_shot_select(&self) {
+        self.lock().one_shot_translate = true;
+    }
+
+    /// Активен ли режим одноразового выделения области.
+    pub fn is_one_shot_select(&self) -> bool {
+        self.lock().one_shot_translate
+    }
+
+    /// Сбросить режим одноразового выделения (после выбора или отмены).
+    pub fn clear_one_shot_select(&self) {
+        self.lock().one_shot_translate = false;
+    }
+
+    /// Поставить одноразовый запрос OCR/перевода прямоугольника.
+    ///
+    /// Состояние `paused` намеренно не меняется: разовый перевод не включает
+    /// постоянное фоновое считывание и не снимает приложение с паузы.
+    pub fn request_one_shot_region(&self, region: Region) {
+        self.lock().one_shot_region = Some(region);
+    }
+
+    /// Забрать одноразовый запрос области (ровно один раз).
+    pub fn take_one_shot_region(&self) -> Option<Region> {
+        self.lock().one_shot_region.take()
+    }
+
+    /// Попросить вывести окно перевода на передний план.
+    pub fn request_translation_focus(&self) {
+        self.lock().translation_focus = true;
+    }
+
+    /// Забрать запрос фокуса окна перевода (одноразовый).
+    pub fn take_translation_focus(&self) -> bool {
+        std::mem::take(&mut self.lock().translation_focus)
     }
 
     /// Publish a finished OCR result.
@@ -627,6 +683,7 @@ mod tests {
             Command::ShowHide,
             Command::SelectArea,
             Command::TranslateNow,
+            Command::SnipTranslate,
             Command::ToggleOverlay,
             Command::PauseResume,
             Command::Quit,
@@ -634,6 +691,63 @@ mod tests {
             assert_eq!(Command::parse(cmd.as_str()), Some(cmd));
         }
         assert_eq!(Command::parse("nonsense"), None);
+    }
+
+    /// IPC/CLI-команда разового перевода области: `--snip-translate` →
+    /// `snip-translate` и обратно (версия 0.83).
+    #[test]
+    fn snip_translate_command_roundtrips() {
+        assert_eq!(
+            Command::parse("snip-translate"),
+            Some(Command::SnipTranslate)
+        );
+        assert_eq!(
+            Command::parse("  snip-translate\n"),
+            Some(Command::SnipTranslate)
+        );
+        assert_eq!(Command::SnipTranslate.as_str(), "snip-translate");
+    }
+
+    /// Одноразовый запрос области забирается ровно один раз и не снимает
+    /// приложение с паузы (постоянное считывание не включается).
+    #[test]
+    fn one_shot_region_is_one_shot_and_keeps_paused() {
+        let shared = Shared::new();
+        assert!(shared.is_paused(), "перевод должен стартовать на паузе");
+        assert_eq!(shared.take_one_shot_region(), None);
+
+        let region = Region {
+            x: 10,
+            y: 20,
+            w: 300,
+            h: 120,
+        };
+        shared.request_one_shot_region(region);
+        assert!(shared.is_paused(), "запрос области не должен снимать паузу");
+        assert_eq!(shared.take_one_shot_region(), Some(region));
+        assert_eq!(shared.take_one_shot_region(), None);
+        assert!(shared.is_paused());
+    }
+
+    /// Режим выделения для разового перевода ставится и сбрасывается.
+    #[test]
+    fn one_shot_select_mode_toggles() {
+        let shared = Shared::new();
+        assert!(!shared.is_one_shot_select());
+        shared.start_one_shot_select();
+        assert!(shared.is_one_shot_select());
+        shared.clear_one_shot_select();
+        assert!(!shared.is_one_shot_select());
+    }
+
+    /// Запрос фокуса окна перевода одноразовый.
+    #[test]
+    fn translation_focus_request_is_one_shot() {
+        let shared = Shared::new();
+        assert!(!shared.take_translation_focus());
+        shared.request_translation_focus();
+        assert!(shared.take_translation_focus());
+        assert!(!shared.take_translation_focus());
     }
 
     /// Кнопка «Повторить» ставит одноразовый флаг для OCR-воркера.

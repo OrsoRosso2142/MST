@@ -88,7 +88,10 @@ fn main() -> anyhow::Result<()> {
     let store = Arc::new(config::Store::load());
     let cfg = store.snapshot();
     let force_selection = matches!(requested, Some(shared::Command::SelectArea));
-    let need_selection = cfg.region.is_none() || force_selection;
+    // `--snip-translate` — одноразовый перевод произвольной области (0.83):
+    // при холодном старте сразу открываем режим выделения с затемнением.
+    let snip_requested = matches!(requested, Some(shared::Command::SnipTranslate));
+    let need_selection = cfg.region.is_none() || force_selection || snip_requested;
     tracing::info!(
         config = %store.path().display(),
         has_restore_token = cfg.restore_token.is_some(),
@@ -103,6 +106,9 @@ fn main() -> anyhow::Result<()> {
         Mode::Running
     });
     shared.lock().always_on_top = cfg.ui.always_on_top;
+    if snip_requested {
+        shared.start_one_shot_select();
+    }
     let overlay_enabled = matches!(requested, Some(shared::Command::ToggleOverlay))
         || std::env::var("MST_OVERLAY").ok().as_deref() == Some("1");
     if overlay_enabled {
@@ -127,16 +133,20 @@ fn main() -> anyhow::Result<()> {
     // OCR worker (downloads the PP-OCRv4 models on first run).
     let (ocr_tx, ocr_rx) =
         std::sync::mpsc::sync_channel::<std::sync::Arc<image::RgbaImage>>(2);
+    // Отдельная очередь кадров разового перевода области (версия 0.83).
+    let (snip_tx, snip_rx) =
+        std::sync::mpsc::sync_channel::<std::sync::Arc<image::RgbaImage>>(2);
     ocr::spawn(
         shared.clone(),
         store.clone(),
         secrets.clone(),
         ocr_rx,
+        snip_rx,
         job_tx.clone(),
     );
 
     // Kick off the portal + GStreamer capture stack on its own thread.
-    capture::start(shared.clone(), store.clone(), ocr_tx);
+    capture::start(shared.clone(), store.clone(), ocr_tx, snip_tx);
 
     // Автозапуск настраивается только явно (`--install-autostart` или
     // переключатель в настройках) — сам при старте он больше не включается.

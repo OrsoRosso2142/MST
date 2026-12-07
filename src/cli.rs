@@ -9,6 +9,10 @@ pub fn parse_command() -> Option<Command> {
             "--toggle" | "-t" => return Some(Command::ShowHide),
             "--select-area" => return Some(Command::SelectArea),
             "--translate-once" | "--translate-now" => return Some(Command::TranslateNow),
+            // Одноразовый перевод произвольной области экрана (версия 0.83):
+            // этот флаг удобно повесить на системную горячую клавишу
+            // GNOME / KDE / Wayland.
+            "--snip-translate" => return Some(Command::SnipTranslate),
             "--overlay" => return Some(Command::ToggleOverlay),
             "--pause" => return Some(Command::PauseResume),
             "--quit" => return Some(Command::Quit),

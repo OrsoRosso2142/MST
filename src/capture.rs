@@ -51,7 +51,16 @@ enum PullOutcome {
 }
 
 /// Spawn the whole capture stack on a dedicated thread and return immediately.
-pub fn start(shared: Shared, store: Arc<Store>, frame_tx: FrameSender) {
+///
+/// `one_shot_tx` receives frames cropped to a one-shot region requested through
+/// [`Shared::request_one_shot_region`] (snip-and-translate, version 0.83). Such
+/// frames are recognised even while capture → OCR is paused.
+pub fn start(
+    shared: Shared,
+    store: Arc<Store>,
+    frame_tx: FrameSender,
+    one_shot_tx: crate::ocr::OneShotFrameSender,
+) {
     std::thread::Builder::new()
         .name("capture-runner".to_owned())
         .spawn(move || {
@@ -87,8 +96,14 @@ pub fn start(shared: Shared, store: Arc<Store>, frame_tx: FrameSender) {
                                 shared.set_status("Захват активен (capturing)");
                             }
                             let bus = pipeline.bus();
-                            let outcome =
-                                pull_loop(&appsink, bus.as_ref(), &shared, &store, &frame_tx);
+                            let outcome = pull_loop(
+                                &appsink,
+                                bus.as_ref(),
+                                &shared,
+                                &store,
+                                &frame_tx,
+                                &one_shot_tx,
+                            );
                             // Tear the pipeline and the PipeWire fd down before
                             // re-running the portal handshake. Dropping the fd
                             // also closes the current portal session.
@@ -412,6 +427,7 @@ fn pull_loop(
     shared: &Shared,
     store: &Store,
     frame_tx: &FrameSender,
+    one_shot_tx: &crate::ocr::OneShotFrameSender,
 ) -> PullOutcome {
     let mut fps = crate::shared::FpsMeter::new();
     let mut last_log = std::time::Instant::now();
@@ -438,6 +454,16 @@ fn pull_loop(
         };
 
         let region = store.snapshot().region;
+        // Разовый перевод произвольной области (версия 0.83): вырезаем
+        // запрошенный прямоугольник из того же кадра и отправляем его в
+        // OCR-воркер отдельной очередью. Сохранённый `region` не меняется, а
+        // пауза не снимается — постоянное считывание не включается.
+        if let Some(requested) = shared.take_one_shot_region()
+            && let Some((_, shot)) = sample_to_region(&sample, Some(requested))
+            && one_shot_tx.try_send(Arc::new(shot)).is_err()
+        {
+            tracing::warn!("очередь разового перевода области переполнена — кадр пропущен");
+        }
         let Some((img, rgba)) = sample_to_region(&sample, region) else {
             continue;
         };

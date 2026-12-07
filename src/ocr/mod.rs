@@ -60,6 +60,14 @@ fn ort_env() -> Result<&'static ort::environment::Environment> {
 pub type FrameSender = SyncSender<Arc<RgbaImage>>;
 pub type FrameReceiver = Receiver<Arc<RgbaImage>>;
 
+/// Очередь кадров разового перевода области (версия 0.83).
+///
+/// Capture-поток вырезает ровно запрошенный пользователем прямоугольник и
+/// отправляет его сюда; OCR-воркер распознаёт кадр даже на паузе, не включая
+/// постоянное фоновое считывание.
+pub type OneShotFrameSender = SyncSender<Arc<RgbaImage>>;
+pub type OneShotFrameReceiver = Receiver<Arc<RgbaImage>>;
+
 /// Tunable OCR parameters.
 #[derive(Clone, Copy)]
 pub struct Settings {
@@ -462,11 +470,12 @@ pub fn spawn(
     store: Arc<crate::config::Store>,
     secrets: Arc<crate::secrets::Secrets>,
     rx: FrameReceiver,
+    one_shot_rx: OneShotFrameReceiver,
     job_tx: crate::translate::worker::JobSender,
 ) {
     std::thread::Builder::new()
         .name("ocr".to_owned())
-        .spawn(move || run_worker(shared, store, secrets, rx, job_tx))
+        .spawn(move || run_worker(shared, store, secrets, rx, one_shot_rx, job_tx))
         .expect("failed to spawn ocr thread");
 }
 
@@ -475,6 +484,7 @@ fn run_worker(
     store: Arc<crate::config::Store>,
     secrets: Arc<crate::secrets::Secrets>,
     rx: FrameReceiver,
+    one_shot_rx: OneShotFrameReceiver,
     job_tx: crate::translate::worker::JobSender,
 ) {
     use crate::config::TranslationMode;
@@ -550,6 +560,13 @@ fn run_worker(
                 tracing::warn!(retry_in = ?backoff, "инициализация OCR повторится позже");
                 backoff = grow_backoff(backoff);
             }
+        }
+
+        // Разовый перевод произвольной области (версия 0.83): кадр приходит из
+        // capture-потока отдельной очередью и обрабатывается независимо от
+        // паузы и выбранного режима перевода. Постоянный `region` не меняется.
+        while let Ok(frame) = one_shot_rx.try_recv() {
+            recognize_one_shot(engine.as_mut(), &shared, &job_tx, &frame);
         }
 
         // Ограничитель частоты: отложенный текст уходит на перевод сразу, как
@@ -875,10 +892,83 @@ fn mask_mst_windows(
     masked
 }
 
+/// Распознать кадр разового перевода области и сразу отправить его на перевод.
+///
+/// Вызывается OCR-воркером для кадров из [`OneShotFrameReceiver`] **до** любых
+/// проверок паузы и режима перевода: пользователь явно попросил перевести
+/// именно этот прямоугольник. Сохранённая область (`region`) и состояние
+/// `paused` не меняются, поэтому после разового перевода постоянный мониторинг
+/// не включается.
+fn recognize_one_shot(
+    engine: Option<&mut OcrEngine>,
+    shared: &Shared,
+    job_tx: &crate::translate::worker::JobSender,
+    frame: &RgbaImage,
+) {
+    let Some(engine) = engine else {
+        shared.set_ocr_status(
+            "разовый перевод области: модели OCR ещё загружаются — повторите запрос",
+        );
+        return;
+    };
+    let started = Instant::now();
+    match engine.recognize(frame) {
+        Ok((lines, paragraphs)) => {
+            let joined: String = paragraphs
+                .iter()
+                .map(|p| p.text.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let preview: String = joined.chars().take(240).collect();
+            tracing::info!(
+                ms = started.elapsed().as_millis() as u64,
+                lines = lines.len(),
+                paragraphs = paragraphs.len(),
+                text = %preview,
+                "OCR result (snip-and-translate)"
+            );
+            shared.set_ocr_status(format!(
+                "разовый перевод области: распознано за {:.0} мс · строк: {} · абзацев: {}",
+                started.elapsed().as_millis(),
+                lines.len(),
+                paragraphs.len()
+            ));
+            let mut blocks: Vec<crate::shared::OverlayItem> = paragraphs
+                .iter()
+                .map(|p| crate::shared::OverlayItem {
+                    rect: p.rect,
+                    text: p.text.clone(),
+                    source: p.text.clone(),
+                })
+                .collect();
+            blocks.sort_by_key(|b| std::cmp::Reverse(b.rect[2] as i64 * b.rect[3] as i64));
+            blocks.truncate(10);
+            shared.set_ocr_result(lines, paragraphs);
+            if joined.trim().is_empty() {
+                shared.set_translation_status("разовый перевод области: текст не распознан");
+                return;
+            }
+            shared.set_translation_status("разовый перевод области: перевод…");
+            let _ = job_tx.send(crate::translate::worker::Job::Translate(
+                crate::translate::worker::Payload {
+                    text: joined,
+                    blocks,
+                },
+            ));
+        }
+        Err(e) => {
+            tracing::warn!("разовый OCR области не удался: {e:#}");
+            shared.set_ocr_status(format!("разовый OCR области: ошибка: {e:#}"));
+        }
+    }
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use image::Rgba;
+
 
     fn solid(w: u32, h: u32, luma: u8) -> RgbaImage {
         RgbaImage::from_pixel(w, h, Rgba([luma, luma, luma, 255]))

@@ -90,6 +90,11 @@ pub fn show(ctx: &egui::Context, shared: Shared, store: Arc<Store>) {
 /// Содержимое окна перевода.
 fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>) {
     let ctx = ui.ctx().clone();
+    // Разовый перевод области (0.83): окно перевода создано/показано —
+    // выводим его на передний план, чтобы результат сразу был виден.
+    if shared.take_translation_focus() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
     let cfg = store.snapshot();
     let opacity = clamp_opacity(cfg.ui.translation_window_opacity);
     let close_requested = ctx.input(|i| i.viewport().close_requested());

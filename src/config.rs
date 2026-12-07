@@ -311,6 +311,83 @@ pub fn same_language(a: &str, b: &str) -> bool {
         && a.eq_ignore_ascii_case(b)
 }
 
+/// Горячие клавиши действий MST.
+///
+/// Строки хранят комбинацию в человекочитаемом виде (`"Alt+Q"`). XDG-портал
+/// глобальных клавиш назначает реальные комбинации в системном диалоге, но
+/// эти значения используются для локального перехвата в окне MST и как
+/// подписи по умолчанию в настройках (версия 0.83). Все поля имеют
+/// `#[serde(default)]`: старый конфиг без блока `hotkeys` загружается с
+/// безопасными комбинациями по умолчанию.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HotkeysConfig {
+    /// Показать / скрыть главное окно.
+    pub show_hide: String,
+    /// Выбрать постоянную область перевода.
+    pub select_area: String,
+    /// Немедленно перевести сохранённую область.
+    pub translate_now: String,
+    /// Одноразовый перевод произвольной области экрана (версия 0.83).
+    pub snip_translate: String,
+}
+
+impl Default for HotkeysConfig {
+    fn default() -> Self {
+        Self {
+            show_hide: "Ctrl+Alt+M".to_string(),
+            select_area: "Ctrl+Alt+S".to_string(),
+            translate_now: "Ctrl+Alt+T".to_string(),
+            // Свободная комбинация, не совпадающая с остальными действиями
+            // MST и с системным переключением раскладки.
+            snip_translate: "Alt+Q".to_string(),
+        }
+    }
+}
+
+/// Разобранная комбинация горячей клавиши: модификаторы и имя клавиши.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotkeyBinding {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    /// Имя клавиши в нотации egui (`"Q"`, `"X"`, `"F1"`, …).
+    pub key: String,
+}
+
+/// Разобрать комбинацию вида `"Ctrl+Shift+X"` / `"Alt+Q"`.
+///
+/// Регистр не важен, пробелы вокруг частей игнорируются. `None` возвращается
+/// для пустой строки и строки из одних модификаторов — такую комбинацию
+/// невозможно перехватить.
+pub fn parse_hotkey(combo: &str) -> Option<HotkeyBinding> {
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    let mut key = String::new();
+    for part in combo.split('+') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => ctrl = true,
+            "alt" => alt = true,
+            "shift" => shift = true,
+            _ => key = part.to_string(),
+        }
+    }
+    if key.is_empty() {
+        return None;
+    }
+    Some(HotkeyBinding {
+        ctrl,
+        alt,
+        shift,
+        key,
+    })
+}
+
 /// Serialized application configuration.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -335,6 +412,8 @@ pub struct Config {
     pub ocr: OcrConfig,
     /// Window / overlay / operating-mode settings.
     pub ui: UiConfig,
+    /// Горячие клавиши действий (версия 0.83).
+    pub hotkeys: HotkeysConfig,
 }
 
 /// Thread-safe, file-backed configuration handle.
@@ -634,6 +713,7 @@ mod tests {
             proxy: ProxyConfig::default(),
             ocr: OcrConfig::default(),
             ui: UiConfig::default(),
+            hotkeys: HotkeysConfig::default(),
         };
         let json = serde_json::to_string(&cfg).unwrap();
         let back: Config = serde_json::from_str(&json).unwrap();
@@ -986,7 +1066,51 @@ mod tests {
     }
 
 
-    /// 0.81 → 0.82: config.json и secrets.json копируются из старого каталога
+    /// Старый конфиг без блока `hotkeys` подхватывает комбинации по умолчанию
+    /// (`#[serde(default)]`), новая — «Alt+Q» для разового перевода области.
+    #[test]
+    fn old_config_without_hotkeys_uses_defaults() {
+        let cfg: Config = serde_json::from_str(r#"{"restore_token":"keep-me"}"#).unwrap();
+        assert_eq!(cfg.restore_token.as_deref(), Some("keep-me"));
+        assert_eq!(cfg.hotkeys, HotkeysConfig::default());
+        assert_eq!(cfg.hotkeys.snip_translate, "Alt+Q");
+        // Комбинация разового перевода не конфликтует с остальными действиями.
+        let snip = parse_hotkey(&cfg.hotkeys.snip_translate).expect("Alt+Q разбирается");
+        for combo in [
+            &cfg.hotkeys.show_hide,
+            &cfg.hotkeys.select_area,
+            &cfg.hotkeys.translate_now,
+        ] {
+            assert_ne!(parse_hotkey(combo), Some(snip.clone()));
+        }
+    }
+
+    /// Блок горячих клавиш сохраняется и читается без потерь (версия 0.83).
+    #[test]
+    fn hotkeys_roundtrip() {
+        let mut cfg = Config::default();
+        cfg.hotkeys.snip_translate = "Ctrl+Shift+X".to_string();
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.hotkeys.snip_translate, "Ctrl+Shift+X");
+        assert_eq!(back.hotkeys, cfg.hotkeys);
+    }
+
+    /// Разбор комбинации: модификаторы и клавиша, регистр и пробелы не важны.
+    #[test]
+    fn parse_hotkey_reads_modifiers_and_key() {
+        let alt_q = parse_hotkey(" alt + q ").expect("комбинация");
+        assert!(alt_q.alt && !alt_q.ctrl && !alt_q.shift);
+        assert_eq!(alt_q.key, "q");
+
+        let ctrl_shift_x = parse_hotkey("Ctrl+Shift+X").expect("комбинация");
+        assert!(ctrl_shift_x.ctrl && ctrl_shift_x.shift && !ctrl_shift_x.alt);
+        assert_eq!(ctrl_shift_x.key, "X");
+
+        assert_eq!(parse_hotkey(""), None);
+        assert_eq!(parse_hotkey("Ctrl+Alt"), None);
+    }
+
     /// screen-translator в новый mst; secrets.json получает права 0600.
     #[cfg(unix)]
     #[test]

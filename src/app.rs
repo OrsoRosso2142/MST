@@ -45,12 +45,12 @@ pub const WINDOW_SIZE: (f32, f32) = (744.0, 520.0);
 pub const MIN_WINDOW_SIZE: (f32, f32) = (528.0, 400.0);
 
 /// Версия программы, отображаемая в заголовке окна и статус-баре.
-pub const VERSION_LABEL: &str = "0.82";
+pub const VERSION_LABEL: &str = "0.83";
 
 /// Отступ версии в статус-баре от треугольного ресайз-грипа (точки).
 ///
 /// Грип занимает правые [`theme::RESIZE_GRIP`] px, ещё 19 px — чёткий зазор,
-/// чтобы надпись `ver. 0.82` не упиралась в уголок окна (версия 0.82).
+/// чтобы надпись `ver. 0.83` не упиралась в уголок окна (версия 0.83).
 pub const STATUS_VERSION_GAP: f32 = 19.0;
 
 /// Родительская директория файла для кнопки «Открыть папку» в «О программе».
@@ -202,8 +202,9 @@ impl TranslatorApp {
                 self.visible = !self.visible;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(self.visible));
             }
-            Command::SelectArea => self.enter_selector(ctx),
+            Command::SelectArea => self.enter_selector(ctx, false),
             Command::TranslateNow => self.translate_now(),
+            Command::SnipTranslate => self.start_snip_translate(ctx),
             Command::ToggleOverlay => {
                 let next = !self.shared.lock().overlay_enabled;
                 self.shared.set_overlay_enabled(next);
@@ -288,6 +289,37 @@ impl TranslatorApp {
         }
     }
 
+    /// Сохранить блок горячих клавиш (версия 0.83).
+    fn save_hotkeys(&self, f: impl FnOnce(&mut config::HotkeysConfig)) {
+        if let Err(e) = self.store.update(|c| f(&mut c.hotkeys)) {
+            tracing::warn!("не удалось сохранить горячие клавиши: {e:#}");
+        }
+    }
+
+    /// Строка редактирования одной горячей клавиши.
+    fn hotkey_row(
+        &self,
+        ui: &mut egui::Ui,
+        label: &str,
+        value: &str,
+        hint: &str,
+        set: impl FnOnce(&mut config::HotkeysConfig, String),
+    ) {
+        ui.horizontal(|ui| {
+            ui.label(label);
+            let mut combo = value.to_string();
+            let response = theme::text_edit(ui, &mut combo, 130.0, false, hint);
+            let valid_now = config::parse_hotkey(&combo).is_some();
+            if response.changed() && valid_now {
+                let new_value = combo.clone();
+                self.save_hotkeys(|c| set(c, new_value));
+            }
+            if !valid_now {
+                ui.colored_label(theme::ERROR_TEXT, "не распознано");
+            }
+        });
+    }
+
     fn save_translate(&self, f: impl FnOnce(&mut TranslateConfig)) {
         if let Err(e) = self.store.update(|c| f(&mut c.translate)) {
             tracing::warn!("не удалось сохранить настройки перевода: {e:#}");
@@ -328,7 +360,7 @@ impl TranslatorApp {
             tracing::warn!("не удалось сбросить регион: {e:#}");
         }
         tracing::info!("сохранённый регион и restore_token очищены");
-        self.enter_selector(ctx);
+        self.enter_selector(ctx, false);
     }
 
     /// Попросить системный портал заново выбрать монитор / окно.
@@ -374,10 +406,18 @@ impl TranslatorApp {
     }
 
     /// Switch the window into the full-screen selection overlay.
-    fn enter_selector(&mut self, ctx: &egui::Context) {
+    ///
+    /// `one_shot` включает режим разового перевода области (версия 0.83):
+    /// экран затемняется слабее, внутри рамки затемнение снимается, а
+    /// выбранная область не сохраняется в конфиг — она сразу уходит на OCR.
+    fn enter_selector(&mut self, ctx: &egui::Context, one_shot: bool) {
         self.settings_open = false;
         self.drag_start = None;
         self.drag_end = None;
+        {
+            let mut s = self.shared.lock();
+            s.one_shot_translate = one_shot;
+        }
         self.shared.set_mode(Mode::Selecting);
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
@@ -386,6 +426,14 @@ impl TranslatorApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
             egui::WindowLevel::AlwaysOnTop,
         ));
+    }
+
+    /// Запустить режим разового перевода области (кнопка / горячая клавиша /
+    /// команда `--snip-translate`, версия 0.83).
+    fn start_snip_translate(&mut self, ctx: &egui::Context) {
+        self.shared
+            .set_status("Выделите область для разового перевода (Esc — отмена)");
+        self.enter_selector(ctx, true);
     }
 
     /// Switch the window back to the compact running view.
@@ -428,12 +476,8 @@ impl TranslatorApp {
         // The root Ui spans the whole window with no margin, so its `max_rect`
         // is exactly the full-screen overlay area (in points).
         let screen = ui.max_rect();
+        let one_shot = self.shared.is_one_shot_select();
         let painter = ui.painter().clone();
-        painter.rect_filled(
-            screen,
-            egui::CornerRadius::ZERO,
-            egui::Color32::from_black_alpha(150),
-        );
 
         let (pressed, down, released) = ctx.input(|i| {
             (
@@ -456,6 +500,42 @@ impl TranslatorApp {
             (Some(a), Some(b)) => Some(egui::Rect::from_two_pos(a, b)),
             _ => None,
         };
+        // Разовый перевод области (0.83): экран затемняется лишь слегка, а
+        // внутри выделяемой рамки затемнение полностью убирается — область
+        // остаётся светлой и чёткой. Обычный выбор области затемняется сильнее.
+        let dim = if one_shot {
+            egui::Color32::from_black_alpha(95)
+        } else {
+            egui::Color32::from_black_alpha(150)
+        };
+        match (one_shot, rect) {
+            (true, Some(r)) => {
+                let r = r.intersect(screen);
+                for area in [
+                    egui::Rect::from_min_max(screen.left_top(), egui::pos2(screen.right(), r.top())),
+                    egui::Rect::from_min_max(
+                        egui::pos2(screen.left(), r.bottom()),
+                        screen.right_bottom(),
+                    ),
+                    egui::Rect::from_min_max(
+                        egui::pos2(screen.left(), r.top()),
+                        egui::pos2(r.left(), r.bottom()),
+                    ),
+                    egui::Rect::from_min_max(
+                        egui::pos2(r.right(), r.top()),
+                        egui::pos2(screen.right(), r.bottom()),
+                    ),
+                ] {
+                    if area.width() > 0.0 && area.height() > 0.0 {
+                        painter.rect_filled(area, egui::CornerRadius::ZERO, dim);
+                    }
+                }
+            }
+            _ => {
+                painter.rect_filled(screen, egui::CornerRadius::ZERO, dim);
+            }
+        }
+
         if let Some(r) = rect {
             let stroke = egui::Stroke::new(2.0, egui::Color32::from_rgb(90, 220, 130));
             for (p1, p2) in [
@@ -479,10 +559,12 @@ impl TranslatorApp {
             let s = self.shared.lock();
             (s.stream_size.is_some(), s.status.clone())
         };
-        let hint = if stream_ready {
-            "Протяните мышью рамку — область перевода. Esc — отмена."
-        } else {
+        let hint = if !stream_ready {
             "Получение потока: выберите монитор в системном диалоге портала…"
+        } else if one_shot {
+            "Выделите область для разового перевода (Esc — отмена)"
+        } else {
+            "Протяните мышью рамку — область перевода. Esc — отмена."
         };
         painter.text(
             egui::pos2(screen.center().x, screen.top() + 40.0),
@@ -502,6 +584,15 @@ impl TranslatorApp {
             );
         }
 
+        // Esc или правая кнопка мыши отменяют выделение: затемнение
+        // закрывается, состояние программы не меняется.
+        let cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            || ctx.input(|i| i.pointer.secondary_pressed());
+        if cancel {
+            self.cancel_selector(ctx);
+            return;
+        }
+
         if released {
             let stream = self.shared.lock().stream_size;
             if let (Some(r), Some(stream)) = (rect, stream)
@@ -519,6 +610,20 @@ impl TranslatorApp {
                         r.height(),
                     ),
                 );
+                if one_shot {
+                    // Сохранённый `region` не меняется, пауза не снимается:
+                    // отправляем ровно эту временную область на OCR/перевод и
+                    // открываем окно перевода, чтобы результат был сразу виден.
+                    self.shared.request_one_shot_region(region);
+                    self.shared.set_status("Разовый перевод области: распознавание…");
+                    self.shared.clear_one_shot_select();
+                    self.reveal_translation_window(ctx);
+                    tracing::info!(?region, "one-shot region selected");
+                    self.drag_start = None;
+                    self.drag_end = None;
+                    self.enter_running(ctx);
+                    return;
+                }
                 if let Err(e) = self.store.update(|c| {
                     c.region = Some(region);
                     c.stream_size = Some(stream);
@@ -532,10 +637,29 @@ impl TranslatorApp {
             self.drag_start = None;
             self.drag_end = None;
         }
+    }
 
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.enter_running(ctx);
+    /// Отменить выделение области и вернуться в обычное окно.
+    fn cancel_selector(&mut self, ctx: &egui::Context) {
+        let was_one_shot = self.shared.is_one_shot_select();
+        self.shared.clear_one_shot_select();
+        self.drag_start = None;
+        self.drag_end = None;
+        if was_one_shot {
+            self.shared.set_status("Разовый перевод области отменён");
         }
+        self.enter_running(ctx);
+    }
+
+    /// Открыть окно перевода (если закрыто) и вывести его на передний план.
+    fn reveal_translation_window(&self, ctx: &egui::Context) {
+        self.save_ui(|c| c.translation_window = true);
+        self.shared.request_translation_focus();
+        ctx.send_viewport_cmd_to(
+            crate::translation_window::viewport_id(),
+            egui::ViewportCommand::Focus,
+        );
+        ctx.request_repaint();
     }
 /// Draw the compact running window in the classic Windows 2000 style.
     fn draw_running(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -815,7 +939,11 @@ impl TranslatorApp {
             egui::MenuBar::new().ui(ui, |ui| {
                 let _ = ui.menu_button("Файл", |ui| {
                     if theme::menu_item(ui, "Выбрать область экрана", true) {
-                        self.enter_selector(ctx);
+                        self.enter_selector(ctx, false);
+                        theme::close_menu(ui);
+                    }
+                    if theme::menu_item(ui, "Перевести область…", true) {
+                        self.start_snip_translate(ctx);
                         theme::close_menu(ui);
                     }
                     if theme::menu_item(ui, "Сменить монитор / окно…", true) {
@@ -1062,7 +1190,16 @@ impl TranslatorApp {
             )
             .clicked()
             {
-                self.enter_selector(ui.ctx());
+                self.enter_selector(ui.ctx(), false);
+            }
+            if theme::tooltip(
+                theme::button(ui, "Перевести область…"),
+                "Выделить любую область экрана с лёгким затемнением для разового \
+                 перевода без включения постоянного мониторинга",
+            )
+            .clicked()
+            {
+                self.start_snip_translate(ui.ctx());
             }
             if theme::tooltip(
                 theme::button(ui, "Перевести сейчас"),
@@ -1484,8 +1621,8 @@ impl TranslatorApp {
         // Правый нижний угол: круглый индикатор состояния программы + версия,
         // слева от треугольного ресайз-грипа (вместо счётчика FPS).
         let program_active = !paused && !has_error;
-        // Чёткий отступ 19 px от ресайз-грипа: надпись `ver. 0.82` не
-        // упирается в уголок окна (версия 0.82).
+        // Чёткий отступ 19 px от ресайз-грипа: надпись `ver. 0.83` не
+        // упирается в уголок окна (версия 0.83).
         let right_x = rect.right() - theme::RESIZE_GRIP - STATUS_VERSION_GAP;
         let version_text = format!("ver. {VERSION_LABEL}");
         let galley = painter.layout_no_wrap(
@@ -1542,7 +1679,7 @@ impl TranslatorApp {
                         SettingsTab::OcrTranslate => self.settings_ocr_translate(ui, cfg),
                         SettingsTab::Capture => self.settings_capture(ui, ctx, cfg),
                         SettingsTab::Window => self.settings_appearance(ui, ctx, cfg),
-                        SettingsTab::System => self.settings_system(ui, ctx),
+                        SettingsTab::System => self.settings_system(ui, ctx, cfg),
                     }
                 });
             },
@@ -1984,7 +2121,7 @@ impl TranslatorApp {
                 )
                 .clicked()
                 {
-                    self.enter_selector(ctx);
+                    self.enter_selector(ctx, false);
                 }
                 if theme::tooltip(
                     theme::button(ui, "Сбросить регион / токен"),
@@ -2165,7 +2302,7 @@ impl TranslatorApp {
     }
 
     /// Вкладка «Система»: автозапуск, горячие клавиши, путь конфигурации.
-    fn settings_system(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn settings_system(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, cfg: &Config) {
         theme::group_box(ui, "Автозапуск", |ui| {
             let mut installed = crate::autostart::is_installed();
             if theme::tooltip(
@@ -2191,11 +2328,45 @@ impl TranslatorApp {
         });
 
         theme::group_box(ui, "Горячие клавиши", |ui| {
-            ui.label("Комбинации назначаются в системном диалоге портала (XDG Global Shortcuts):");
-            ui.label("• MST — показать/скрыть окно");
-            ui.label("• MST — выбрать область");
-            ui.label("• MST — перевести сейчас");
-            ui.label("• Esc — выйти из режима выбора области");
+            ui.label(
+                "Комбинации назначаются в системном диалоге портала (XDG Global Shortcuts). \
+                 В окне MST они дополнительно перехватываются локально:",
+            );
+            self.hotkey_row(
+                ui,
+                "Показать/скрыть окно:",
+                &cfg.hotkeys.show_hide,
+                "Ctrl+Alt+M",
+                |c, v| c.show_hide = v,
+            );
+            self.hotkey_row(
+                ui,
+                "Выбрать область:",
+                &cfg.hotkeys.select_area,
+                "Ctrl+Alt+S",
+                |c, v| c.select_area = v,
+            );
+            self.hotkey_row(
+                ui,
+                "Перевести сейчас:",
+                &cfg.hotkeys.translate_now,
+                "Ctrl+Alt+T",
+                |c, v| c.translate_now = v,
+            );
+            self.hotkey_row(
+                ui,
+                "Перевести область по запросу:",
+                &cfg.hotkeys.snip_translate,
+                "Alt+Q",
+                |c, v| c.snip_translate = v,
+            );
+            ui.label(
+                "«Перевести область по запросу» (по умолчанию Alt+Q) открывает выделение \
+                 с лёгким затемнением экрана и сразу переводит выбранный фрагмент, не \
+                 включая постоянный мониторинг. Эту же команду можно повесить на любую \
+                 системную комбинацию: ./MST_0.83 --snip-translate (GNOME / KDE / Wayland).",
+            );
+            ui.label("• Esc или правая кнопка мыши — отмена выделения области.");
         });
 
         theme::group_box(ui, "Прочее", |ui| {
@@ -2544,6 +2715,27 @@ fn status_icon_kind(
     IconKind::Translate
 }
 
+/// Нажата ли комбинация горячей клавиши `combo` в текущем кадре.
+///
+/// Комбинация разбирается [`config::parse_hotkey`]; имя клавиши — в нотации
+/// egui (`Q`, `X`, `F1`, …). Модификаторы должны совпадать точно, поэтому
+/// `Alt+Q` не срабатывает на `Ctrl+Alt+Q`. Функция чистая относительно
+/// состояния: вызывающий сам решает, когда её проверять (версия 0.83).
+fn hotkey_pressed(ctx: &egui::Context, combo: &str) -> bool {
+    let Some(binding) = config::parse_hotkey(combo) else {
+        return false;
+    };
+    let Some(key) = egui::Key::from_name(&binding.key) else {
+        return false;
+    };
+    ctx.input(|i| {
+        i.key_pressed(key)
+            && i.modifiers.ctrl == binding.ctrl
+            && i.modifiers.alt == binding.alt
+            && i.modifiers.shift == binding.shift
+    })
+}
+
 impl eframe::App for TranslatorApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -2583,6 +2775,17 @@ impl eframe::App for TranslatorApp {
             self.job_tx.clone(),
         );
         self.draw_close_confirm(&ctx);
+
+        // Локальный перехват горячей клавиши разового перевода области
+        // (версия 0.83): работает и без XDG-портала. В системных настройках
+        // GNOME / KDE ту же команду можно назначить на
+        // `./MST_0.83 --snip-translate`.
+        if mode == Mode::Running && !ctx.egui_wants_keyboard_input() {
+            let combo = self.store.snapshot().hotkeys.snip_translate;
+            if hotkey_pressed(&ctx, &combo) {
+                self.start_snip_translate(&ctx);
+            }
+        }
 
         // Пробел переключает сквозной клик, но не мешает вводу в поля.
         if mode == Mode::Running
@@ -2644,11 +2847,11 @@ mod tests {
         assert!((w / 620.0 - 1.2).abs() < 1e-3, "прирост {}", w / 620.0);
     }
 
-    /// Версия `0.82` отображается в заголовке и статус-баре, а отступ надписи
-    /// `ver. 0.82` от ресайз-грипа — 18–20 px.
+    /// Версия `0.83` отображается в заголовке и статус-баре, а отступ надписи
+    /// `ver. 0.83` от ресайз-грипа — 18–20 px.
     #[test]
-    fn version_and_status_bar_spacing_match_0_82() {
-        assert_eq!(VERSION_LABEL, "0.82");
+    fn version_and_status_bar_spacing_match_0_83() {
+        assert_eq!(VERSION_LABEL, "0.83");
         assert!(
             (18.0..=20.0).contains(&STATUS_VERSION_GAP),
             "отступ {} px вне диапазона 18–20",

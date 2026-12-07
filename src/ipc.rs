@@ -187,4 +187,28 @@ mod tests {
         assert!(!send_command_at(&path, Command::Quit));
         let _ = fs::remove_dir_all(path.parent().expect("dir"));
     }
+
+    /// IPC-команда разового перевода области уходит по сокету как
+    /// `snip-translate` (версия 0.83, флаг `--snip-translate`).
+    #[test]
+    fn snip_translate_command_reaches_the_socket() {
+        let path = temp_socket("snip");
+        let _ = fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).expect("bind");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = String::new();
+            let _ = stream.read_to_string(&mut buf);
+            buf
+        });
+
+        assert!(send_command_at(&path, Command::SnipTranslate));
+        let received = server.join().expect("server thread");
+        assert_eq!(received.trim(), "snip-translate");
+        assert_eq!(Command::parse(received.trim()), Some(Command::SnipTranslate));
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_dir_all(path.parent().expect("dir"));
+    }
 }

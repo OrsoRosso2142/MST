@@ -38,6 +38,7 @@ async fn run(shared: Shared) -> Result<()> {
         NewShortcut::new("show_hide", "Показать/скрыть окно"),
         NewShortcut::new("select_area", "Выбрать область"),
         NewShortcut::new("translate_now", "Перевести сейчас"),
+        NewShortcut::new("snip_translate", "Перевести область по запросу"),
     ];
     proxy
         .bind_shortcuts(&session, &shortcuts, None, Default::default())
@@ -56,6 +57,7 @@ async fn run(shared: Shared) -> Result<()> {
             "show_hide" => Command::ShowHide,
             "select_area" => Command::SelectArea,
             "translate_now" => Command::TranslateNow,
+            "snip_translate" => Command::SnipTranslate,
             other => {
                 tracing::debug!(shortcut = other, "ignored shortcut");
                 continue;
