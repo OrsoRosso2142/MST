@@ -1,4 +1,4 @@
-# MST_0.7 (Mishenkin Screen Translator)
+# MST_0.7.1 (Mishenkin Screen Translator)
 
 **MST — Mishenkin Screen Translator** — лёгкий экранный переводчик на Rust для
 Linux (Wayland / X11) в стиле Windows 2000: захват области экрана, локальный
@@ -27,31 +27,32 @@ sudo apt install -y build-essential pkg-config libgstreamer1.0-dev \
 
 ```bash
 cargo build --release
-cp -f target/release/MST MST_0.7
+cp -f target/release/MST MST_0.7.1
 
 # значок файла бинарника (необязательно, нужен gio):
-gio set "$(pwd)/MST_0.7" metadata::custom-icon "file://$(pwd)/assets/icon.png"
+gio set "$(pwd)/MST_0.7.1" metadata::custom-icon "file://$(pwd)/assets/icon.png"
 
-./MST_0.7
+./MST_0.7.1
 # точный оверлей на Wayland — через XWayland:
-WINIT_UNIX_BACKEND=x11 ./MST_0.7
+WINIT_UNIX_BACKEND=x11 ./MST_0.7.1
 ```
 
 При каждом запуске актуальный фирменный значок MST перезаписывается в
-`~/.local/share/icons/hicolor/48x48/apps/mst.png` вместе с ярлыком
-`mst.desktop`, поэтому панель задач, док и меню приложений показывают новую
-иконку.
+`~/.local/share/icons/hicolor/{48x48,64x64,128x128}/apps/mst.png` (64 и 128 —
+Nearest Neighbor, без размытия) вместе с минимальным `index.theme` и ярлыком
+`mst.desktop`; кэш значков обновляется, поэтому панель задач, док и меню
+приложений сразу показывают новую иконку.
 
 ### Основные CLI-флаги
 
 ```bash
-./MST_0.7 --toggle            # показать/скрыть окно (по умолчанию)
-./MST_0.7 --select-area       # выбрать область экрана
-./MST_0.7 --translate-now     # захват → OCR → перевод
-./MST_0.7 --overlay           # включить/выключить оверлей
-./MST_0.7 --pause             # пауза / старт
-./MST_0.7 --quit              # выход
-./MST_0.7 --install-autostart # автозапуск ~/.config/autostart/mst.desktop
+./MST_0.7.1 --toggle            # показать/скрыть окно (по умолчанию)
+./MST_0.7.1 --select-area       # выбрать область экрана
+./MST_0.7.1 --translate-now     # захват → OCR → перевод
+./MST_0.7.1 --overlay           # включить/выключить оверлей
+./MST_0.7.1 --pause             # пауза / старт
+./MST_0.7.1 --quit              # выход
+./MST_0.7.1 --install-autostart # автозапуск ~/.config/autostart/mst.desktop
 ```
 
 ## Первый запуск

@@ -141,14 +141,83 @@ pub fn tray_icon() -> ksni::Icon {
     .clone()
 }
 
-/// Путь значка в теме hicolor: `<data_dir>/icons/hicolor/48x48/apps/mst.png`.
-pub fn hicolor_icon_path(data_dir: &Path) -> PathBuf {
+/// Путь значка заданного размера:
+/// `<data_dir>/icons/hicolor/{size}x{size}/apps/mst.png` (версия 0.7.1).
+pub fn hicolor_icon_path_for(data_dir: &Path, size: u32) -> PathBuf {
     data_dir
         .join("icons")
         .join("hicolor")
-        .join("48x48")
+        .join(format!("{size}x{size}"))
         .join("apps")
         .join("mst.png")
+}
+
+/// Стандартные размеры значка в пользовательской теме `hicolor`.
+///
+/// 48×48 — исходный `assets/icon.png`; 64×64 и 128×128 масштабируются методом
+/// Nearest Neighbor, чтобы пиксель-арт не размывался (версия 0.7.1).
+pub const HICOLOR_SIZES: [u32; 3] = [48, 64, 128];
+
+/// Минимальный `index.theme` пользовательской темы `hicolor`.
+///
+/// Создаётся только если файла ещё нет: он объявляет каталоги 48/64/128,
+/// чтобы панель задач и меню приложений находили все размеры значка.
+pub const HICOLOR_INDEX_THEME: &str = "[Icon Theme]\n\
+     Name=Hicolor\n\
+     Comment=Fallback icon theme\n\
+     Hidden=true\n\
+     Directories=48x48/apps,64x64/apps,128x128/apps\n\
+     \n\
+     [48x48/apps]\n\
+     Size=48\n\
+     Context=Applications\n\
+     Type=Fixed\n\
+     \n\
+     [64x64/apps]\n\
+     Size=64\n\
+     Context=Applications\n\
+     Type=Fixed\n\
+     \n\
+     [128x128/apps]\n\
+     Size=128\n\
+     Context=Applications\n\
+     Type=Fixed\n";
+
+/// Масштабировать RGBA-значок методом Nearest Neighbor.
+///
+/// Возвращает сырые RGBA-байты размера `size × size`. Прозрачные пиксели
+/// исходника остаются прозрачными (в частности, все четыре угла), а цвета не
+/// смешиваются с соседними — пиксель-арт сохраняет чёткие края.
+pub fn nearest_scaled_rgba(icon: &egui::IconData, size: u32) -> Vec<u8> {
+    let (sw, sh) = (icon.width as usize, icon.height as usize);
+    let size = size as usize;
+    if sw == 0 || sh == 0 || size == 0 || icon.rgba.len() < sw * sh * 4 {
+        return Vec::new();
+    }
+    let mut out = vec![0u8; size * size * 4];
+    for y in 0..size {
+        let sy = y * sh / size;
+        for x in 0..size {
+            let sx = x * sw / size;
+            let src = (sy * sw + sx) * 4;
+            let dst = (y * size + x) * 4;
+            out[dst..dst + 4].copy_from_slice(&icon.rgba[src..src + 4]);
+        }
+    }
+    out
+}
+
+/// Закодировать сырые RGBA-байты в PNG (для масштабированных размеров).
+fn encode_rgba_png(rgba: &[u8], size: u32) -> Option<Vec<u8>> {
+    use image::ImageEncoder;
+    if size == 0 || rgba.len() != (size as usize) * (size as usize) * 4 {
+        return None;
+    }
+    let mut out = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut out)
+        .write_image(rgba, size, size, image::ExtendedColorType::Rgba8)
+        .ok()?;
+    Some(out)
 }
 
 /// Содержимое `mst.desktop` с `Icon=mst` и `StartupWMClass=mst`.
@@ -170,15 +239,46 @@ pub fn desktop_entry(exec: &str) -> String {
     )
 }
 
-/// Установить значок и `.desktop`-файл в указанный каталог данных
+/// Установить значок (48/64/128) и `.desktop`-файл в указанный каталог данных
 /// (`~/.local/share` в обычной системе). Вынесено в отдельную функцию, чтобы
 /// тестировать установку во временном каталоге.
+///
+/// 48×48 записывается байт-в-байт из `assets/icon.png`; 64×64 и 128×128
+/// масштабируются Nearest Neighbor (пиксель-арт не размывается). Если
+/// `index.theme` ещё нет — создаётся минимальный с каталогами всех трёх
+/// размеров (версия 0.7.1).
 pub fn install_desktop_icon_in(data_dir: &Path) -> std::io::Result<()> {
-    let icon_path = hicolor_icon_path(data_dir);
-    if let Some(parent) = icon_path.parent() {
-        std::fs::create_dir_all(parent)?;
+    let bytes = png_bytes();
+    let icon = decode_png(&bytes);
+    for size in HICOLOR_SIZES {
+        let path = hicolor_icon_path_for(data_dir, size);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let data = if size == 48 {
+            // Исходный значок без перекодирования.
+            bytes.clone()
+        } else {
+            let Some(icon) = &icon else {
+                continue;
+            };
+            let rgba = nearest_scaled_rgba(icon, size);
+            let Some(png) = encode_rgba_png(&rgba, size) else {
+                continue;
+            };
+            png
+        };
+        // Перезаписываем всегда: устаревший значок не должен оставаться в теме.
+        std::fs::write(&path, data)?;
     }
-    std::fs::write(&icon_path, png_bytes())?;
+
+    // Минимальный index.theme — только если его ещё нет.
+    let hicolor = data_dir.join("icons").join("hicolor");
+    let index = hicolor.join("index.theme");
+    if !index.is_file() {
+        std::fs::create_dir_all(&hicolor)?;
+        std::fs::write(&index, HICOLOR_INDEX_THEME)?;
+    }
 
     let apps = data_dir.join("applications");
     std::fs::create_dir_all(&apps)?;
@@ -194,12 +294,45 @@ pub fn install_desktop_icon_in(data_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Best-effort обновление кэша значков и базы `.desktop`-файлов.
+///
+/// `gtk-update-icon-cache` пересобирает кэш `hicolor`, а обновление mtime
+/// каталога заставляет окружение перечитать тему, даже если утилита не
+/// установлена. `update-desktop-database` обновляет индекс ярлыков. Ошибки
+/// игнорируются — это не влияет на запуск программы.
+pub fn refresh_icon_cache(data_dir: &Path) {
+    let hicolor = data_dir.join("icons").join("hicolor");
+    if hicolor.is_dir() {
+        if let Ok(dir) = std::fs::File::open(&hicolor) {
+            let _ = dir.set_modified(std::time::SystemTime::now());
+        }
+        let _ = std::process::Command::new("gtk-update-icon-cache")
+            .arg("-f")
+            .arg("-t")
+            .arg(&hicolor)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    let apps = data_dir.join("applications");
+    if apps.is_dir() {
+        let _ = std::process::Command::new("update-desktop-database")
+            .arg(&apps)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
 /// Best-effort установка значка и ярлыка при старте программы.
 ///
-/// Создаёт `~/.local/share/icons/hicolor/48x48/apps/mst.png` и
+/// Создаёт `~/.local/share/icons/hicolor/{48x48,64x64,128x128}/apps/mst.png`
+/// (64/128 — Nearest Neighbor), минимальный `index.theme` и
 /// `~/.local/share/applications/mst.desktop` (`Icon=mst`,
-/// `StartupWMClass=mst`), чтобы панель задач GNOME/Wayland/X11 показывала
-/// значок MST. Ошибки только логируются — запуск не падает.
+/// `StartupWMClass=mst`), после чего обновляет кэш значков
+/// (`gtk-update-icon-cache`) и базу ярлыков (`update-desktop-database`), чтобы
+/// панель задач GNOME/Wayland/X11 сразу показала новый значок. Ошибки только
+/// логируются — запуск не падает.
 pub fn install_desktop_icon() {
     let Some(data_dir) = dirs::data_dir() else {
         tracing::warn!("каталог данных пользователя не найден — значок панели не установлен");
@@ -207,11 +340,14 @@ pub fn install_desktop_icon() {
     };
     match install_desktop_icon_in(&data_dir) {
         Ok(()) => tracing::info!(
-            path = %hicolor_icon_path(&data_dir).display(),
-            "значок панели задач MST установлен"
+            path = %data_dir.join("icons").join("hicolor").display(),
+            sizes = ?HICOLOR_SIZES,
+            "значок панели задач MST установлен (48/64/128)"
         ),
         Err(e) => tracing::warn!("не удалось установить значок панели задач: {e}"),
     }
+    // Сброс кэша — best-effort и не зависит от результата записи файлов.
+    refresh_icon_cache(&data_dir);
 }
 
 /// URI файла для `gio set metadata::custom-icon` (пробелы кодируются).
@@ -499,6 +635,15 @@ mod tests {
         assert_eq!(icon.data, expected);
     }
 
+    /// `app_id`/`WM_CLASS` всех окон и `StartupWMClass` ярлыка — `mst`.
+    #[test]
+    fn app_id_matches_the_desktop_startup_wm_class() {
+        assert_eq!(APP_ID, "mst");
+        let entry = desktop_entry("/opt/MST/MST");
+        assert!(entry.contains("StartupWMClass=mst"));
+        assert!(entry.contains("Icon=mst"));
+    }
+
     /// `.desktop`-файл содержит `Icon=mst` и `StartupWMClass=mst`.
     #[test]
     fn desktop_entry_uses_mst_icon_and_wm_class() {
@@ -512,24 +657,67 @@ mod tests {
         assert!(entry.contains("StartupWMClass=mst"));
     }
 
-    /// Установка во временный каталог создаёт `mst.png` (48×48) и `mst.desktop`.
+    /// Установка во временный каталог создаёт `mst.png` размерами 48/64/128,
+    /// минимальный `index.theme` и `mst.desktop`.
     #[test]
     fn desktop_icon_installs_into_a_data_dir() {
         let base = std::env::temp_dir().join(format!("mst-data-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         install_desktop_icon_in(&base).expect("установка значка");
-        let icon_path = hicolor_icon_path(&base);
+        let icon_path = hicolor_icon_path_for(&base, 48);
         assert!(icon_path.is_file(), "нет {}", icon_path.display());
         assert!(icon_path.ends_with("icons/hicolor/48x48/apps/mst.png"));
         let img = std::fs::read(&icon_path).expect("чтение значка");
         let decoded = decode_png(&img).expect("значок декодируется");
         assert_eq!((decoded.width, decoded.height), (48, 48));
 
+        // Масштабированные размеры 64 и 128 тоже установлены.
+        for size in [64u32, 128u32] {
+            let path = hicolor_icon_path_for(&base, size);
+            assert!(path.is_file(), "нет {}", path.display());
+            assert!(
+                path.ends_with(format!("icons/hicolor/{size}x{size}/apps/mst.png"))
+            );
+            let bytes = std::fs::read(&path).expect("чтение масштабированного значка");
+            let decoded = decode_png(&bytes).expect("масштабированный значок декодируется");
+            assert_eq!((decoded.width, decoded.height), (size, size));
+        }
+
+        let index = base.join("icons/hicolor/index.theme");
+        assert!(index.is_file(), "index.theme не создан");
+        let index_text = std::fs::read_to_string(&index).unwrap();
+        assert!(index_text.contains("64x64/apps"));
+        assert!(index_text.contains("128x128/apps"));
+
         let desktop = std::fs::read_to_string(base.join("applications/mst.desktop"))
             .expect("mst.desktop создан");
         assert!(desktop.contains("Icon=mst"));
         assert!(desktop.contains("StartupWMClass=mst"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Nearest Neighbor сохраняет прозрачные углы и валидный RGBA-формат при
+    /// масштабировании 48×48 → 64×64 и 128×128 (версия 0.7.1).
+    #[test]
+    fn nearest_neighbor_scaling_keeps_transparent_corners_and_rgba() {
+        let icon = decode_png(EMBEDDED_PNG).expect("встроенный значок декодируется");
+        assert_eq!((icon.width, icon.height), (48, 48));
+        for size in [64u32, 128u32] {
+            let rgba = nearest_scaled_rgba(&icon, size);
+            let s = size as usize;
+            assert_eq!(rgba.len(), s * s * 4, "RGBA {size}×{size}");
+            for (x, y) in [(0, 0), (s - 1, 0), (0, s - 1), (s - 1, s - 1)] {
+                let alpha = rgba[(y * s + x) * 4 + 3];
+                assert_eq!(alpha, 0, "{size}×{size}: угол ({x},{y}) alpha={alpha}");
+            }
+            // PNG-кодирование и повторное декодирование не меняют размер.
+            let png = encode_rgba_png(&rgba, size).expect("PNG кодируется");
+            let decoded = decode_png(&png).expect("PNG декодируется");
+            assert_eq!((decoded.width, decoded.height), (size, size));
+            assert_eq!(decoded.rgba.len(), s * s * 4);
+        }
+        // Нулевой/невалидный размер не паникует.
+        assert!(nearest_scaled_rgba(&icon, 0).is_empty());
     }
 
     /// При каждом запуске `mst.png` в теме hicolor перезаписывается актуальным
@@ -545,7 +733,7 @@ mod tests {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         ));
-        let icon_path = hicolor_icon_path(&base);
+        let icon_path = hicolor_icon_path_for(&base, 48);
         std::fs::create_dir_all(icon_path.parent().unwrap()).unwrap();
         std::fs::write(&icon_path, b"stale-old-icon").unwrap();
 
