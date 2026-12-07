@@ -516,6 +516,9 @@ fn run_worker(
     // Принудительный полный цикл (кнопка «Перевести сейчас»): распознать
     // последний кадр заново и перевести его, даже если экран не менялся.
     let mut force_cycle = false;
+    // Последний кадр разового перевода области, ожидающий загрузки моделей OCR
+    // (версия 0.83): не теряем запрос, если модели ещё инициализируются.
+    let mut pending_one_shot: Option<Arc<RgbaImage>> = None;
 
     loop {
         // Настройки читаются на каждой итерации, поэтому смена профиля
@@ -566,7 +569,14 @@ fn run_worker(
         // capture-потока отдельной очередью и обрабатывается независимо от
         // паузы и выбранного режима перевода. Постоянный `region` не меняется.
         while let Ok(frame) = one_shot_rx.try_recv() {
+            pending_one_shot = Some(frame);
+        }
+        if engine.is_some()
+            && let Some(frame) = pending_one_shot.take()
+        {
             recognize_one_shot(engine.as_mut(), &shared, &job_tx, &frame);
+        } else if pending_one_shot.is_some() {
+            shared.set_ocr_status("разовый перевод области: модели OCR ещё загружаются…");
         }
 
         // Ограничитель частоты: отложенный текст уходит на перевод сразу, как

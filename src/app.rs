@@ -414,6 +414,10 @@ impl TranslatorApp {
         self.settings_open = false;
         self.drag_start = None;
         self.drag_end = None;
+        // Разовый перевод может прийти из трея / IPC, когда главное окно
+        // скрыто: полноэкранный слой выделения должен стать видимым.
+        self.visible = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         {
             let mut s = self.shared.lock();
             s.one_shot_translate = one_shot;
