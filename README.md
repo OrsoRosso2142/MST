@@ -1,4 +1,4 @@
-# MST_0.81 (Mishenkin Screen Translator)
+# MST_0.82 (Mishenkin Screen Translator)
 
 **MST — Mishenkin Screen Translator** — лёгкий экранный переводчик на Rust для
 Linux (Wayland / X11) в стиле Windows 2000: захват области экрана, локальный
@@ -34,20 +34,24 @@ Chrome). Нужен `rustc`/`cargo` **1.92+** (проверено на 1.93.1).
 
 ```bash
 cargo build --release
-cp -f target/release/MST MST_0.81
+cp -f target/release/MST MST_0.82
 
 # значок файла бинарника (необязательно, нужен gio):
-gio set "$(pwd)/MST_0.81" metadata::custom-icon "file://$(pwd)/assets/icon.png"
+gio set "$(pwd)/MST_0.82" metadata::custom-icon "file://$(pwd)/assets/icon.png"
 
-./MST_0.81
+./MST_0.82
 # точный оверлей на Wayland — через XWayland:
-WINIT_UNIX_BACKEND=x11 ./MST_0.81
+WINIT_UNIX_BACKEND=x11 ./MST_0.82
 ```
 
 Шрифт **Tahoma** устанавливается в `~/.local/share/fonts/tahoma/` (команда
 `fc-cache -fv ~/.local/share/fonts/`) и подхватывается автоматически; копия
 лежит в `assets/fonts/tahoma.ttf` и имеет приоритет. Если Tahoma не найден,
 используется DejaVu Sans / встроенный шрифт egui.
+
+Все данные MST хранятся в `~/.config/mst/` и `~/.local/share/mst/models/`.
+При первом запуске 0.82 настройки, секреты и уже скачанные модели OCR
+автоматически переносятся из прежнего каталога приложения.
 
 При каждом запуске актуальный фирменный значок MST перезаписывается в
 `~/.local/share/icons/hicolor/{48x48,64x64,128x128}/apps/mst.png` (64 и 128 —
@@ -58,13 +62,13 @@ Nearest Neighbor, без размытия) вместе с минимальны�
 ### Основные CLI-флаги
 
 ```bash
-./MST_0.81 --toggle            # показать/скрыть окно (по умолчанию)
-./MST_0.81 --select-area       # выбрать область экрана
-./MST_0.81 --translate-now     # захват → OCR → перевод
-./MST_0.81 --overlay           # включить/выключить оверлей
-./MST_0.81 --pause             # пауза / старт
-./MST_0.81 --quit              # выход
-./MST_0.81 --install-autostart # автозапуск ~/.config/autostart/mst.desktop
+./MST_0.82 --toggle            # показать/скрыть окно (по умолчанию)
+./MST_0.82 --select-area       # выбрать область экрана
+./MST_0.82 --translate-now     # захват -> OCR -> перевод
+./MST_0.82 --overlay           # включить/выключить оверлей
+./MST_0.82 --pause             # пауза / старт
+./MST_0.82 --quit              # выход
+./MST_0.82 --install-autostart # автозапуск ~/.config/autostart/mst.desktop
 ```
 
 Все кнопки и переключатели снабжены классическими жёлтыми подсказками
@@ -76,7 +80,7 @@ Windows 2000; у сквозного клика есть пометка, что �
 
 1. В диалоге портала выберите **монитор** или **отдельное окно**.
 2. Протяните рамкой **область перевода** — она сохранится в
-   `~/.config/screen-translator/config.json`.
+   `~/.config/mst/config.json`.
 3. Нажмите **«Старт»**; языки OCR и перевода выбираются в меню
    **«Настройки»** (язык OCR по умолчанию — русский).
 4. Провайдер перевода и окно ручного перевода переключаются в главном окне.

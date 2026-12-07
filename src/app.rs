@@ -7,7 +7,7 @@
 //! * [`Mode::Running`] — компактное окно с предпросмотром захвата,
 //!   распознанным текстом, переводом и историей.
 //!
-//! Позиция окна сохраняется в `~/.config/screen-translator/config.json`
+//! Позиция окна сохраняется в `~/.config/mst/config.json`
 //! (`ui.window_pos`) и восстанавливается при следующем запуске. Под X11
 //! координаты окна доступны; под Wayland композитор их не сообщает, поэтому
 //! после перетаскивания позиция просто остаётся неизвестной (это логируется).
@@ -45,12 +45,12 @@ pub const WINDOW_SIZE: (f32, f32) = (744.0, 520.0);
 pub const MIN_WINDOW_SIZE: (f32, f32) = (528.0, 400.0);
 
 /// Версия программы, отображаемая в заголовке окна и статус-баре.
-pub const VERSION_LABEL: &str = "0.81";
+pub const VERSION_LABEL: &str = "0.82";
 
 /// Отступ версии в статус-баре от треугольного ресайз-грипа (точки).
 ///
 /// Грип занимает правые [`theme::RESIZE_GRIP`] px, ещё 19 px — чёткий зазор,
-/// чтобы надпись `ver. 0.81` не упиралась в уголок окна (версия 0.81).
+/// чтобы надпись `ver. 0.82` не упиралась в уголок окна (версия 0.82).
 pub const STATUS_VERSION_GAP: f32 = 19.0;
 
 /// Родительская директория файла для кнопки «Открыть папку» в «О программе».
@@ -67,6 +67,21 @@ fn open_directory(path: &std::path::Path) {
         Ok(_) => tracing::info!(path = %path.display(), "директория открыта в файловом менеджере"),
         Err(e) => tracing::warn!("не удалось открыть {}: {e}", path.display()),
     }
+}
+
+/// Заголовок языковой пары `EN -> RU` с векторной стрелкой.
+///
+/// Tahoma не содержит Unicode-стрелку U+2192, поэтому она рисуется
+/// `theme::paint_right_arrow` (версия 0.82).
+fn language_pair_heading(ui: &mut egui::Ui, from: &str, to: &str, note: &str) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new(from).strong());
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(16.0, 12.0), egui::Sense::hover());
+        theme::paint_right_arrow(ui.painter(), rect, theme::TEXT);
+        ui.label(egui::RichText::new(to).strong());
+        ui.label(note);
+    });
 }
 
 /// Блоки главного окна, высота которых регулируется (сплиттеры).
@@ -1314,7 +1329,11 @@ impl TranslatorApp {
                 ) {
                     self.save_translate(|c| c.engine = id.to_string());
                 }
-                ui.label("→");
+                let (arrow_rect, _) = ui.allocate_exact_size(
+                    egui::vec2(16.0, 12.0),
+                    egui::Sense::hover(),
+                );
+                theme::paint_right_arrow(ui.painter(), arrow_rect, theme::TEXT);
                 if let Some(code) = theme::combo(
                     ui,
                     "mst-main-target",
@@ -1405,7 +1424,7 @@ impl TranslatorApp {
                         for h in &visible {
                             let tag = if h.cached { " (кэш)" } else { "" };
                             ui.label(format!(
-                                "{} → {}{tag} [{}]",
+                                "{} -> {}{tag} [{}]",
                                 h.source.replace('\n', " "),
                                 h.translation.replace('\n', " "),
                                 h.engine
@@ -1465,8 +1484,8 @@ impl TranslatorApp {
         // Правый нижний угол: круглый индикатор состояния программы + версия,
         // слева от треугольного ресайз-грипа (вместо счётчика FPS).
         let program_active = !paused && !has_error;
-        // Чёткий отступ 19 px от ресайз-грипа: надпись `ver. 0.81` не
-        // упирается в уголок окна (версия 0.81).
+        // Чёткий отступ 19 px от ресайз-грипа: надпись `ver. 0.82` не
+        // упирается в уголок окна (версия 0.82).
         let right_x = rect.right() - theme::RESIZE_GRIP - STATUS_VERSION_GAP;
         let version_text = format!("ver. {VERSION_LABEL}");
         let galley = painter.layout_no_wrap(
@@ -1595,7 +1614,7 @@ impl TranslatorApp {
                     self.save_translate(|c| c.target_lang = code.to_string());
                 }
                 if theme::tooltip(
-                    theme::button(ui, "⇄ Поменять"),
+                    theme::button(ui, "Поменять"),
                     "Поменять языки оригинала и перевода местами",
                 )
                 .clicked()
@@ -1621,11 +1640,11 @@ impl TranslatorApp {
 /// Вкладка «OCR и перевод»: модель OCR, провайдер, ключ, глоссарий.
     fn settings_ocr_translate(&mut self, ui: &mut egui::Ui, cfg: &Config) {
         theme::group_box(ui, "Как правильно настроить языки", |ui| {
-            ui.label(egui::RichText::new("EN → RU (английский → русский):").strong());
+            language_pair_heading(ui, "EN", "RU", "(английский — русский):");
             ui.label("• Язык оригинала (OCR): «Авто» или «Английский» — встроенная модель хорошо читает латиницу.");
             ui.label("• Язык перевода: «Русский».");
             ui.add_space(5.0);
-            ui.label(egui::RichText::new("RU → EN (русский → английский):").strong());
+            language_pair_heading(ui, "RU", "EN", "(русский — английский):");
             ui.label("• Язык оригинала (OCR): обязательно «Русский» — подключается кириллическая модель распознавания.");
             ui.label("• Язык перевода: «Английский».");
             ui.add_space(5.0);
@@ -1701,7 +1720,7 @@ impl TranslatorApp {
                 EngineKind::YandexFree => {
                     ui.label(
                         "API-ключ и folder_id не требуются (бесплатный веб-эндпоинт Яндекса). \
-                         Для пары EN ↔ RU качество перевода выше.",
+                         Для пары EN / RU качество перевода выше.",
                     );
                 }
                 EngineKind::Lingva => {
@@ -2625,11 +2644,11 @@ mod tests {
         assert!((w / 620.0 - 1.2).abs() < 1e-3, "прирост {}", w / 620.0);
     }
 
-    /// Версия `0.81` отображается в заголовке и статус-баре, а отступ надписи
-    /// `ver. 0.81` от ресайз-грипа — 18–20 px.
+    /// Версия `0.82` отображается в заголовке и статус-баре, а отступ надписи
+    /// `ver. 0.82` от ресайз-грипа — 18–20 px.
     #[test]
-    fn version_and_status_bar_spacing_match_0_81() {
-        assert_eq!(VERSION_LABEL, "0.81");
+    fn version_and_status_bar_spacing_match_0_82() {
+        assert_eq!(VERSION_LABEL, "0.82");
         assert!(
             (18.0..=20.0).contains(&STATUS_VERSION_GAP),
             "отступ {} px вне диапазона 18–20",
@@ -2724,8 +2743,8 @@ mod tests {
     fn about_open_folder_buttons_use_parent_directories() {
         use std::path::{Path, PathBuf};
         assert_eq!(
-            parent_dir_for_open(Path::new("/home/mine/.config/screen-translator/config.json")),
-            Some(PathBuf::from("/home/mine/.config/screen-translator"))
+            parent_dir_for_open(Path::new("/home/mine/.config/mst/config.json")),
+            Some(PathBuf::from("/home/mine/.config/mst"))
         );
         assert_eq!(
             parent_dir_for_open(Path::new("/usr/share/fonts/truetype/tahoma.ttf")),

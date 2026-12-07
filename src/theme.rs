@@ -475,6 +475,78 @@ pub fn tooltip(response: egui::Response, text: impl Into<String>) -> egui::Respo
     response
 }
 
+/// Нарисовать одну горизонтальную стрелку по целым пикселям.
+fn paint_horizontal_arrow(
+    painter: &egui::Painter,
+    rect: Rect,
+    color: Color32,
+    rightward: bool,
+) {
+    let y = rect.center().y.round();
+    let left = rect.left().round() + 1.0;
+    let right = rect.right().round() - 1.0;
+    if right - left < 4.0 {
+        return;
+    }
+    let head = (rect.height().round() * 0.5).clamp(4.0, 8.0).min(right - left);
+    let (start, base, tip) = if rightward {
+        (left, right - head, right)
+    } else {
+        (right, left + head, left)
+    };
+    painter.line_segment([pos2(start, y), pos2(base, y)], Stroke::new(1.0, color));
+    painter.add(egui::Shape::convex_polygon(
+        vec![
+            pos2(tip, y),
+            pos2(base, y - head * 0.5),
+            pos2(base, y + head * 0.5),
+        ],
+        color,
+        Stroke::NONE,
+    ));
+}
+
+/// Чёткая векторная стрелка вправо `->` вместо Unicode `→` (версия 0.82).
+///
+/// Tahoma не содержит U+2192, поэтому стрелка рисуется `egui::Painter`
+/// (линия + залитый треугольник) строго по целым пикселям.
+pub fn paint_right_arrow(painter: &egui::Painter, rect: Rect, color: Color32) {
+    paint_horizontal_arrow(painter, rect, color, true);
+}
+
+/// Две встречные стрелки `->` / `<-` для кнопки обмена языков (версия 0.82).
+pub fn paint_swap_arrows(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let mid = rect.center().y.round();
+    let gap = 2.0;
+    let half = ((rect.height() - gap) * 0.5).max(4.0);
+    let top = Rect::from_min_max(
+        pos2(rect.left(), mid - gap * 0.5 - half),
+        pos2(rect.right(), mid - gap * 0.5),
+    );
+    let bottom = Rect::from_min_max(
+        pos2(rect.left(), mid + gap * 0.5),
+        pos2(rect.right(), mid + gap * 0.5 + half),
+    );
+    paint_horizontal_arrow(painter, top, color, true);
+    paint_horizontal_arrow(painter, bottom, color, false);
+}
+
+/// Пустая квадратная кнопка Win2000 с 3D-фаской (для векторной иконки).
+///
+/// Возвращает [`egui::Response`]; содержимое (стрелки) рисует вызывающий код
+/// через `ui.painter()`, добавляя смещение 1 px при нажатии.
+pub fn square_button(ui: &mut egui::Ui, side: f32, enabled: bool) -> egui::Response {
+    let size = vec2(side.max(16.0), ui.spacing().interact_size.y.max(side));
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let pressed = enabled && response.is_pointer_button_down_on();
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::ZERO, FACE);
+        bevel(painter, rect, !pressed);
+    }
+    response
+}
+
 /// Кнопка с поддержкой выключенного состояния.
 pub fn button_enabled(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
     let font = TextStyle::Button.resolve(ui.style());
@@ -2178,6 +2250,19 @@ mod tests {
             apply(ui.ctx(), 13.0);
             let response = button(ui, "OK");
             tooltip(response, "Подсказка Win2000");
+        });
+    }
+
+
+    /// Векторные стрелки и пустая квадратная кнопка рисуются без окна.
+    #[test]
+    fn vector_arrows_render_headless() {
+        egui::__run_test_ui(|ui| {
+            let (rect, _) = ui.allocate_exact_size(vec2(16.0, 12.0), Sense::hover());
+            paint_right_arrow(ui.painter(), rect, TEXT);
+            paint_swap_arrows(ui.painter(), rect, TEXT);
+            let response = square_button(ui, 22.0, true);
+            paint_swap_arrows(ui.painter(), response.rect.shrink(4.0), TEXT);
         });
     }
 }

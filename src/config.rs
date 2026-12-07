@@ -1,4 +1,4 @@
-//! Persistent configuration stored in `~/.config/screen-translator/config.json`.
+//! Persistent configuration stored in `~/.config/mst/config.json`.
 //!
 //! Stage 1 persists the portal `restore_token` (so later launches skip the
 //! system picker) and the user-selected capture region (in the *physical*
@@ -6,11 +6,18 @@
 
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+
+/// Имя каталога приложения в `~/.config` и `~/.local/share`.
+pub const APP_DIR: &str = "mst";
+
+/// Прежнее имя каталога (версии ≤ 0.81). Используется только для одноразовой
+/// миграции настроек, секретов и моделей OCR в [`APP_DIR`].
+pub const LEGACY_APP_DIR: &str = "screen-translator";
 
 /// A crop rectangle in the physical pixel space of the captured PipeWire
 /// stream (origin = top-left corner of the captured monitor).
@@ -370,13 +377,16 @@ pub fn migrate(cfg: &mut Config) -> bool {
 impl Store {
     /// Load the configuration (or create a default one on first run).
     pub fn load() -> Self {
+        // Одноразовая миграция 0.81 → 0.82: старый каталог screen-translator
+        // переносится в ~/.config/mst до чтения настроек.
+        let migrated_paths = migrate_legacy_config();
         let path = config_path();
         let (mut config, existed) = match fs::read_to_string(&path) {
             Ok(text) => (serde_json::from_str(&text).unwrap_or_default(), true),
             Err(_) => (Config::default(), false),
         };
         let migrated = migrate(&mut config);
-        tracing::debug!(?path, migrated, "loaded config");
+        tracing::debug!(?path, migrated, migrated_paths, "loaded config");
         let store = Self {
             path,
             inner: Mutex::new(config),
@@ -428,7 +438,7 @@ impl Store {
     /// Store с заданным конфигом и временным путём (только для тестов).
     ///
     /// Позволяет проверять воркеры на подготовленной конфигурации, не читая и
-    /// не перезаписывая настоящий `~/.config/screen-translator/config.json`.
+    /// не перезаписывая настоящий `~/.config/mst/config.json`.
     #[cfg(test)]
     pub fn ephemeral(config: Config) -> Self {
         Self {
@@ -438,12 +448,74 @@ impl Store {
     }
 }
 
-/// `~/.config/screen-translator/config.json`.
+/// `~/.config/mst/config.json`.
 fn config_path() -> PathBuf {
-    dirs::config_dir()
+    config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("screen-translator")
         .join("config.json")
+}
+
+/// `~/.config/mst`.
+pub fn config_dir() -> Option<PathBuf> {
+    dirs::config_dir().map(|base| base.join(APP_DIR))
+}
+
+/// `~/.config/screen-translator` — только для миграции версий ≤ 0.81.
+fn legacy_config_dir() -> Option<PathBuf> {
+    dirs::config_dir().map(|base| base.join(LEGACY_APP_DIR))
+}
+
+/// Скопировать `config.json` и `secrets.json` из старого каталога в новый.
+///
+/// Миграция выполняется один раз: если в новом каталоге уже есть `config.json`,
+/// пользовательские настройки не перезаписываются. `secrets.json` получает
+/// права `0600` и при копировании.
+pub fn migrate_config_dir_in(old: &Path, new: &Path) -> std::io::Result<bool> {
+    if new.join("config.json").is_file() || !old.is_dir() {
+        return Ok(false);
+    }
+    fs::create_dir_all(new)?;
+    let mut migrated = false;
+    for name in ["config.json", "secrets.json"] {
+        let source = old.join(name);
+        if !source.is_file() {
+            continue;
+        }
+        let target = new.join(name);
+        if target.exists() {
+            continue;
+        }
+        fs::copy(&source, &target)?;
+        #[cfg(unix)]
+        if name == "secrets.json" {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o600))?;
+        }
+        migrated = true;
+    }
+    Ok(migrated)
+}
+
+/// Best-effort миграция каталога конфигурации при старте (версия 0.82).
+pub fn migrate_legacy_config() -> bool {
+    let (Some(old), Some(new)) = (legacy_config_dir(), config_dir()) else {
+        return false;
+    };
+    match migrate_config_dir_in(&old, &new) {
+        Ok(true) => {
+            tracing::info!(
+                old = %old.display(),
+                new = %new.display(),
+                "настройки перенесены из screen-translator в mst"
+            );
+            true
+        }
+        Ok(false) => false,
+        Err(e) => {
+            tracing::warn!("не удалось перенести старую конфигурацию: {e}");
+            false
+        }
+    }
 }
 
 /// Convert a selection rectangle (in egui points, relative to the overlay
@@ -911,5 +983,43 @@ mod tests {
         assert_eq!(old.translate.engine, "lingva");
         assert!(old.translate.lingva_url.is_empty());
         assert!(old.translate.mymemory_email.is_empty());
+    }
+
+
+    /// 0.81 → 0.82: config.json и secrets.json копируются из старого каталога
+    /// screen-translator в новый mst; secrets.json получает права 0600.
+    #[cfg(unix)]
+    #[test]
+    fn legacy_config_and_secrets_are_migrated_once() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "mst-config-migrate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let old = base.join("screen-translator");
+        let new = base.join("mst");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("config.json"), br#"{"restore_token":"tok"}"#).unwrap();
+        fs::write(old.join("secrets.json"), br#"{"yandex_key":"secret"}"#).unwrap();
+        fs::set_permissions(old.join("secrets.json"), fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert!(migrate_config_dir_in(&old, &new).unwrap());
+        assert!(new.join("config.json").is_file());
+        let config = fs::read_to_string(new.join("config.json")).unwrap();
+        assert!(config.contains("restore_token"));
+        let secrets = new.join("secrets.json");
+        assert_eq!(fs::read_to_string(&secrets).unwrap(), r#"{"yandex_key":"secret"}"#);
+        assert_eq!(fs::metadata(&secrets).unwrap().permissions().mode() & 0o777, 0o600);
+
+        // Повторная миграция не перезаписывает существующий config.json.
+        fs::write(new.join("config.json"), br#"{"kept":true}"#).unwrap();
+        assert!(!migrate_config_dir_in(&old, &new).unwrap());
+        assert_eq!(fs::read_to_string(new.join("config.json")).unwrap(), r#"{"kept":true}"#);
+        let _ = fs::remove_dir_all(&base);
     }
 }

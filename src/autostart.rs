@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
-/// `~/.config/autostart/screen-translator.desktop`.
+/// `~/.config/autostart/mst.desktop`.
 pub fn desktop_path() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))

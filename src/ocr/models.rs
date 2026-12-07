@@ -1,6 +1,6 @@
 //! OCR model download & cache.
 //!
-//! Models live in `~/.local/share/screen-translator/models/` and are fetched once
+//! Models live in `~/.local/share/mst/models/` and are fetched once
 //! on first use: the shared detector (`det.onnx`) plus the recogniser matching
 //! the selected OCR language — `rec.onnx`/`dict.txt` for the built-in PP-OCRv4
 //! set, `rec_<lang>.onnx`/`dict_<lang>.txt` for cyrillic / latin / japanese
@@ -169,12 +169,66 @@ pub struct ModelPaths {
     pub fallback_reason: Option<String>,
 }
 
-/// `~/.local/share/screen-translator/models/`.
+/// `~/.local/share/mst/models/`.
 pub fn models_dir() -> PathBuf {
     dirs::data_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("screen-translator")
+        .join(crate::config::APP_DIR)
         .join("models")
+}
+
+/// Рекурсивно скопировать каталог, не перезаписывая уже существующие файлы.
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else if file_type.is_file() && !to.exists() {
+            fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+/// Одноразово перенести модели из `~/.local/share/screen-translator/models/`
+/// в `~/.local/share/mst/models/`, если новые модели ещё не скачаны.
+pub fn migrate_models_in(old_root: &Path, new_root: &Path) -> std::io::Result<bool> {
+    let old = old_root.join("models");
+    let new = new_root.join("models");
+    let new_has_models = new.is_dir() && fs::read_dir(&new)?.flatten().next().is_some();
+    if new_has_models || !old.is_dir() {
+        return Ok(false);
+    }
+    copy_dir_recursive(&old, &new)?;
+    Ok(true)
+}
+
+/// Best-effort миграция моделей OCR при старте (версия 0.82).
+pub fn migrate_legacy_models() -> bool {
+    let Some(data) = dirs::data_dir() else {
+        return false;
+    };
+    let old = data.join(crate::config::LEGACY_APP_DIR);
+    let new = data.join(crate::config::APP_DIR);
+    match migrate_models_in(&old, &new) {
+        Ok(true) => {
+            tracing::info!(
+                old = %old.display(),
+                new = %new.display(),
+                "модели OCR перенесены из screen-translator в mst"
+            );
+            true
+        }
+        Ok(false) => false,
+        Err(e) => {
+            tracing::warn!("не удалось перенести модели OCR: {e}");
+            false
+        }
+    }
 }
 
 /// Каталог выбранного профиля моделей.
@@ -696,5 +750,35 @@ mod tests {
                 "SHA-256 не hex: {url}"
             );
         }
+    }
+
+
+    /// 0.81 → 0.82: уже скачанные модели копируются из старого каталога
+    /// screen-translator в mst и не скачиваются заново.
+    #[test]
+    fn legacy_models_are_migrated_once() {
+        let base = std::env::temp_dir().join(format!(
+            "mst-models-migrate-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let old_root = base.join("screen-translator");
+        let new_root = base.join("mst");
+        fs::create_dir_all(old_root.join("models/cyrillic")).unwrap();
+        fs::write(old_root.join("models/det.onnx"), b"det").unwrap();
+        fs::write(old_root.join("models/cyrillic/rec.onnx"), b"rec").unwrap();
+
+        assert!(migrate_models_in(&old_root, &new_root).unwrap());
+        assert_eq!(fs::read(new_root.join("models/det.onnx")).unwrap(), b"det");
+        assert_eq!(
+            fs::read(new_root.join("models/cyrillic/rec.onnx")).unwrap(),
+            b"rec"
+        );
+        // Повторный запуск ничего не делает и не перезаписывает модели.
+        assert!(!migrate_models_in(&old_root, &new_root).unwrap());
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -301,7 +301,7 @@ async fn setup(
     let pipewire = gst::ElementFactory::make("pipewiresrc")
         .property("fd", raw_fd)
         .property("path", node_id.to_string())
-        .property("client-name", "screen-translator")
+        .property("client-name", "mst")
         .property("do-timestamp", true)
         .build()
         .context("make pipewiresrc")?;

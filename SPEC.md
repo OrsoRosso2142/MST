@@ -27,7 +27,7 @@
 * **Видеопоток PipeWire:** `gstreamer` + `gstreamer-app` + `gstreamer-video` (элемент `pipewiresrc` -> `appsink`).
 * **OCR-движок:** `ort` (официальные биндинги ONNX Runtime, CPU execution provider) + `image` (для ресайза, кропа и нормализации тензоров). Модели: **PP-OCRv4** (файлы `det.onnx`, `rec.onnx`, `dict.txt`).
 * **HTTP и Прокси:** `reqwest` (с фичами `json`, `rustls-tls`, `socks`).
-* **Конфигурация и кэш:** `serde`, `serde_json`, `dirs` (хранение в `~/.config/screen-translator/`).
+* **Конфигурация и кэш:** `serde`, `serde_json`, `dirs` (хранение в `~/.config/mst/`).
 * **Секреты:** `keyring` (интеграция с GNOME Keyring / Secret Service; fallback — файл `secrets.json` с правами `0600`).
 * **Системный трей:** `ksni` (нативный StatusNotifierItem / AppIndicator для Ubuntu GNOME).
 * **Логирование:** `tracing` + `tracing-subscriber` + `tracing-appender` (ротация логов).
@@ -79,7 +79,7 @@
 * Корректный пересчёт логических координат окна в физические пиксели буфера PipeWire (учёт дробного масштабирования GNOME 125%/150% и мультимониторных конфигураций).
 
 ### 4.2. Локальный OCR (`ort` + PaddleOCR)
-* Автоматическая загрузка моделей (`det.onnx`, `rec.onnx`, словари языков) в `~/.local/share/screen-translator/models/` при первом запуске (если отсутствуют).
+* Автоматическая загрузка моделей (`det.onnx`, `rec.onnx`, словари языков) в `~/.local/share/mst/models/` при первом запуске (если отсутствуют).
 * Реализация препроцессинга (нормализация, ресайз кратно 32) и постобработки (DBNet polygon/box extraction для детекции, CTC greedy decoding для распознавания).
 * Настройки: выбор языка OCR, порог уверенности (confidence threshold), минимальная длина строки, опциональный апскейл/повышение контраста для мелкого шрифта.
 * Сохранение bounding boxes (координат) каждого распознанного блока для режима наложения.

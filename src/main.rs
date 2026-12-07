@@ -2,7 +2,7 @@
 //!
 //! On top of the Stage 0 capture/overlay work it adds:
 //!   * a full-screen region selector, and
-//!   * a persisted `~/.config/screen-translator/config.json` holding the portal
+//!   * a persisted `~/.config/mst/config.json` holding the portal
 //!     `restore_token` plus the selected region in physical stream pixels.
 //!
 //! Run with `cargo run` (optionally `WINIT_UNIX_BACKEND=x11 cargo run` to test
@@ -81,6 +81,10 @@ fn main() -> anyhow::Result<()> {
     icon::install_desktop_icon();
     icon::install_file_icon();
 
+    // Одноразовая миграция 0.81 → 0.82: уже скачанные модели OCR переносятся
+    // из ~/.local/share/screen-translator/models в ~/.local/share/mst/models.
+    ocr::models::migrate_legacy_models();
+
     let store = Arc::new(config::Store::load());
     let cfg = store.snapshot();
     let force_selection = matches!(requested, Some(shared::Command::SelectArea));
@@ -89,7 +93,7 @@ fn main() -> anyhow::Result<()> {
         config = %store.path().display(),
         has_restore_token = cfg.restore_token.is_some(),
         need_selection,
-        "starting screen-translator"
+        "starting mst"
     );
 
     let shared = shared::Shared::new();

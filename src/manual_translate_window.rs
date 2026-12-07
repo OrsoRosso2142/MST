@@ -8,7 +8,7 @@
 //! `Job::TranslateManual`): выбранный движок (Google, Yandex, Lingva,
 //! MyMemory, OpenRouter), прокси, API‑ключи, LRU‑кэш и глоссарий. Видимость,
 //! позиция и размер окна хранятся в
-//! `~/.config/screen-translator/config.json` (`ui.manual_translate_window*`).
+//! `~/.config/mst/config.json` (`ui.manual_translate_window*`).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -335,11 +335,28 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>, job_tx: &JobSend
                 // Обмен языков местами доступен только для конкретного языка
                 // (для «Авто» менять нечего).
                 let can_swap = cfg.translate.source_lang != "auto";
+                let button = theme::square_button(ui, 22.0, can_swap);
+                let pressed = can_swap && button.is_pointer_button_down_on();
+                let arrow_rect = if pressed {
+                    button.rect.shrink(4.0).translate(vec2(1.0, 1.0))
+                } else {
+                    button.rect.shrink(4.0)
+                };
+                theme::paint_swap_arrows(
+                    ui.painter(),
+                    arrow_rect,
+                    if can_swap {
+                        theme::TEXT
+                    } else {
+                        theme::BEVEL_SHADOW
+                    },
+                );
                 if theme::tooltip(
-                    theme::button_enabled(ui, "⇄", can_swap),
+                    button,
                     "Поменять языки оригинала и перевода местами",
                 )
                 .clicked()
+                    && can_swap
                 {
                     let source = cfg.translate.source_lang.clone();
                     let target = cfg.translate.target_lang.clone();

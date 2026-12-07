@@ -1,5 +1,5 @@
 //! Secret storage: GNOME Keyring / Secret Service via `keyring`, with a
-//! `~/.config/screen-translator/secrets.json` fallback created with mode 0600.
+//! `~/.config/mst/secrets.json` fallback created with mode 0600.
 //!
 //! All keyring access happens on the calling thread at `load()`/`set()` time;
 //! `get()` is purely in-memory so it is safe to call from inside the tokio
@@ -14,7 +14,10 @@ use std::sync::Mutex;
 
 use anyhow::{Context, Result};
 
-const SERVICE: &str = "screen-translator";
+/// Новый идентификатор службы ключей (версия 0.82).
+const SERVICE: &str = crate::config::APP_DIR;
+/// Прежний идентификатор — только для чтения старых ключей при миграции.
+const LEGACY_SERVICE: &str = crate::config::LEGACY_APP_DIR;
 const KEYS: [&str; 4] = [
     "proxy_password",
     "google_cloud_key",
@@ -38,12 +41,35 @@ impl Secrets {
         };
         let mut in_keyring = HashSet::new();
         for key in KEYS {
+            let mut value = None;
+            let mut stored_in_new = false;
             if let Ok(entry) = keyring::Entry::new(SERVICE, key)
-                && let Ok(value) = entry.get_password()
-                && !value.is_empty()
+                && let Ok(found) = entry.get_password()
+                && !found.is_empty()
             {
-                cache.insert(key.to_string(), value);
-                in_keyring.insert(key.to_string());
+                value = Some(found);
+                stored_in_new = true;
+            }
+            // Миграция 0.81 → 0.82: ключ ещё лежит в старой службе
+            // screen-translator — читаем и перезаписываем в mst.
+            if value.is_none()
+                && let Ok(entry) = keyring::Entry::new(LEGACY_SERVICE, key)
+                && let Ok(found) = entry.get_password()
+                && !found.is_empty()
+            {
+                if let Ok(new_entry) = keyring::Entry::new(SERVICE, key)
+                    && new_entry.set_password(&found).is_ok()
+                {
+                    stored_in_new = true;
+                }
+                tracing::info!(key, "секрет перенесён из screen-translator в mst");
+                value = Some(found);
+            }
+            if let Some(found) = value {
+                cache.insert(key.to_string(), found);
+                if stored_in_new {
+                    in_keyring.insert(key.to_string());
+                }
             }
         }
         Self {
@@ -172,11 +198,11 @@ impl Secrets {
     }
 }
 
-/// `~/.config/screen-translator/secrets.json`.
+/// `~/.config/mst/secrets.json`.
 fn secrets_path() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("screen-translator")
+        .join(crate::config::APP_DIR)
         .join("secrets.json")
 }
 

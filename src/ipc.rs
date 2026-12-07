@@ -11,12 +11,12 @@ use crate::shared::{Command, Shared};
 /// Таймаут чтения команды от клиента: зависший клиент не блокирует поток IPC.
 const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// `$XDG_RUNTIME_DIR/screen-translator.sock` (fallback `/tmp`).
+/// `$XDG_RUNTIME_DIR/mst.sock` (fallback `/tmp`).
 pub fn socket_path() -> PathBuf {
     std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join("screen-translator.sock")
+        .join("mst.sock")
 }
 
 /// Отвечает ли кто-нибудь на этом адресе (удаётся ли подключиться).
@@ -117,15 +117,15 @@ mod tests {
     fn temp_socket(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("mst-ipc-{}-{name}", std::process::id()));
         fs::create_dir_all(&dir).expect("temp dir");
-        dir.join("screen-translator.sock")
+        dir.join("mst.sock")
     }
 
-    /// Имя сокета остаётся совместимым с уже установленными копиями MST.
+    /// Имя сокета — `mst.sock` (версия 0.82).
     #[test]
-    fn socket_name_stays_compatible() {
+    fn socket_name_is_mst() {
         assert_eq!(
             socket_path().file_name().and_then(|n| n.to_str()),
-            Some("screen-translator.sock")
+            Some("mst.sock")
         );
     }
 
