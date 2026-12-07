@@ -1,6 +1,6 @@
 //! Translation engines, LRU cache and the async translation worker.
 //!
-//! A single [`Translator`] trait backs all five engines. The trait returns
+//! A single [`Translator`] trait backs all seven engines. The trait returns
 //! pinned boxed futures (instead of `async fn`) purely so it stays
 //! `dyn`-compatible without pulling in an external `async-trait` crate.
 
@@ -8,6 +8,8 @@ pub mod cache;
 pub mod glossary;
 pub mod google;
 pub mod google_free;
+pub mod lingva;
+pub mod mymemory;
 pub mod openrouter;
 pub mod proxy;
 pub mod worker;
@@ -63,16 +65,21 @@ pub trait Translator: Send + Sync {
 pub enum EngineKind {
     GoogleFree,
     YandexFree,
+    Lingva,
+    MyMemory,
     GoogleCloud,
     Yandex,
     OpenRouter,
 }
 
 impl EngineKind {
-    /// Все движки в порядке отображения в выпадающих списках (версия 0.65).
-    pub const ALL: [EngineKind; 5] = [
+    /// Все движки в порядке отображения в выпадающих списках (версия 0.7):
+    /// сначала бесплатные (без ключей и капчи), затем облачные.
+    pub const ALL: [EngineKind; 7] = [
         EngineKind::GoogleFree,
         EngineKind::YandexFree,
+        EngineKind::Lingva,
+        EngineKind::MyMemory,
         EngineKind::GoogleCloud,
         EngineKind::Yandex,
         EngineKind::OpenRouter,
@@ -81,6 +88,8 @@ impl EngineKind {
     pub fn parse(s: &str) -> Self {
         match s {
             "yandex_free" => Self::YandexFree,
+            "lingva" => Self::Lingva,
+            "mymemory" => Self::MyMemory,
             "google_cloud" => Self::GoogleCloud,
             "yandex" => Self::Yandex,
             "openrouter" => Self::OpenRouter,
@@ -92,6 +101,8 @@ impl EngineKind {
         match self {
             Self::GoogleFree => "google_free",
             Self::YandexFree => "yandex_free",
+            Self::Lingva => "lingva",
+            Self::MyMemory => "mymemory",
             Self::GoogleCloud => "google_cloud",
             Self::Yandex => "yandex",
             Self::OpenRouter => "openrouter",
@@ -102,6 +113,8 @@ impl EngineKind {
         match self {
             Self::GoogleFree => "Google (бесплатный)",
             Self::YandexFree => yandex_free::ENGINE_NAME,
+            Self::Lingva => lingva::ENGINE_NAME,
+            Self::MyMemory => mymemory::ENGINE_NAME,
             Self::GoogleCloud => "Google Cloud v2",
             Self::Yandex => "Yandex Cloud v2",
             Self::OpenRouter => "OpenRouter",
@@ -125,6 +138,14 @@ pub fn build_engine(
     match EngineKind::parse(&cfg.engine) {
         EngineKind::GoogleFree => Arc::new(google_free::GoogleFree::new(client)),
         EngineKind::YandexFree => Arc::new(yandex_free::YandexFreeTranslator::new(client)),
+        EngineKind::Lingva => Arc::new(lingva::LingvaTranslator::new(
+            client,
+            cfg.lingva_url.clone(),
+        )),
+        EngineKind::MyMemory => Arc::new(mymemory::MyMemoryTranslator::new(
+            client,
+            cfg.mymemory_email.clone(),
+        )),
         EngineKind::GoogleCloud => Arc::new(google::GoogleCloud::new(
             client,
             key("google_cloud_key", &cfg.google_cloud_key),

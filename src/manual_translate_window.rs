@@ -5,8 +5,9 @@
 //! а закрытие крестиком `×` скрывает только это окно, не завершая программу.
 //!
 //! Перевод использует тот же пайплайн, что и автоперевод (`translate::worker`,
-//! `Job::TranslateManual`): выбранный движок (Google, Yandex, OpenRouter), прокси,
-//! API‑ключи, LRU‑кэш и глоссарий. Видимость, позиция и размер окна хранятся в
+//! `Job::TranslateManual`): выбранный движок (Google, Yandex, Lingva,
+//! MyMemory, OpenRouter), прокси, API‑ключи, LRU‑кэш и глоссарий. Видимость,
+//! позиция и размер окна хранятся в
 //! `~/.config/screen-translator/config.json` (`ui.manual_translate_window*`).
 
 use std::sync::Arc;
@@ -668,17 +669,19 @@ mod tests {
         );
     }
 
-    /// В окне ручного перевода доступны все пять провайдеров, включая новый
-    /// бесплатный Яндекс; строка селектора помещается в минимальную ширину
-    /// (версия 0.65).
+    /// В окне ручного перевода доступны все семь провайдеров, включая новые
+    /// бесплатные Lingva Translate и MyMemory; строка селектора помещается в
+    /// минимальную ширину (версия 0.7).
     #[test]
-    fn provider_selector_lists_all_five_engines() {
+    fn provider_selector_lists_all_seven_engines() {
         let labels: Vec<&str> = EngineKind::ALL.iter().map(|kind| kind.label()).collect();
         assert_eq!(
             labels,
             vec![
                 "Google (бесплатный)",
                 "Yandex (бесплатный)",
+                "Lingva Translate (бесплатный)",
+                "MyMemory (бесплатный)",
                 "Google Cloud v2",
                 "Yandex Cloud v2",
                 "OpenRouter",

@@ -1,10 +1,15 @@
-# MST_0.66 (Mishenkin Screen Translator)
+# MST_0.7 (Mishenkin Screen Translator)
 
 **MST — Mishenkin Screen Translator** — лёгкий экранный переводчик на Rust для
 Linux (Wayland / X11) в стиле Windows 2000: захват области экрана, локальный
-OCR (PP-OCR) и перевод через Google, Yandex (включая бесплатный) или
-OpenRouter. Результат показывается в главном окне, в прозрачном оверлее поверх
-оригинала или в отдельном окне ручного перевода.
+OCR (PP-OCR) и перевод через Google, Yandex, Lingva Translate, MyMemory
+(включая бесплатные) или OpenRouter. Результат показывается в главном окне, в
+прозрачном оверлее поверх оригинала или в отдельном окне ручного перевода.
+
+Бесплатные движки без API-ключей и капчи: **Google (бесплатный)**,
+**Yandex (бесплатный)**, **Lingva Translate** и **MyMemory**. Приложение
+использует ровно выбранный провайдер — без скрытого авто-переключения на
+другой сервис.
 
 ## Системные зависимости (Ubuntu 26.04 / Debian)
 
@@ -22,14 +27,14 @@ sudo apt install -y build-essential pkg-config libgstreamer1.0-dev \
 
 ```bash
 cargo build --release
-cp -f target/release/MST MST_0.66
+cp -f target/release/MST MST_0.7
 
 # значок файла бинарника (необязательно, нужен gio):
-gio set "$(pwd)/MST_0.66" metadata::custom-icon "file://$(pwd)/assets/icon.png"
+gio set "$(pwd)/MST_0.7" metadata::custom-icon "file://$(pwd)/assets/icon.png"
 
-./MST_0.66
+./MST_0.7
 # точный оверлей на Wayland — через XWayland:
-WINIT_UNIX_BACKEND=x11 ./MST_0.66
+WINIT_UNIX_BACKEND=x11 ./MST_0.7
 ```
 
 При каждом запуске актуальный фирменный значок MST перезаписывается в
@@ -40,13 +45,13 @@ WINIT_UNIX_BACKEND=x11 ./MST_0.66
 ### Основные CLI-флаги
 
 ```bash
-./MST_0.66 --toggle            # показать/скрыть окно (по умолчанию)
-./MST_0.66 --select-area       # выбрать область экрана
-./MST_0.66 --translate-now     # захват → OCR → перевод
-./MST_0.66 --overlay           # включить/выключить оверлей
-./MST_0.66 --pause             # пауза / старт
-./MST_0.66 --quit              # выход
-./MST_0.66 --install-autostart # автозапуск ~/.config/autostart/mst.desktop
+./MST_0.7 --toggle            # показать/скрыть окно (по умолчанию)
+./MST_0.7 --select-area       # выбрать область экрана
+./MST_0.7 --translate-now     # захват → OCR → перевод
+./MST_0.7 --overlay           # включить/выключить оверлей
+./MST_0.7 --pause             # пауза / старт
+./MST_0.7 --quit              # выход
+./MST_0.7 --install-autostart # автозапуск ~/.config/autostart/mst.desktop
 ```
 
 ## Первый запуск

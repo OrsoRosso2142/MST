@@ -26,7 +26,8 @@ pub struct Region {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TranslateConfig {
-    /// `google_free` | `yandex_free` | `google_cloud` | `yandex` | `openrouter`.
+    /// `google_free` | `yandex_free` | `lingva` | `mymemory` | `google_cloud` |
+    /// `yandex` | `openrouter`.
     pub engine: String,
     /// Source language code, `"auto"` for autodetection.
     pub source_lang: String,
@@ -37,6 +38,12 @@ pub struct TranslateConfig {
     pub yandex_folder: String,
     pub openrouter_key: String,
     pub openrouter_model: String,
+    /// Свой адрес зеркала Lingva Translate (пусто — встроенный список).
+    #[serde(default)]
+    pub lingva_url: String,
+    /// Необязательный email для MyMemory (параметр `de`, увеличивает лимит).
+    #[serde(default)]
+    pub mymemory_email: String,
     /// Term replacements `[[from, to], ...]`.
     pub glossary: Vec<[String; 2]>,
     /// Lines that should never be translated.
@@ -54,6 +61,8 @@ impl Default for TranslateConfig {
             yandex_folder: String::new(),
             openrouter_key: String::new(),
             openrouter_model: "meta-llama/llama-3.1-8b-instruct".to_string(),
+            lingva_url: String::new(),
+            mymemory_email: String::new(),
             glossary: Vec::new(),
             ignore: Vec::new(),
         }
@@ -875,5 +884,32 @@ mod tests {
         assert_eq!(cfg.ocr.lang, "ru");
         // «Авто» в переводе остаётся «Авто»: язык определяет движок перевода.
         assert_eq!(cfg.translate.source_lang, "auto");
+    }
+
+    /// Настройки новых бесплатных движков по умолчанию пустые, сохраняются и
+    /// читаются старым конфигом без этих полей (версия 0.7).
+    #[test]
+    fn lingva_and_mymemory_settings_default_and_roundtrip() {
+        let defaults = TranslateConfig::default();
+        assert!(defaults.lingva_url.is_empty());
+        assert!(defaults.mymemory_email.is_empty());
+
+        let mut cfg = Config::default();
+        cfg.translate.lingva_url = "https://lingva.example".to_string();
+        cfg.translate.mymemory_email = "user@example.com".to_string();
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.translate.lingva_url, "https://lingva.example");
+        assert_eq!(back.translate.mymemory_email, "user@example.com");
+        assert_eq!(back.translate.engine, "google_free");
+
+        // Старый конфиг без новых полей подхватывается с пустыми значениями.
+        let old: Config = serde_json::from_str(
+            r#"{"translate": {"engine": "lingva", "source_lang": "auto", "target_lang": "ru"}}"#,
+        )
+        .unwrap();
+        assert_eq!(old.translate.engine, "lingva");
+        assert!(old.translate.lingva_url.is_empty());
+        assert!(old.translate.mymemory_email.is_empty());
     }
 }

@@ -111,10 +111,14 @@ fn session_key(
     keys: &ApiKeys,
 ) -> String {
     format!(
-        "{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
         cfg.engine,
         cfg.openrouter_model,
         cfg.yandex_folder,
+        // Смена адреса зеркала Lingva или email MyMemory пересоздаёт движок:
+        // оба значения попадают в конструктор при создании сессии.
+        cfg.lingva_url,
+        cfg.mymemory_email,
         cache::sha256_hex(&keys.google_cloud),
         cache::sha256_hex(&keys.yandex),
         cache::sha256_hex(&keys.openrouter),
@@ -838,7 +842,7 @@ impl Default for Retry {
 }
 
 /// Минимальный интервал между последовательными запросами к бесплатным
-/// веб-эндпоинтам (Google и Яндекс) — **1.5 с** (версия 0.65).
+/// веб-эндпоинтам (Google, Яндекс, Lingva, MyMemory) — **1.5 с** (версия 0.7).
 ///
 /// Бесплатные неофициальные endpoint’ы отвечают `HTTP 429` при частых
 /// обращениях. Даже если пользователь печатает быстро, воркер выдерживает этот
@@ -880,10 +884,14 @@ async fn await_free_web_slot(cancel: &CancellationToken) -> Result<()> {
 }
 
 /// Относится ли движок к бесплатным веб-эндпоинтам (для них действует
-/// rate-limit): «Google (бесплатный)» и «Yandex (бесплатный)» (версия 0.65).
+/// rate-limit): «Google (бесплатный)», «Yandex (бесплатный)»,
+/// «Lingva Translate (бесплатный)» и «MyMemory (бесплатный)» (версия 0.7).
 fn is_free_web_engine(engine: &dyn Translator) -> bool {
     let name = engine.name();
-    name == EngineKind::GoogleFree.label() || name == EngineKind::YandexFree.label()
+    name == EngineKind::GoogleFree.label()
+        || name == EngineKind::YandexFree.label()
+        || name == EngineKind::Lingva.label()
+        || name == EngineKind::MyMemory.label()
 }
 
 /// Up to three attempts (initial + 2 retries) with exponential backoff.
@@ -914,9 +922,9 @@ async fn translate_with_policy(
         if cancel.is_cancelled() {
             return Err(cancelled());
         }
-        // Для бесплатных веб-движков (Google/Yandex) выдерживаем минимальный
-        // интервал между запросами (версия 0.65): новый текст ждёт своей
-        // очереди асинхронно.
+        // Для бесплатных веб-движков (Google/Яндекс/Lingva/MyMemory)
+        // выдерживаем минимальный интервал между запросами (версия 0.7):
+        // новый текст ждёт своей очереди асинхронно.
         if is_free_web_engine(engine) {
             await_free_web_slot(cancel).await?;
         }
@@ -1169,12 +1177,14 @@ mod tests {
         }
     }
 
-    /// Бесплатные Google и Yandex попадают под общий rate-limit, платные — нет
-    /// (версия 0.65).
+    /// Бесплатные Google, Yandex, Lingva и MyMemory попадают под общий
+    /// rate-limit, платные — нет (версия 0.7).
     #[test]
     fn free_web_engines_are_rate_limited() {
         assert!(is_free_web_engine(&Named(EngineKind::GoogleFree.label())));
         assert!(is_free_web_engine(&Named(EngineKind::YandexFree.label())));
+        assert!(is_free_web_engine(&Named(EngineKind::Lingva.label())));
+        assert!(is_free_web_engine(&Named(EngineKind::MyMemory.label())));
         assert!(!is_free_web_engine(&Named(EngineKind::GoogleCloud.label())));
         assert!(!is_free_web_engine(&Named(EngineKind::Yandex.label())));
         assert!(!is_free_web_engine(&Named(EngineKind::OpenRouter.label())));
@@ -1287,6 +1297,14 @@ mod tests {
         let mut other_key = empty_keys();
         other_key.openrouter = "sk-or-1".to_string();
         assert_ne!(base, session_key(&cfg, &proxy, "", &other_key));
+
+        // Свой адрес зеркала Lingva и email MyMemory меняют сессию.
+        let mut other_lingva = cfg.clone();
+        other_lingva.lingva_url = "https://mirror.example".to_string();
+        assert_ne!(base, session_key(&other_lingva, &proxy, "", &keys));
+        let mut other_mymemory = cfg.clone();
+        other_mymemory.mymemory_email = "user@example.com".to_string();
+        assert_ne!(base, session_key(&other_mymemory, &proxy, "", &keys));
 
         assert_ne!(base, session_key(&cfg, &proxy, "hunter2", &keys));
     }
