@@ -933,6 +933,99 @@ pub fn window_button(painter: &egui::Painter, rect: Rect, pressed: bool, glyph: 
     }
 }
 
+/// Результат отрисовки заголовка модального окна Win2000.
+#[derive(Clone, Copy, Debug)]
+pub struct TitleBarAction {
+    /// Пользователь нажал квадратную кнопку `×`.
+    pub close_clicked: bool,
+    /// Смещение перетаскивания за заголовок (в точках).
+    pub drag_delta: Vec2,
+}
+
+/// Нарисовать контрастный синий заголовок окна Windows 2000 с белым жирным
+/// текстом и классической квадратной кнопкой `×` с 3D-фаской.
+///
+/// Единый заголовок для всех вторичных и модальных окон приложения, чтобы нигде
+/// не оставалось неконтрастной серой шапки egui.
+pub fn modal_title_bar(ui: &mut egui::Ui, title: &str, height: f32) -> TitleBarAction {
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click_and_drag());
+    title_bar_background(ui.painter(), rect, true, 1.0);
+
+    let side = 16.0;
+    let close_rect = Rect::from_min_size(
+        pos2(rect.right() - 3.0 - side, rect.center().y - side * 0.5),
+        vec2(side, side),
+    );
+    let close = ui.interact(close_rect, ui.id().with("mst-modal-close"), Sense::click());
+    window_button(
+        ui.painter(),
+        close_rect,
+        close.is_pointer_button_down_on(),
+        WindowGlyph::Close,
+    );
+    text_bold(
+        ui.painter(),
+        pos2(rect.left() + 6.0, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        title,
+        FontId::proportional(12.0),
+        TITLE_TEXT,
+    );
+
+    TitleBarAction {
+        close_clicked: close.clicked(),
+        drag_delta: if response.dragged() {
+            response.drag_delta()
+        } else {
+            Vec2::ZERO
+        },
+    }
+}
+
+/// Единое модальное / всплывающее окно в стиле Windows 2000.
+///
+/// Отключает стандартную серую шапку egui (`title_bar(false)`), рисует фирменный
+/// синий заголовок [`modal_title_bar`] (с кнопкой `×` и перетаскиванием за
+/// заголовок) и обводит окно толстой объёмной рамкой [`window_border`]. Позиция
+/// окна сохраняется в `pos` после перетаскивания.
+///
+/// Возвращает `true`, если пользователь нажал `×`.
+pub fn modal_window(
+    ctx: &egui::Context,
+    id: &str,
+    title: &str,
+    pos: &mut Pos2,
+    default_width: f32,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let mut close = false;
+    let frame = egui::Frame::NONE.fill(FACE).inner_margin(Margin::same(7));
+    let response = egui::Window::new(title)
+        .id(egui::Id::new(id))
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(true)
+        .movable(false)
+        .current_pos(*pos)
+        .default_width(default_width)
+        .frame(frame)
+        .show(ctx, |ui| {
+            let action = modal_title_bar(ui, title, 22.0);
+            if action.close_clicked {
+                close = true;
+            }
+            *pos += action.drag_delta;
+            ui.add_space(4.0);
+            add_contents(ui);
+        });
+    if let Some(inner) = &response {
+        let painter = ctx.layer_painter(inner.response.layer_id);
+        window_border(&painter, inner.response.rect);
+    }
+    close
+}
+
 /// Вписать изображение `image_size` в `container` с сохранением пропорций и
 /// центрированием (поля letterbox по краям, картинка не обрезается).
 pub fn fit_rect(container: Rect, image_size: Vec2) -> Rect {
@@ -1180,6 +1273,18 @@ mod tests {
                 window_button(ui.painter(), rect, false, glyph);
                 window_button(ui.painter(), rect, true, glyph);
             }
+        });
+    }
+
+    /// Единый заголовок модальных окон рисуется без окна и возвращает действие.
+    #[test]
+    fn modal_title_bar_renders_headless() {
+        egui::__run_test_ui(|ui| {
+            apply(ui.ctx(), 13.0);
+            let action = modal_title_bar(ui, "О программе MST", 22.0);
+            // Без ввода клика и перетаскивания действия пустые.
+            assert!(!action.close_clicked);
+            assert_eq!(action.drag_delta, Vec2::ZERO);
         });
     }
 

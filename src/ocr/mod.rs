@@ -21,7 +21,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
-use image::{imageops, RgbaImage};
+use image::{imageops, Rgba, RgbaImage};
 use ort::session::Session;
 
 use crate::shared::{Paragraph, Shared, TextLine};
@@ -570,7 +570,33 @@ fn run_worker(
         if forced || !has_done || frame_changed(&done, &clean_hash) {
             let mut deferred = false;
             let started = Instant::now();
-            match engine.recognize(&clean) {
+            // Защита от чтения собственного интерфейса: закрашиваем в копии
+            // кадра области, занятые окнами MST (главным и окном перевода).
+            // Кадр клонируется только если есть реальное пересечение.
+            let windows = shared.mst_windows();
+            let masked_frame;
+            let ocr_ref: &RgbaImage = if windows.is_empty() {
+                clean.as_ref()
+            } else {
+                let (spx, spy) = cfg.stream_position.unwrap_or((0, 0));
+                let (rx, ry) = cfg
+                    .region
+                    .map(|r| (r.x.max(0), r.y.max(0)))
+                    .unwrap_or((0, 0));
+                let origin = (spx + rx, spy + ry);
+                let overlaps = windows
+                    .iter()
+                    .any(|w| window_intersection(clean.dimensions(), origin, *w, MST_MASK_PADDING).is_some());
+                if overlaps {
+                    let mut img = (*clean).clone();
+                    mask_mst_windows(&mut img, origin, &windows, MST_MASK_PADDING);
+                    masked_frame = img;
+                    &masked_frame
+                } else {
+                    clean.as_ref()
+                }
+            };
+            match engine.recognize(ocr_ref) {
                 Ok((lines, paragraphs)) => {
                     let preview: String = paragraphs
                         .iter()
@@ -733,6 +759,69 @@ fn auto_due(last_auto: Option<Instant>, interval_ms: u64) -> bool {
         .map(|at| at.elapsed().as_millis() as u64 >= interval_ms)
         .unwrap_or(true)
 }
+
+/// Нейтральный серый цвет, которым закрашиваются окна MST в кадре OCR.
+const MST_MASK_COLOR: [u8; 4] = [0x80, 0x80, 0x80, 0xFF];
+/// Дополнительный запас вокруг окна MST при маскировании, px (2–4 по ТЗ).
+const MST_MASK_PADDING: i32 = 3;
+
+/// Пересечение прямоугольника окна с кадром в локальных координатах кадра.
+///
+/// `frame_size` — размеры кадра `(w, h)`, `origin` — экранная (физическая)
+/// координата пикселя `(0, 0)` кадра, `window` — окно `[x, y, w, h]` в тех же
+/// физических координатах рабочего стола, `padding` — запас вокруг окна.
+/// Возвращает локальный прямоугольник `[x, y, w, h]` или `None`, если окно не
+/// пересекается с кадром.
+fn window_intersection(
+    frame_size: (u32, u32),
+    origin: (i32, i32),
+    window: [i32; 4],
+    padding: i32,
+) -> Option<[u32; 4]> {
+    let (fw, fh) = (frame_size.0 as i32, frame_size.1 as i32);
+    if window[2] <= 0 || window[3] <= 0 || fw <= 0 || fh <= 0 {
+        return None;
+    }
+    // Окно в координатах кадра (пиксель кадра (0,0) — экранная точка `origin`).
+    let wx = window[0] - origin.0;
+    let wy = window[1] - origin.1;
+    let x0 = (wx - padding).max(0);
+    let y0 = (wy - padding).max(0);
+    let x1 = (wx + window[2] + padding).min(fw);
+    let y1 = (wy + window[3] + padding).min(fh);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some([x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32])
+}
+
+/// Закрасить в кадре области, закрытые окнами MST, нейтральным серым, чтобы
+/// детектор и распознаватель полностью игнорировали текст внутри интерфейса
+/// приложения (и не переводили собственный перевод по кругу).
+///
+/// Возвращает количество окон, которые действительно пересеклись с кадром.
+fn mask_mst_windows(
+    frame: &mut RgbaImage,
+    origin: (i32, i32),
+    windows: &[[i32; 4]],
+    padding: i32,
+) -> usize {
+    let size = frame.dimensions();
+    let mut masked = 0;
+    for &window in windows {
+        let Some([x, y, w, h]) = window_intersection(size, origin, window, padding) else {
+            continue;
+        };
+        masked += 1;
+        for yy in y..y + h {
+            for xx in x..x + w {
+                frame.put_pixel(xx, yy, Rgba(MST_MASK_COLOR));
+            }
+        }
+    }
+    masked
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -955,5 +1044,60 @@ mod tests {
         assert_eq!(lines[0].text, "Google");
         // Порог — не ниже требуемых 0.45 (проверяется на этапе компиляции).
         const { assert!(REC_MIN_CONF >= 0.45) };
+    }
+
+    /// Пересечение прямоугольника окна с кадром считается в локальных
+    /// координатах кадра и обрезается по его границам.
+    #[test]
+    fn window_intersection_is_clamped_to_the_frame() {
+        // Окно целиком внутри кадра (origin кадра — (100, 100)).
+        assert_eq!(
+            window_intersection((200, 200), (100, 100), [120, 130, 40, 30], 0),
+            Some([20, 30, 40, 30])
+        );
+        // Запас расширяет область, но не выходит за край кадра.
+        assert_eq!(
+            window_intersection((200, 200), (0, 0), [0, 0, 40, 30], 3),
+            Some([0, 0, 43, 33])
+        );
+        // Окно, прижатое к правому нижнему краю, обрезается по кадру.
+        assert_eq!(
+            window_intersection((200, 200), (0, 0), [180, 190, 100, 100], 3),
+            Some([177, 187, 23, 13])
+        );
+        // Окно вне кадра — пересечения нет.
+        assert_eq!(
+            window_intersection((200, 200), (0, 0), [500, 500, 40, 40], 0),
+            None
+        );
+        // Нулевые/отрицательные размеры окна игнорируются.
+        assert_eq!(
+            window_intersection((200, 200), (0, 0), [10, 10, 0, 40], 0),
+            None
+        );
+    }
+
+    /// Маскирование закрашивает пересекающуюся часть кадра нейтральным серым, а
+    /// фон вокруг неё остаётся нетронутым (детектор эти окна уже не увидит).
+    #[test]
+    fn mask_blanks_the_overlapping_window_region() {
+        let mut frame = solid(100, 80, 0xFF);
+        let masked = mask_mst_windows(&mut frame, (0, 0), &[[20, 10, 40, 30]], 0);
+        assert_eq!(masked, 1);
+        // Внутри окна — серый 0x80.
+        assert_eq!(frame.get_pixel(30, 20).0, MST_MASK_COLOR);
+        assert_eq!(frame.get_pixel(59, 39).0, MST_MASK_COLOR);
+        // За пределами окна фон не изменился.
+        assert_eq!(frame.get_pixel(10, 5).0, [0xFF, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(frame.get_pixel(70, 60).0, [0xFF, 0xFF, 0xFF, 0xFF]);
+    }
+
+    /// Окно вне кадра ничего не маскирует и не портит кадр.
+    #[test]
+    fn mask_skips_windows_outside_the_frame() {
+        let mut frame = solid(64, 64, 0x20);
+        let masked = mask_mst_windows(&mut frame, (1000, 1000), &[[10, 10, 40, 40]], 3);
+        assert_eq!(masked, 0);
+        assert!(frame.pixels().all(|p| p.0 == [0x20, 0x20, 0x20, 0xFF]));
     }
 }

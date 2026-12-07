@@ -72,12 +72,16 @@ pub struct TranslatorApp {
     /// Позиция окна настроек (перетаскивается за синий заголовок).
     settings_pos: Option<egui::Pos2>,
     about_open: bool,
+    /// Позиция окна «О программе MST» (перетаскивается за синий заголовок).
+    about_pos: Option<egui::Pos2>,
     /// Открыт диалог подтверждения закрытия (Win2000).
     close_confirm: bool,
     /// Пользователь подтвердил полный выход — системное закрытие не отменяем.
     allow_close: bool,
     initialized: bool,
     font_path: Option<String>,
+    /// Классические значки Windows 2000 для диалогов, предупреждений и статуса.
+    icons: crate::icon::UiIcons,
 }
 
 impl TranslatorApp {
@@ -114,10 +118,12 @@ impl TranslatorApp {
             settings_tab: SettingsTab::Languages,
             settings_pos: None,
             about_open: false,
+            about_pos: None,
             close_confirm: false,
             allow_close: false,
             initialized: false,
             font_path,
+            icons: crate::icon::UiIcons::load(&cc.egui_ctx),
         }
     }
 
@@ -230,6 +236,15 @@ impl TranslatorApp {
         if let Err(e) = self.secrets.set(key, value) {
             tracing::warn!("не удалось сохранить секрет {key}: {e:#}");
         }
+    }
+
+    /// Нарисовать классический значок Win2000 указанного размера в текущем `ui`.
+    fn ui_icon(&self, ui: &mut egui::Ui, kind: crate::icon::IconKind, size: f32) {
+        let id = self.icons.get(kind).id();
+        ui.add(egui::Image::new(egui::load::SizedTexture::new(
+            id,
+            vec2(size, size),
+        )));
     }
 
     /// Очистить сохранённый регион и `restore_token` и сразу предложить
@@ -795,7 +810,10 @@ impl TranslatorApp {
             ui.label(status.clone());
         });
         if let Some(err) = &error {
-            ui.colored_label(theme::ERROR_TEXT, format!("Ошибка: {err}"));
+            ui.horizontal(|ui| {
+                self.ui_icon(ui, crate::icon::IconKind::Warning, 16.0);
+                ui.colored_label(theme::ERROR_TEXT, format!("Ошибка: {err}"));
+            });
         }
 
         // Кнопки и чекбоксы переносятся на следующую строку при сужении окна
@@ -1010,7 +1028,10 @@ impl TranslatorApp {
                 }
             });
             if let Some(err) = &error {
-                ui.colored_label(theme::ERROR_TEXT, format!("Ошибка: {err}"));
+                ui.horizontal(|ui| {
+                    self.ui_icon(ui, crate::icon::IconKind::Warning, 16.0);
+                    ui.colored_label(theme::ERROR_TEXT, format!("Ошибка: {err}"));
+                });
             }
             // В белом поле результата — только перевод: название движка
             // показывается в строке статуса выше, а не вместо пустого текста.
@@ -1069,26 +1090,47 @@ impl TranslatorApp {
         });
     }
 
-    /// Классический статус-бар внизу окна.
+    /// Классический статус-бар внизу окна со значком состояния.
     fn draw_status_bar(&mut self, ui: &mut egui::Ui) {
-        let (status, fps, paused) = {
+        let (status, fps, paused, has_error, translating, mode) = {
             let s = self.shared.lock();
-            (s.status.clone(), s.fps, s.paused)
+            (
+                s.status.clone(),
+                s.fps,
+                s.paused,
+                s.error.is_some(),
+                s.translating,
+                s.mode,
+            )
         };
         let (rect, _) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), 20.0),
             egui::Sense::hover(),
         );
-        let painter = ui.painter();
-        painter.rect_filled(rect, egui::CornerRadius::ZERO, theme::FACE);
-        theme::bevel(painter, rect, false);
         let left = if paused {
             "Пауза — захват приостановлен".to_owned()
         } else {
             status
         };
+        // Значок Win2000 по состоянию (ошибка / загрузка / захват / настройки /
+        // перевод) — компактный 16×16 слева от текста.
+        let kind = status_icon_kind(&left, has_error, paused, translating, mode);
+        let icon_id = self.icons.get(kind).id();
+        let painter = ui.painter();
+        painter.rect_filled(rect, egui::CornerRadius::ZERO, theme::FACE);
+        theme::bevel(painter, rect, false);
+        let icon_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.left() + 4.0, rect.center().y - 8.0),
+            egui::vec2(16.0, 16.0),
+        );
+        painter.image(
+            icon_id,
+            icon_rect,
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
         painter.text(
-            egui::pos2(rect.left() + 6.0, rect.center().y),
+            egui::pos2(rect.left() + 24.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
             left,
             egui::FontId::proportional(11.0),
@@ -1116,66 +1158,17 @@ impl TranslatorApp {
         if !self.settings_open {
             return;
         }
-        let mut open = self.settings_open;
         let mut tab = self.settings_tab;
         let mut pos = self.settings_pos.unwrap_or(egui::pos2(60.0, 60.0));
-        let frame = egui::Frame::NONE
-            .fill(theme::FACE)
-            .inner_margin(egui::Margin::same(7));
-        let response = egui::Window::new("Настройки MST")
-            .id(egui::Id::new("mst-settings-window"))
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(true)
-            .movable(false)
-            .current_pos(pos)
-            .default_width(560.0)
-            .frame(frame)
-            .show(ctx, |ui| {
-                // Контрастный тёмно-синий заголовок Win2000.
-                let (header_rect, header) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), 22.0),
-                    egui::Sense::click_and_drag(),
-                );
-                theme::title_bar_background(ui.painter(), header_rect, true, 1.0);
-
-                // Квадратная кнопка закрытия с 3D-фаской.
-                let side = 16.0;
-                let close_rect = egui::Rect::from_min_size(
-                    egui::pos2(
-                        header_rect.right() - 3.0 - side,
-                        header_rect.center().y - side * 0.5,
-                    ),
-                    egui::vec2(side, side),
-                );
-                let close = ui.interact(
-                    close_rect,
-                    ui.id().with("mst-settings-close"),
-                    egui::Sense::click(),
-                );
-                theme::window_button(
-                    ui.painter(),
-                    close_rect,
-                    close.is_pointer_button_down_on(),
-                    theme::WindowGlyph::Close,
-                );
-                theme::text_bold(
-                    ui.painter(),
-                    egui::pos2(header_rect.left() + 6.0, header_rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    "Настройки MST",
-                    egui::FontId::proportional(12.0),
-                    theme::TITLE_TEXT,
-                );
-                if close.clicked() {
-                    open = false;
-                }
-                // Перетаскивание окна за синий заголовок.
-                if header.dragged() {
-                    pos += header.drag_delta();
-                }
-
-                ui.add_space(4.0);
+        // Единое модальное окно Win2000: контрастный заголовок, кнопка `×`,
+        // перетаскивание за заголовок и толстая объёмная рамка.
+        let close = theme::modal_window(
+            ctx,
+            "mst-settings-window",
+            "Настройки MST",
+            &mut pos,
+            560.0,
+            |ui| {
                 ui.horizontal(|ui| {
                     for (candidate, label) in SettingsTab::ALL {
                         if theme::tab(ui, label, tab == candidate) {
@@ -1194,15 +1187,13 @@ impl TranslatorApp {
                         SettingsTab::Window => self.settings_appearance(ui, ctx, cfg),
                         SettingsTab::System => self.settings_system(ui, ctx),
                     });
-            });
-        // Толстая объёмная рамка окна настроек поверх его края.
-        if let Some(inner) = &response {
-            let painter = ctx.layer_painter(inner.response.layer_id);
-            theme::window_border(&painter, inner.response.rect);
-        }
+            },
+        );
         self.settings_pos = Some(pos);
-        self.settings_open = open;
         self.settings_tab = tab;
+        if close {
+            self.settings_open = false;
+        }
     }
 
     /// Вкладка «Языки».
@@ -1227,12 +1218,15 @@ impl TranslatorApp {
                 ));
             });
             if crate::ocr::models::lang_rec(&cfg.ocr.lang).is_none() {
-                ui.colored_label(
-                    theme::ERROR_TEXT,
-                    "«Авто» и «Английский» используют встроенную модель PP-OCRv4 \
-                     (латиница и китайский): кириллица распознаётся латинскими буквами. \
-                     Для русского текста выберите «Русский» (кириллическая модель).",
-                );
+                ui.horizontal(|ui| {
+                    self.ui_icon(ui, crate::icon::IconKind::Warning, 16.0);
+                    ui.colored_label(
+                        theme::ERROR_TEXT,
+                        "«Авто» и «Английский» используют встроенную модель PP-OCRv4 \
+                         (латиница и китайский): кириллица распознаётся латинскими буквами. \
+                         Для русского текста выберите «Русский» (кириллическая модель).",
+                    );
+                });
             }
             ui.horizontal(|ui| {
                 ui.label("Язык оригинала для перевода:");
@@ -1662,31 +1656,52 @@ impl TranslatorApp {
         });
     }
 
-    /// Небольшое окно «О программе».
+    /// Небольшое окно «О программе» в едином стиле Windows 2000.
     fn draw_about_window(&mut self, ctx: &egui::Context) {
         if !self.about_open {
             return;
         }
-        let mut open = self.about_open;
-        egui::Window::new("О программе MST")
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .default_width(380.0)
-            .show(ctx, |ui| {
-                ui.label(egui::RichText::new("MST").size(18.0));
-                ui.label("Экранный переводчик: захват области → OCR (PP-OCRv4) → перевод → оверлей.");
+        let mut pos = self.about_pos.unwrap_or(egui::pos2(120.0, 120.0));
+        let mut body_close = false;
+        let font_path = self.font_path.clone();
+        let config_path = self.store.path().display().to_string();
+        let help_id = self.icons.help.id();
+        let close = theme::modal_window(
+            ctx,
+            "mst-about-window",
+            "О программе MST",
+            &mut pos,
+            380.0,
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                        help_id,
+                        vec2(48.0, 48.0),
+                    )));
+                    ui.add_space(4.0);
+                    ui.vertical(|ui| {
+                        ui.label(egui::RichText::new("MST").size(18.0));
+                        ui.label(
+                            "Экранный переводчик: захват области → OCR (PP-OCRv4) → \
+                             перевод → оверлей.",
+                        );
+                    });
+                });
                 theme::separator(ui);
                 ui.label(format!(
                     "Шрифт интерфейса: {}",
-                    self.font_path.as_deref().unwrap_or("встроенный (fallback)")
+                    font_path.as_deref().unwrap_or("встроенный (fallback)")
                 ));
-                ui.label(format!("Конфигурация: {}", self.store.path().display()));
+                ui.label(format!("Конфигурация: {config_path}"));
                 if theme::button(ui, "Закрыть").clicked() {
-                    self.about_open = false;
+                    body_close = true;
                 }
-            });
-        self.about_open = open;
+            },
+        );
+        self.about_pos = Some(pos);
+        if close || body_close {
+            self.about_open = false;
+        }
     }
     /// Модальный диалог подтверждения закрытия в стиле Windows 2000:
     /// свернуть в трей, закрыть полностью или отмена.
@@ -1700,29 +1715,25 @@ impl TranslatorApp {
         }
         let frame = egui::Frame::NONE
             .fill(theme::FACE)
-            .inner_margin(egui::Margin::same(3))
-            .stroke(egui::Stroke::new(1.0, theme::BEVEL_DARK));
+            .inner_margin(egui::Margin::same(7));
+        let shutdown_id = self.icons.shutdown.id();
         let response = egui::Modal::new(egui::Id::new("mst-close-confirm"))
             .frame(frame)
             .backdrop_color(egui::Color32::from_black_alpha(90))
             .show(ctx, |ui| {
                 ui.set_min_width(340.0);
-                let (title_rect, _) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), 20.0),
-                    egui::Sense::hover(),
-                );
-                theme::title_bar_background(ui.painter(), title_rect, true, 1.0);
-                theme::text_bold(
-                    ui.painter(),
-                    egui::pos2(title_rect.left() + 5.0, title_rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    "MST",
-                    egui::FontId::proportional(12.0),
-                    theme::TITLE_TEXT,
-                );
+                // Единый контрастный заголовок Win2000 с кнопкой `×`.
+                theme::modal_title_bar(ui, "MST", 20.0);
                 ui.add_space(8.0);
+                // Крупный значок «Завершение работы» слева от вопроса, как в
+                // системном диалоге Windows 2000.
                 ui.horizontal(|ui| {
                     ui.add_space(6.0);
+                    ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                        shutdown_id,
+                        vec2(48.0, 48.0),
+                    )));
+                    ui.add_space(8.0);
                     ui.label("Свернуть программу в системный трей или закрыть полностью?");
                 });
                 ui.add_space(10.0);
@@ -1734,6 +1745,11 @@ impl TranslatorApp {
                 })
                 .inner
             });
+        // Толстая объёмная рамка модального окна поверх его края.
+        {
+            let painter = ctx.layer_painter(response.response.layer_id);
+            theme::window_border(&painter, response.response.rect);
+        }
         let (minimize, close, cancel) = response.inner;
         if minimize {
             self.minimize_to_tray(ctx);
@@ -1852,6 +1868,51 @@ fn parse_glossary(text: &str) -> Vec<[String; 2]> {
         .collect()
 }
 
+/// Выбрать классический значок для строки состояния по текущему состоянию.
+///
+/// Приоритет: ошибки/предупреждения (`warning`, жёлтый треугольник) → загрузка/
+/// перевод/пауза (`busy`, песочные часы) → выбор области или смена источника
+/// (`capture`, монитор) → сохранение настроек (`settings`) → успешный перевод
+/// (`translate`).
+fn status_icon_kind(
+    status: &str,
+    has_error: bool,
+    paused: bool,
+    translating: bool,
+    mode: Mode,
+) -> crate::icon::IconKind {
+    use crate::icon::IconKind;
+    let s = status.to_lowercase();
+    let any = |keys: &[&str]| keys.iter().any(|k| s.contains(k));
+    if has_error
+        || any(&[
+            "ошибк",
+            "недоступ",
+            "отмен",
+            "сбро",
+            "предупр",
+            "остановлен",
+        ])
+    {
+        return IconKind::Warning;
+    }
+    if paused
+        || translating
+        || any(&["загруз", "ожидан", "перевод идёт", "идёт перевод"])
+    {
+        return IconKind::Busy;
+    }
+    if mode == Mode::Selecting
+        || any(&["выбор", "источник", "монитор", "захват активен", "область экрана"])
+    {
+        return IconKind::Capture;
+    }
+    if any(&["настрой", "сохран", "параметр"]) {
+        return IconKind::Settings;
+    }
+    IconKind::Translate
+}
+
 impl eframe::App for TranslatorApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
@@ -1865,6 +1926,18 @@ impl eframe::App for TranslatorApp {
             self.request_close();
         }
         let mode = self.shared.lock().mode;
+        // Экранный прямоугольник главного окна — OCR-воркер закрашивает его,
+        // чтобы не распознавать собственный интерфейс. Скрытое/свёрнутое окно
+        // и полноэкранный выбор области прямоугольник не публикуют (иначе был
+        // бы закрашен весь кадр).
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let main_rect = if self.visible && mode == Mode::Running && !minimized {
+            ctx.input(|i| i.viewport().outer_rect)
+                .map(|r| crate::shared::physical_rect(r, ctx.pixels_per_point()))
+        } else {
+            None
+        };
+        self.shared.set_main_window_rect(main_rect);
         match mode {
             Mode::Selecting => self.draw_selector(ui, &ctx),
             Mode::Running => self.draw_running(ui, &ctx),
@@ -1931,5 +2004,66 @@ mod tests {
         // Запас справа: тулбар с кнопками и чекбоксами шире прежних 620 px.
         assert!(w >= 744.0, "ширина {w} не покрывает тулбар");
         assert!((w / 620.0 - 1.2).abs() < 1e-3, "прирост {}", w / 620.0);
+    }
+
+    /// Значок строки состояния выбирается по состоянию: ошибки — warning,
+    /// загрузка/перевод — busy, выбор/смена источника — capture, сохранение
+    /// настроек — settings, готовый перевод — translate.
+    #[test]
+    fn status_icon_matches_the_application_state() {
+        use crate::icon::IconKind;
+        // Ошибки и предупреждения.
+        assert_eq!(
+            status_icon_kind("Захват остановлен", true, false, false, Mode::Running),
+            IconKind::Warning
+        );
+        assert_eq!(
+            status_icon_kind("Выбор источника отменён", false, false, false, Mode::Running),
+            IconKind::Warning
+        );
+        assert_eq!(
+            status_icon_kind("OCR недоступен: нет сети", false, false, false, Mode::Running),
+            IconKind::Warning
+        );
+        assert_eq!(
+            status_icon_kind("сохранённая область сброшена", false, false, false, Mode::Running),
+            IconKind::Warning
+        );
+        // Загрузка моделей / идёт перевод / пауза.
+        assert_eq!(
+            status_icon_kind("загрузка моделей OCR…", false, false, false, Mode::Running),
+            IconKind::Busy
+        );
+        assert_eq!(
+            status_icon_kind("перевод…", false, false, true, Mode::Running),
+            IconKind::Busy
+        );
+        assert_eq!(
+            status_icon_kind("готово", false, true, false, Mode::Running),
+            IconKind::Busy
+        );
+        // Выбор области и смена источника.
+        assert_eq!(
+            status_icon_kind("Захват активен", false, false, false, Mode::Running),
+            IconKind::Capture
+        );
+        assert_eq!(
+            status_icon_kind("", false, false, false, Mode::Selecting),
+            IconKind::Capture
+        );
+        assert_eq!(
+            status_icon_kind("Смена монитора / окна", false, false, false, Mode::Running),
+            IconKind::Capture
+        );
+        // Сохранение настроек.
+        assert_eq!(
+            status_icon_kind("настройки сохранены", false, false, false, Mode::Running),
+            IconKind::Settings
+        );
+        // Успешный перевод / копирование — по умолчанию.
+        assert_eq!(
+            status_icon_kind("готово · Google", false, false, false, Mode::Running),
+            IconKind::Translate
+        );
     }
 }

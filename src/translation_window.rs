@@ -20,7 +20,11 @@ const VIEWPORT_SALT: &str = "mst-translation-window";
 /// Размер окна по умолчанию (точки).
 pub const DEFAULT_SIZE: (f32, f32) = (380.0, 240.0);
 /// Минимальный размер окна (точки).
-pub const MIN_SIZE: (f32, f32) = (220.0, 100.0);
+///
+/// Увеличен до 240×130, чтобы при открытии заголовок, поле текста и нижняя
+/// панель (`Копировать | - 100% +`) помещались полностью с запасом и не
+/// обрезались снизу.
+pub const MIN_SIZE: (f32, f32) = (240.0, 130.0);
 /// Шаг изменения прозрачности кнопками `-` / `+`.
 pub const OPACITY_STEP: f32 = 0.05;
 /// Допустимый диапазон прозрачности окна перевода.
@@ -45,6 +49,8 @@ pub fn viewport_id() -> egui::ViewportId {
 pub fn show(ctx: &egui::Context, shared: Shared, store: Arc<Store>) {
     let cfg = store.snapshot();
     if !cfg.ui.translation_window {
+        // Окно скрыто — его экранная область не должна маскироваться в OCR.
+        shared.set_translation_window_rect(None);
         return;
     }
     let (width, height) = cfg.ui.translation_window_size.unwrap_or(DEFAULT_SIZE);
@@ -81,14 +87,40 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>) {
     let released = ctx.input(|i| i.pointer.any_released());
     let text = shared.lock().translation.clone().unwrap_or_default();
     let font_size = cfg.ui.font_size.clamp(9.0, 32.0);
-    // Внешний прямоугольник вьюпорта: по нему рисуется толстая рамка окна
-    // (внутри CentralPanel `ui.max_rect()` уже уменьшен на отступ).
+    // Внешний прямоугольник вьюпорта: по нему рисуется толстая рамка окна и
+    // вычисляются экранные координаты окна для маскирования в OCR.
     let outer_rect = ui.max_rect();
 
-    let frame = egui::Frame::NONE
-        .fill(theme::with_alpha(theme::FACE, opacity))
-        .inner_margin(egui::Margin::same(7));
-    egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+    // Экранный прямоугольник окна перевода (физические пиксели) — OCR-воркер
+    // закрашивает его, чтобы не распознавать собственный перевод по кругу.
+    let window_rect = ctx
+        .input(|i| {
+            let vp = i.viewport();
+            if vp.minimized.unwrap_or(false) {
+                None
+            } else {
+                vp.outer_rect
+            }
+        })
+        .map(|r| crate::shared::physical_rect(r, ctx.pixels_per_point()));
+    shared.set_translation_window_rect(window_rect);
+
+    // Серый фон Win2000 на всю область окна (с учётом прозрачности).
+    ui.painter().rect_filled(
+        outer_rect,
+        egui::CornerRadius::ZERO,
+        theme::with_alpha(theme::FACE, opacity),
+    );
+
+    // Заголовок окна (верхняя панель): контрастный синий Win2000 и три кнопки.
+    egui::Panel::top("mst-translation-title")
+        .frame(egui::Frame::NONE.inner_margin(egui::Margin {
+            left: 7,
+            right: 7,
+            top: 7,
+            bottom: 0,
+        }))
+        .show(ui, |ui| {
         // Синий заголовок Win2000 и три кнопки управления.
         let (title_rect, title) = ui.allocate_exact_size(
             vec2(ui.available_width(), 20.0),
@@ -184,53 +216,82 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>) {
             hide(&ctx, store);
         }
 
-        ui.add_space(4.0);
-        // Белое вдавленное поле с переводом, растягивается на всё окно.
-        let body_height = (ui.available_height() - 30.0).max(30.0);
-        theme::output_box_with_alpha(ui, opacity, |ui| {
-            ui.set_min_height(body_height);
-            egui::ScrollArea::vertical()
-                .id_salt("mst-translation-window-scroll")
-                .auto_shrink([false, false])
-                .max_height(body_height)
+        });
+    // конец верхней панели заголовка
+
+    // Нижняя панель (`Копировать | - 100% +`) — отдельная bottom-панель, поэтому
+    // она никогда не обрезается и не наезжает на нижнюю рамку окна. Справа
+    // зарезервировано место под ресайз-грип.
+    egui::Panel::bottom("mst-translation-bottom")
+        .frame(egui::Frame::NONE.inner_margin(egui::Margin {
+            left: 7,
+            right: 7 + theme::RESIZE_GRIP.round() as i8,
+            top: 2,
+            bottom: 7,
+        }))
+        .show(ui, |ui| {
+            let width = ui.available_width().max(1.0);
+            let inner = egui::Frame::NONE
+                .fill(theme::with_alpha(theme::FACE, opacity))
                 .show(ui, |ui| {
-                    if text.trim().is_empty() {
-                        ui.label("Перевод ещё не готов.");
-                    } else {
-                        // Label переносит строки по ширине доступной области.
-                        ui.label(egui::RichText::new(&text).size(font_size));
-                    }
+                    ui.set_min_width((width - 8.0).max(1.0));
+                    ui.horizontal(|ui| {
+                        if theme::button_enabled(ui, "Копировать", !text.trim().is_empty()).clicked()
+                        {
+                            ui.ctx().copy_text(text.clone());
+                        }
+                        ui.add_space(8.0);
+                        if theme::button(ui, "-").clicked() {
+                            set_opacity(store, opacity, -OPACITY_STEP);
+                        }
+                        let percent = (opacity * 100.0).round() as u32;
+                        ui.label(format!("{percent}%"));
+                        if theme::button(ui, "+").clicked() {
+                            set_opacity(store, opacity, OPACITY_STEP);
+                        }
+                    });
                 });
+            // Вдавленная 3D-ячейка строки состояния Win2000.
+            theme::bevel(ui.painter(), inner.response.rect, false);
         });
 
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            if theme::button_enabled(ui, "Копировать", !text.trim().is_empty()).clicked() {
-                ui.ctx().copy_text(text.clone());
-            }
-            ui.add_space(8.0);
-            if theme::button(ui, "-").clicked() {
-                set_opacity(store, opacity, -OPACITY_STEP);
-            }
-            let percent = (opacity * 100.0).round() as u32;
-            ui.label(format!("{percent}%"));
-            if theme::button(ui, "+").clicked() {
-                set_opacity(store, opacity, OPACITY_STEP);
-            }
+    // Центральное белое вдавленное поле перевода со скроллом.
+    egui::CentralPanel::default()
+        .frame(egui::Frame::NONE.inner_margin(egui::Margin {
+            left: 7,
+            right: 7,
+            top: 4,
+            bottom: 4,
+        }))
+        .show(ui, |ui| {
+            let body_height = ui.available_height().max(10.0);
+            theme::output_box_with_alpha(ui, opacity, |ui| {
+                ui.set_min_height((body_height - 8.0).max(10.0));
+                egui::ScrollArea::vertical()
+                    .id_salt("mst-translation-window-scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        if text.trim().is_empty() {
+                            ui.label("Перевод ещё не готов.");
+                        } else {
+                            // Label переносит строки по ширине доступной области.
+                            ui.label(egui::RichText::new(&text).size(font_size));
+                        }
+                    });
+            });
         });
 
-        // Растягивание за 4 края и 4 угла (окно без системных украшений).
-        if !maximized {
-            // Зоны ресайза — по внешнему краю вьюпорта, как и рамка окна.
-            if let Some(direction) = theme::resize_handles(ui, outer_rect) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
-            }
-            // Классический грип Win2000 в правом нижнем углу.
-            if let Some(direction) = theme::resize_grip(ui, outer_rect) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
-            }
+    // Растягивание за 4 края и 4 угла (окно без системных украшений).
+    if !maximized {
+        // Зоны ресайза — по внешнему краю вьюпорта, как и рамка окна.
+        if let Some(direction) = theme::resize_handles(ui, outer_rect) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
         }
-    });
+        // Классический грип Win2000 в правом нижнем углу.
+        if let Some(direction) = theme::resize_grip(ui, outer_rect) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
+        }
+    }
 
     // Объёмная рамка окна по внешнему краю (совпадает с зоной ресайза).
     theme::window_border(ui.painter(), outer_rect);
@@ -315,6 +376,16 @@ mod tests {
         // Диапазон 20…100 % делится на шаги по 5 % без остатка.
         let steps = (OPACITY_RANGE.1 - OPACITY_RANGE.0) / OPACITY_STEP;
         assert!((steps - 16.0).abs() < 1e-3, "steps = {steps}");
+    }
+
+    /// Минимальный размер окна перевода увеличен, чтобы заголовок, поле текста и
+    /// нижняя панель (`Копировать | - 100% +`) помещались полностью без обрезки.
+    #[test]
+    fn minimum_size_fits_the_whole_layout() {
+        assert!(MIN_SIZE.0 >= 240.0, "мин. ширина {}", MIN_SIZE.0);
+        assert!(MIN_SIZE.1 >= 130.0, "мин. высота {}", MIN_SIZE.1);
+        // Нижняя панель + заголовок + хотя бы немного белого поля.
+        assert!(MIN_SIZE.1 > 20.0 + 24.0, "мин. высота {}", MIN_SIZE.1);
     }
 }
 

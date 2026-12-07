@@ -62,6 +62,25 @@ impl Command {
     }
 }
 
+/// Преобразовать экранный прямоугольник egui (в точках) в физические пиксели
+/// рабочего стола `[x, y, w, h]` с учётом масштаба `pixels_per_point`.
+///
+/// Используется, чтобы окна MST можно было вырезать из кадра OCR: координаты
+/// кадра и сохранённого `region` заданы в физических пикселях, а egui сообщает
+/// геометрию окна в точках.
+pub fn physical_rect(outer: egui::Rect, pixels_per_point: f32) -> [i32; 4] {
+    let ppp = if pixels_per_point > 0.0 {
+        pixels_per_point
+    } else {
+        1.0
+    };
+    let x = (outer.min.x * ppp).round() as i32;
+    let y = (outer.min.y * ppp).round() as i32;
+    let w = (outer.width() * ppp).round() as i32;
+    let h = (outer.height() * ppp).round() as i32;
+    [x, y, w, h]
+}
+
 /// A recognised text line with its bounding box (region-local physical px).
 #[derive(Clone, Debug)]
 pub struct TextLine {
@@ -164,6 +183,12 @@ pub struct State {
     pub paused: bool,
     /// Одноразовый запрос на повторный выбор монитора / окна в портале.
     pub reselect_source: bool,
+    /// Актуальный экранный прямоугольник главного окна MST (физические
+    /// пиксели рабочего стола, `[x, y, w, h]`), пока оно видимо. OCR-воркер
+    /// закрашивает его в кадре, чтобы не распознавать собственный интерфейс.
+    pub main_window_rect: Option<[i32; 4]>,
+    /// То же для отдельного окна перевода (`MST — перевод`).
+    pub translation_window_rect: Option<[i32; 4]>,
 }
 
 impl Default for State {
@@ -199,6 +224,8 @@ impl Default for State {
             commands: Vec::new(),
             paused: false,
             reselect_source: false,
+            main_window_rect: None,
+            translation_window_rect: None,
         }
     }
 }
@@ -239,6 +266,35 @@ impl Shared {
     /// Record the physical size of the captured PipeWire stream.
     pub fn set_stream_size(&self, size: (i32, i32)) {
         self.lock().stream_size = Some(size);
+    }
+
+    /// Сообщить актуальные экранные координаты главного окна MST.
+    ///
+    /// `None` означает «окно не видимо» (свёрнуто в трей, на панели задач или
+    /// идёт выбор области) — тогда фон под ним в кадре не закрашивается.
+    pub fn set_main_window_rect(&self, rect: Option<[i32; 4]>) {
+        self.lock().main_window_rect = rect;
+    }
+
+    /// Сообщить актуальные экранные координаты окна перевода.
+    pub fn set_translation_window_rect(&self, rect: Option<[i32; 4]>) {
+        self.lock().translation_window_rect = rect;
+    }
+
+    /// Экранные прямоугольники всех видимых окон MST (главного и перевода).
+    ///
+    /// OCR-воркер закрашивает эти области в кадре, чтобы не распознавать и не
+    /// переводить собственный интерфейс (и не зацикливаться на своём переводе).
+    pub fn mst_windows(&self) -> Vec<[i32; 4]> {
+        let s = self.lock();
+        let mut rects = Vec::with_capacity(2);
+        if let Some(rect) = s.main_window_rect {
+            rects.push(rect);
+        }
+        if let Some(rect) = s.translation_window_rect {
+            rects.push(rect);
+        }
+        rects
     }
 
     /// Попросить capture-поток заново открыть диалог выбора монитора / окна.
@@ -538,5 +594,36 @@ mod tests {
         shared.request_reselect_source();
         assert!(shared.take_reselect_source());
         assert!(!shared.take_reselect_source());
+    }
+
+    /// Экранные прямоугольники видимых окон собираются для маскирования OCR;
+    /// скрытое окно (`None`) в список не попадает.
+    #[test]
+    fn mst_windows_collects_only_visible_rects() {
+        let shared = Shared::new();
+        assert!(shared.mst_windows().is_empty());
+        shared.set_main_window_rect(Some([10, 20, 300, 200]));
+        assert_eq!(shared.mst_windows(), vec![[10, 20, 300, 200]]);
+        shared.set_translation_window_rect(Some([400, 50, 380, 240]));
+        assert_eq!(
+            shared.mst_windows(),
+            vec![[10, 20, 300, 200], [400, 50, 380, 240]]
+        );
+        // Главное окно свернули — его прямоугольник перестаёт маскироваться.
+        shared.set_main_window_rect(None);
+        assert_eq!(shared.mst_windows(), vec![[400, 50, 380, 240]]);
+        shared.set_translation_window_rect(None);
+        assert!(shared.mst_windows().is_empty());
+    }
+
+    /// Экранный прямоугольник окна переводится в физические пиксели с учётом
+    /// масштаба (HiDPI). Масштаб `<= 0` считается равным 1 (без деления на ноль).
+    #[test]
+    fn physical_rect_applies_the_scale_factor() {
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(200.0, 100.0));
+        assert_eq!(physical_rect(rect, 1.0), [10, 20, 200, 100]);
+        assert_eq!(physical_rect(rect, 2.0), [20, 40, 400, 200]);
+        assert_eq!(physical_rect(rect, 0.0), [10, 20, 200, 100]);
+        assert_eq!(physical_rect(rect, -1.0), [10, 20, 200, 100]);
     }
 }
