@@ -53,6 +53,10 @@ pub const TOP_STRIP_HEIGHT: f32 = 22.0;
 pub const WINDOW_BUTTON_SIZE: f32 = theme::TITLE_BUTTON_SIZE;
 /// Внутренний отступ содержимого окна от 3D-рамки (точки).
 pub const WINDOW_MARGIN: f32 = 10.0;
+/// Дополнительный правый отступ группы кнопок `_`, `□`, `×` от края синей
+/// полоски (точки): кнопка `×` больше не упирается в правую 3D-рамку окна
+/// (версия 0.65.1).
+pub const TITLE_BUTTONS_RIGHT_GAP: f32 = 6.0;
 /// Нижний отступ под полем перевода, чтобы вдавленная 3D-рамка не срезалась.
 pub const BOTTOM_MARGIN: f32 = 12.0;
 
@@ -63,9 +67,17 @@ pub fn viewport_id() -> egui::ViewportId {
 
 /// Прямоугольники кнопок «Свернуть» (`_`), «На весь экран» (`□`) и «Закрыть»
 /// (`×`) в синей верхней полоске. Геометрия общая с главным окном
-/// ([`theme::window_title_buttons`], версия 0.64).
+/// ([`theme::window_title_buttons`]), но вся группа сдвинута влево на
+/// [`TITLE_BUTTONS_RIGHT_GAP`] px: `×` не упирается в правую 3D-рамку окна
+/// (версия 0.65.1).
 pub fn title_buttons(area: egui::Rect) -> (egui::Rect, egui::Rect, egui::Rect) {
-    theme::window_title_buttons(area)
+    let (minimize, maximize, close) = theme::window_title_buttons(area);
+    let shift = egui::vec2(-TITLE_BUTTONS_RIGHT_GAP, 0.0);
+    (
+        minimize.translate(shift),
+        maximize.translate(shift),
+        close.translate(shift),
+    )
 }
 
 /// Сколько ещё ждать перед следующим автоматическим запросом.
@@ -753,6 +765,15 @@ mod tests {
             assert!(area.contains_rect(rect), "кнопка {label} вне полоски");
         }
         assert!(close.right() <= area.right(), "кнопка `×` выходит за край");
+        assert!(
+            (4.0..=6.0).contains(&TITLE_BUTTONS_RIGHT_GAP),
+            "правый отступ {} px вне диапазона 4–6",
+            TITLE_BUTTONS_RIGHT_GAP
+        );
+        assert!(
+            (close.right() - (area.right() - 3.0 - TITLE_BUTTONS_RIGHT_GAP)).abs() < 1e-3,
+            "кнопка `×` не сдвинута от правого края полоски"
+        );
         assert!(
             minimize.right() < maximize.left() && maximize.right() < close.left(),
             "кнопки заголовка перекрываются"

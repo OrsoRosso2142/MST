@@ -479,10 +479,10 @@ mod tests {
     /// `.desktop`-файл содержит `Icon=mst` и `StartupWMClass=mst`.
     #[test]
     fn desktop_entry_uses_mst_icon_and_wm_class() {
-        let entry = desktop_entry("/home/mine/MST_0.64");
+        let entry = desktop_entry("/home/mine/MST_0.65.1");
         assert!(entry.starts_with("[Desktop Entry]"));
         assert!(entry.contains("Name=MST"));
-        assert!(entry.contains("Exec=/home/mine/MST_0.64"));
+        assert!(entry.contains("Exec=/home/mine/MST_0.65.1"));
         assert!(entry.contains(&format!("Icon={APP_ID}")));
         assert!(entry.contains(&format!("StartupWMClass={APP_ID}")));
         assert!(entry.contains("Icon=mst"));

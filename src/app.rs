@@ -45,12 +45,12 @@ pub const WINDOW_SIZE: (f32, f32) = (744.0, 520.0);
 pub const MIN_WINDOW_SIZE: (f32, f32) = (528.0, 400.0);
 
 /// Версия программы, отображаемая в заголовке окна и статус-баре.
-pub const VERSION_LABEL: &str = "0.65";
+pub const VERSION_LABEL: &str = "0.65.1";
 
 /// Отступ версии в статус-баре от треугольного ресайз-грипа (точки).
 ///
 /// Грип занимает правые [`theme::RESIZE_GRIP`] px, ещё 19 px — чёткий зазор,
-/// чтобы надпись `ver. 0.65` не упиралась в уголок окна (версия 0.65).
+/// чтобы надпись `ver. 0.65.1` не упиралась в уголок окна (версия 0.65.1).
 pub const STATUS_VERSION_GAP: f32 = 19.0;
 
 /// Блоки главного окна, высота которых регулируется (сплиттеры).
@@ -985,6 +985,9 @@ impl TranslatorApp {
 
         // Вместо текстового счётчика FPS/кадров — наглядный цветной индикатор:
         // зелёный кружок «Захват активен» или красный «Захват остановлен / Пауза».
+        // В строке остаётся ровно одно состояние захвата (версия 0.65.1):
+        // статус вида «Захват активен (capturing)» не дублируется и не
+        // обрезается краем окна, а прочие сообщения переносятся на новую строку.
         let capture_active = !self.shared.is_paused() && error.is_none() && cfg.region.is_some();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 9.0;
@@ -996,8 +999,10 @@ impl TranslatorApp {
                 "Захват остановлен / Пауза"
             };
             ui.label(label);
-            theme::separator_vertical(ui);
-            ui.label(status.clone());
+            if let Some(extra) = capture_extra_status(&status) {
+                theme::separator_vertical(ui);
+                ui.label(extra);
+            }
         });
         if let Some(err) = &error {
             ui.horizontal(|ui| {
@@ -1356,8 +1361,8 @@ impl TranslatorApp {
         // Правый нижний угол: круглый индикатор состояния программы + версия,
         // слева от треугольного ресайз-грипа (вместо счётчика FPS).
         let program_active = !paused && !has_error;
-        // Чёткий отступ 19 px от ресайз-грипа: надпись `ver. 0.65` не
-        // упирается в уголок окна (версия 0.65).
+        // Чёткий отступ 19 px от ресайз-грипа: надпись `ver. 0.65.1` не
+        // упирается в уголок окна (версия 0.65.1).
         let right_x = rect.right() - theme::RESIZE_GRIP - STATUS_VERSION_GAP;
         let version_text = format!("ver. {VERSION_LABEL}");
         let galley = painter.layout_no_wrap(
@@ -2158,6 +2163,22 @@ fn parse_glossary(text: &str) -> Vec<[String; 2]> {
         .collect()
 }
 
+/// Дополнительный текст строки состояния захвата.
+///
+/// В строке уже показано одно актуальное состояние захвата («Захват активен» или
+/// «Захват остановлен / Пауза», версия 0.65.1). Статус вида
+/// «Захват активен (capturing)» его дублирует и справа обрезается краем окна,
+/// поэтому он скрывается; прочие сообщения (выбор области, перевод, ошибка)
+/// дополняют строку через разделитель.
+fn capture_extra_status(status: &str) -> Option<&str> {
+    let status = status.trim();
+    if status.is_empty() || status.starts_with("Захват") {
+        None
+    } else {
+        Some(status)
+    }
+}
+
 /// Выбрать классический значок для строки состояния по текущему состоянию.
 ///
 /// Приоритет: ошибки/предупреждения (`warning`, жёлтый треугольник) → загрузка/
@@ -2303,11 +2324,11 @@ mod tests {
         assert!((w / 620.0 - 1.2).abs() < 1e-3, "прирост {}", w / 620.0);
     }
 
-    /// Версия `0.65` отображается в заголовке и статус-баре, а отступ надписи
-    /// `ver. 0.65` от ресайз-грипа — 18–20 px.
+    /// Версия `0.65.1` отображается в заголовке и статус-баре, а отступ надписи
+    /// `ver. 0.65.1` от ресайз-грипа — 18–20 px.
     #[test]
-    fn version_and_status_bar_spacing_match_0_65() {
-        assert_eq!(VERSION_LABEL, "0.65");
+    fn version_and_status_bar_spacing_match_0_65_1() {
+        assert_eq!(VERSION_LABEL, "0.65.1");
         assert!(
             (18.0..=20.0).contains(&STATUS_VERSION_GAP),
             "отступ {} px вне диапазона 18–20",
@@ -2315,6 +2336,24 @@ mod tests {
         );
         // Надпись не попадает в зону треугольного грипа (16 px) — проверяется
         // диапазоном выше: 19 px > 16 px.
+    }
+
+    /// Строка захвата показывает ровно одно состояние: дублирующий статус
+    /// «Захват …» скрыт, прочие сообщения остаются (версия 0.65.1).
+    #[test]
+    fn capture_status_line_shows_a_single_state() {
+        assert_eq!(capture_extra_status("Захват активен (capturing)"), None);
+        assert_eq!(
+            capture_extra_status("Захват остановлен: нажмите «Сменить монитор / окно…»"),
+            None
+        );
+        assert_eq!(capture_extra_status(""), None);
+        assert_eq!(capture_extra_status("   "), None);
+        assert_eq!(
+            capture_extra_status("Выбор области экрана"),
+            Some("Выбор области экрана")
+        );
+        assert_eq!(capture_extra_status("перевод…"), Some("перевод…"));
     }
 
     /// Значок строки состояния выбирается по состоянию: ошибки — warning,

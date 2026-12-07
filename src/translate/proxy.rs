@@ -103,12 +103,19 @@ pub fn fingerprint(cfg: &ProxyConfig, password: &str) -> String {
 
 /// Build an HTTP client, routing the given engine through the proxy when it is
 /// enabled and the engine is in the proxy's engine list.
+///
+/// Клиент создаётся с включённым хранилищем cookies (версия 0.65.1): бесплатный
+/// веб-движок Yandex получает `yandexuid`/`yuidss` при открытии страницы
+/// переводчика, и эти куки обязаны автоматически уходить в последующих
+/// POST-запросах к `tr.json` — без них Яндекс отвечает `HTTP 403`.
 pub fn build_client(
     proxy: &ProxyConfig,
     password: &str,
     engine: EngineKind,
 ) -> Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(10));
+    let mut builder = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .cookie_store(true);
     if proxy.enabled && proxy.engines.iter().any(|e| e == engine.id()) {
         builder = builder.proxy(proxy_from(proxy, password)?);
     }
