@@ -71,32 +71,92 @@ pub fn with_alpha(color: Color32, alpha: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), a)
 }
 
-/// Каталоги, в которых ищется файл шрифта.
-pub fn font_dirs() -> Vec<PathBuf> {
+/// Каталоги `assets/fonts` рядом с запущенным бинарником и в рабочей директории.
+///
+/// Они проверяются первыми: `assets/fonts/tahoma.ttf` из поставки MST имеет
+/// приоритет над системными шрифтами (версия 0.81).
+pub fn asset_font_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
-    let mut push = |p: PathBuf| {
-        if !dirs.contains(&p) {
-            dirs.push(p);
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        dirs.push(dir.join("assets").join("fonts"));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let path = cwd.join("assets").join("fonts");
+        if !dirs.contains(&path) {
+            dirs.push(path);
         }
-    };
+    }
+    dirs
+}
+
+/// Пользовательские каталоги шрифтов (в порядке приоритета).
+fn user_font_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(home) = dirs::home_dir() {
-        push(home.join(".fonts"));
-        push(home.join(".local/share/fonts"));
+        // Явный каталог установки Tahoma, затем общий пользовательский.
+        dirs.push(home.join(".local/share/fonts/tahoma"));
+        dirs.push(home.join(".fonts"));
+        dirs.push(home.join(".local/share/fonts"));
     }
     if let Some(data) = dirs::data_dir() {
-        push(data.join("fonts"));
+        dirs.push(data.join("fonts"));
     }
-    push(PathBuf::from("/usr/share/fonts"));
-    push(PathBuf::from("/usr/local/share/fonts"));
+    dirs.retain(|dir| dir.is_dir());
+    dirs
+}
+
+/// Системные каталоги шрифтов.
+fn system_font_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = vec![
+        PathBuf::from("/usr/share/fonts"),
+        PathBuf::from("/usr/local/share/fonts"),
+    ];
     let data_dirs = std::env::var("XDG_DATA_DIRS")
         .unwrap_or_else(|_| "/usr/local/share:/usr/share".to_owned());
     for dir in data_dirs.split(':') {
         let dir = dir.trim();
         if !dir.is_empty() {
-            push(PathBuf::from(dir).join("fonts"));
+            let path = PathBuf::from(dir).join("fonts");
+            if !dirs.contains(&path) {
+                dirs.push(path);
+            }
         }
     }
-    dirs.retain(|d| d.is_dir());
+    dirs.retain(|dir| dir.is_dir());
+    dirs
+}
+
+/// Первый существующий файл из списка кандидатов.
+pub fn first_existing_font(paths: &[PathBuf]) -> Option<PathBuf> {
+    paths.iter().find(|path| path.is_file()).cloned()
+}
+
+/// Системный Tahoma по данным fontconfig (`fc-match -f '%{file}' Tahoma`).
+///
+/// Нужен, если файл называется иначе или лежит вне стандартных каталогов.
+fn fc_match_tahoma() -> Option<PathBuf> {
+    let output = std::process::Command::new("fc-match")
+        .args(["-f", "%{file}", "Tahoma"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    path.is_file().then_some(path)
+}
+
+/// Каталоги, в которых ищется файл шрифта.
+pub fn font_dirs() -> Vec<PathBuf> {
+    let mut dirs = asset_font_dirs();
+    for dir in user_font_dirs().into_iter().chain(system_font_dirs()) {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs.retain(|dir| dir.is_dir());
     dirs
 }
 
@@ -114,6 +174,14 @@ pub fn find_font_file_in(dirs: &[PathBuf]) -> Option<PathBuf> {
 
 /// Найти `tahoma.ttf` (или fallback) в системе. `MST_FONT_PATH` переопределяет
 /// поиск (полезно для тестов и для шрифта, положенного рядом с программой).
+///
+/// Порядок (версия 0.81):
+/// 1. `assets/fonts/tahoma.ttf` рядом с бинарником или в рабочем каталоге;
+/// 2. `~/.local/share/fonts/tahoma/tahoma.ttf`, `~/.local/share/fonts/tahoma.ttf`,
+///    `~/.fonts`;
+/// 3. системные каталоги через `fc-match Tahoma` и `/usr/share/fonts`;
+/// 4. fallback `DejaVuSans.ttf` / `LiberationSans-Regular.ttf`, иначе
+///    встроенные шрифты egui.
 pub fn find_font_file() -> Option<PathBuf> {
     if let Some(custom) = std::env::var_os("MST_FONT_PATH") {
         let path = PathBuf::from(custom);
@@ -121,7 +189,44 @@ pub fn find_font_file() -> Option<PathBuf> {
             return Some(path);
         }
     }
-    find_font_file_in(&font_dirs())
+
+    // 1. Шрифт из комплекта MST: assets/fonts рядом с бинарником или в cwd.
+    for name in ["tahoma.ttf", "tahomabd.ttf"] {
+        let candidates: Vec<PathBuf> = asset_font_dirs()
+            .iter()
+            .map(|dir| dir.join(name))
+            .collect();
+        if let Some(found) = first_existing_font(&candidates) {
+            return Some(found);
+        }
+    }
+
+    // 2. Пользовательский Tahoma (~/.local/share/fonts/tahoma/…).
+    let user_dirs = user_font_dirs();
+    for name in ["tahoma.ttf", "tahomabd.ttf"] {
+        if let Some(found) = find_font_file_named_in(&user_dirs, name) {
+            return Some(found);
+        }
+    }
+
+    // 3. Системный Tahoma по данным fontconfig.
+    if let Some(found) = fc_match_tahoma() {
+        return Some(found);
+    }
+
+    // 4. Полный поиск (системные каталоги + резервные DejaVu/Liberation).
+    if let Some(found) = find_font_file_in(&font_dirs()) {
+        return Some(found);
+    }
+
+    // 5. Встроенный fallback egui (шрифт интерфейса не найден).
+    None
+}
+
+/// Найти файл с именем `name` в списке каталогов (рекурсивно, без учёта регистра).
+fn find_font_file_named_in(dirs: &[PathBuf], name: &str) -> Option<PathBuf> {
+    dirs.iter()
+        .find_map(|dir| find_file_named(dir, name, 0, 4))
 }
 /// Рекурсивный поиск файла с именем `name` (без учёта регистра).
 fn find_file_named(dir: &Path, name: &str, depth: usize, max_depth: usize) -> Option<PathBuf> {
@@ -1572,6 +1677,63 @@ mod tests {
         }
         let found = find_font_file_in(std::slice::from_ref(&base)).expect("font found");
         assert!(found.ends_with("tahoma.ttf"), "found {found:?}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Функция выбора находит `tahoma.ttf` по заданному пути и пропускает
+    /// отсутствующие кандидаты (версия 0.81).
+    #[test]
+    fn first_existing_font_finds_tahoma_and_skips_missing_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "mst-font-first-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let tahoma = base.join("tahoma.ttf");
+        std::fs::write(&tahoma, b"fake-tahoma").unwrap();
+
+        let candidates = [
+            base.join("missing.ttf"),
+            tahoma.clone(),
+            base.join("DejaVuSans.ttf"),
+        ];
+        assert_eq!(first_existing_font(&candidates), Some(tahoma.clone()));
+
+        // Если Tahoma нет, первый существующий fallback находится корректно.
+        let fallback = base.join("DejaVuSans.ttf");
+        std::fs::write(&fallback, b"fake-dejavu").unwrap();
+        assert_eq!(
+            first_existing_font(&[base.join("missing.ttf"), fallback.clone()]),
+            Some(fallback)
+        );
+        // Совсем нет файлов — None (в приложении остаётся встроенный egui-шрифт).
+        assert_eq!(first_existing_font(&[base.join("absent.ttf")]), None);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Если `tahoma.ttf` отсутствует, поиск откатывается на DejaVuSans.ttf.
+    #[test]
+    fn font_search_falls_back_when_tahoma_is_absent() {
+        let base = std::env::temp_dir().join(format!(
+            "mst-font-fallback-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("DejaVuSans.ttf"), b"fake-dejavu").unwrap();
+
+        let found = find_font_file_in(std::slice::from_ref(&base)).expect("fallback найден");
+        assert!(
+            found.ends_with("DejaVuSans.ttf"),
+            "ожидался fallback, найден {found:?}"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

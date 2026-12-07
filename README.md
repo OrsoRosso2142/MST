@@ -1,4 +1,4 @@
-# MST_0.8 (Mishenkin Screen Translator)
+# MST_0.81 (Mishenkin Screen Translator)
 
 **MST — Mishenkin Screen Translator** — лёгкий экранный переводчик на Rust для
 Linux (Wayland / X11) в стиле Windows 2000: захват области экрана, локальный
@@ -34,15 +34,20 @@ Chrome). Нужен `rustc`/`cargo` **1.92+** (проверено на 1.93.1).
 
 ```bash
 cargo build --release
-cp -f target/release/MST MST_0.8
+cp -f target/release/MST MST_0.81
 
 # значок файла бинарника (необязательно, нужен gio):
-gio set "$(pwd)/MST_0.8" metadata::custom-icon "file://$(pwd)/assets/icon.png"
+gio set "$(pwd)/MST_0.81" metadata::custom-icon "file://$(pwd)/assets/icon.png"
 
-./MST_0.8
+./MST_0.81
 # точный оверлей на Wayland — через XWayland:
-WINIT_UNIX_BACKEND=x11 ./MST_0.8
+WINIT_UNIX_BACKEND=x11 ./MST_0.81
 ```
+
+Шрифт **Tahoma** устанавливается в `~/.local/share/fonts/tahoma/` (команда
+`fc-cache -fv ~/.local/share/fonts/`) и подхватывается автоматически; копия
+лежит в `assets/fonts/tahoma.ttf` и имеет приоритет. Если Tahoma не найден,
+используется DejaVu Sans / встроенный шрифт egui.
 
 При каждом запуске актуальный фирменный значок MST перезаписывается в
 `~/.local/share/icons/hicolor/{48x48,64x64,128x128}/apps/mst.png` (64 и 128 —
@@ -53,13 +58,13 @@ Nearest Neighbor, без размытия) вместе с минимальны�
 ### Основные CLI-флаги
 
 ```bash
-./MST_0.8 --toggle            # показать/скрыть окно (по умолчанию)
-./MST_0.8 --select-area       # выбрать область экрана
-./MST_0.8 --translate-now     # захват → OCR → перевод
-./MST_0.8 --overlay           # включить/выключить оверлей
-./MST_0.8 --pause             # пауза / старт
-./MST_0.8 --quit              # выход
-./MST_0.8 --install-autostart # автозапуск ~/.config/autostart/mst.desktop
+./MST_0.81 --toggle            # показать/скрыть окно (по умолчанию)
+./MST_0.81 --select-area       # выбрать область экрана
+./MST_0.81 --translate-now     # захват → OCR → перевод
+./MST_0.81 --overlay           # включить/выключить оверлей
+./MST_0.81 --pause             # пауза / старт
+./MST_0.81 --quit              # выход
+./MST_0.81 --install-autostart # автозапуск ~/.config/autostart/mst.desktop
 ```
 
 Все кнопки и переключатели снабжены классическими жёлтыми подсказками
