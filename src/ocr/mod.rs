@@ -110,12 +110,15 @@ impl Settings {
     }
 }
 
-/// Default ONNX thread count: every logical CPU core, but never zero.
+/// Default ONNX thread count for the "auto" mode.
+///
+/// OCR runs for every stable frame, so using every core of a many-core machine
+/// would starve the GUI and the rest of the system. The default is therefore
+/// capped at four threads (fallback `2` if `available_parallelism` is unknown).
 fn default_threads() -> usize {
     std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .max(1)
+        .map(|n| n.get().min(4))
+        .unwrap_or(2)
 }
 
 /// A loaded OCR pipeline.
@@ -473,10 +476,14 @@ pub fn spawn(
     one_shot_rx: OneShotFrameReceiver,
     job_tx: crate::translate::worker::JobSender,
 ) {
-    std::thread::Builder::new()
+    let worker_shared = shared.clone();
+    let builder = std::thread::Builder::new()
         .name("ocr".to_owned())
-        .spawn(move || run_worker(shared, store, secrets, rx, one_shot_rx, job_tx))
-        .expect("failed to spawn ocr thread");
+        .spawn(move || run_worker(shared, store, secrets, rx, one_shot_rx, job_tx));
+    if let Err(e) = builder {
+        tracing::error!("не удалось запустить поток OCR: {e}");
+        worker_shared.set_ocr_status(format!("OCR: не удалось запустить поток: {e}"));
+    }
 }
 
 fn run_worker(
@@ -590,7 +597,12 @@ fn run_worker(
             last_auto = Some(Instant::now());
             done = hash;
             has_done = true;
-            let _ = job_tx.send(crate::translate::worker::Job::Translate(payload));
+            if job_tx
+                .send(crate::translate::worker::Job::Translate(payload))
+                .is_err()
+            {
+                tracing::warn!("OCR: канал перевода закрыт — результат не отправлен");
+            }
         }
 
         let frame = match rx.recv_timeout(Duration::from_millis(50)) {
@@ -603,6 +615,8 @@ fn run_worker(
         if frame_changed(&last, &cur) {
             last = cur;
             changed_at = Instant::now();
+            // Экран изменился: немедленно возвращаем захват к 8–10 FPS.
+            shared.request_fast_capture(Duration::from_secs(3));
         }
 
         if changed_at.elapsed() < stable && !force_cycle {
@@ -959,12 +973,17 @@ fn recognize_one_shot(
                 return;
             }
             shared.set_translation_status("разовый перевод области: перевод…");
-            let _ = job_tx.send(crate::translate::worker::Job::Translate(
-                crate::translate::worker::Payload {
-                    text: joined,
-                    blocks,
-                },
-            ));
+            if job_tx
+                .send(crate::translate::worker::Job::Translate(
+                    crate::translate::worker::Payload {
+                        text: joined,
+                        blocks,
+                    },
+                ))
+                .is_err()
+            {
+                tracing::warn!("OCR: канал перевода закрыт — разовый перевод не отправлен");
+            }
         }
         Err(e) => {
             tracing::warn!("разовый OCR области не удался: {e:#}");
@@ -1010,6 +1029,21 @@ mod tests {
             }
         }
         out
+    }
+
+    /// Режим «Авто» не забирает все ядра: ONNX получает не больше 4 потоков
+    /// (и не ноль), чтобы OCR не мешал GUI и остальной системе.
+    #[test]
+    fn auto_onnx_threads_are_capped_at_four() {
+        let expected = std::thread::available_parallelism()
+            .map(|n| n.get().min(4))
+            .unwrap_or(2);
+        assert_eq!(default_threads(), expected);
+        assert!(
+            (1..=4).contains(&default_threads()),
+            "потоков ONNX: {}",
+            default_threads()
+        );
     }
 
     #[test]

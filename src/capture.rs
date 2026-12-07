@@ -11,6 +11,7 @@
 
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
@@ -34,6 +35,17 @@ const CAPTURE_FPS: i32 = 10;
 /// A plain timeout is *not* a reason to stop the capture (the screen may be
 /// static), so the loop simply continues.
 const PULL_TIMEOUT_MS: u64 = 250;
+
+/// Активная частота обработки кадров: 10 FPS (8–10 FPS по ТЗ).
+const ACTIVE_INTERVAL: Duration = Duration::from_millis(100);
+/// Idle-частота: 2.5 FPS, пока экран статичен или перевод на паузе.
+const IDLE_INTERVAL: Duration = Duration::from_millis(400);
+
+/// Интервал обработки очередного кадра: быстрый при изменениях/ручном
+/// действии, экономный в покое.
+fn capture_interval(fast: bool) -> Duration {
+    if fast { ACTIVE_INTERVAL } else { IDLE_INTERVAL }
+}
 
 /// How many times the whole capture stack (portal + pipeline) is restarted
 /// after a GStreamer error or EOS before the failure becomes fatal.
@@ -61,7 +73,8 @@ pub fn start(
     frame_tx: FrameSender,
     one_shot_tx: crate::ocr::OneShotFrameSender,
 ) {
-    std::thread::Builder::new()
+    let capture_shared = shared.clone();
+    let builder = std::thread::Builder::new()
         .name("capture-runner".to_owned())
         .spawn(move || {
             let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -189,8 +202,11 @@ pub fn start(
                     }
                 }
             });
-        })
-        .expect("failed to spawn capture thread");
+        });
+    if let Err(e) = builder {
+        tracing::error!("не удалось запустить поток захвата: {e}");
+        capture_shared.set_error(format!("поток захвата: {e}"));
+    }
 }
 
 /// Perform the async portal handshake and build the GStreamer pipeline.
@@ -430,7 +446,9 @@ fn pull_loop(
     one_shot_tx: &crate::ocr::OneShotFrameSender,
 ) -> PullOutcome {
     let mut fps = crate::shared::FpsMeter::new();
-    let mut last_log = std::time::Instant::now();
+    let mut last_log = Instant::now();
+    // Следующий момент, когда обычный (фоновый) кадр пойдёт в OCR/превью.
+    let mut next_regular = Instant::now();
     loop {
         // The user asked for another monitor / window: leave the loop so the
         // caller can drop the pipeline and re-open the portal picker.
@@ -464,11 +482,27 @@ fn pull_loop(
         {
             tracing::warn!("очередь разового перевода области переполнена — кадр пропущен");
         }
+        // Адаптивный FPS (0.84): обычный кадр отбрасывается ДО кропа/конвертации,
+        // пока не наступил следующий интервал. Пока активно окно быстрого
+        // захвата (изменение экрана / ручное действие / разовый перевод),
+        // кадры обрабатываются сразу — возврат к 8–10 FPS без задержки.
+        // Одноразовый запрос выше уже обработан и никогда не дропается.
+        let fast = shared.fast_capture_requested();
+        let now = Instant::now();
+        if !fast && now < next_regular {
+            continue;
+        }
+        next_regular = now + capture_interval(fast);
+
         let Some((img, rgba)) = sample_to_region(&sample, region) else {
             continue;
         };
         fps.tick();
-        let _ = frame_tx.try_send(Arc::new(rgba));
+        if frame_tx.try_send(Arc::new(rgba)).is_err() {
+            // Канал OCR занят (воркер ещё распознаёт кадр): фоновый кадр
+            // отбрасывается, это нормальное back-pressure, не ошибка.
+            tracing::debug!("OCR-канал занят — фоновый кадр пропущен");
+        }
 
         let (w, h) = (img.size[0], img.size[1]);
         let rate = fps.rate();
@@ -592,6 +626,16 @@ mod tests {
     #[test]
     fn no_region_means_the_whole_frame() {
         assert_eq!(region_bounds(None, 1920, 1080), Some((0, 0, 1920, 1080)));
+    }
+
+    /// Активный режим — 8–10 FPS, idle (статичный экран/пауза) — 2–3 FPS.
+    #[test]
+    fn capture_interval_is_adaptive() {
+        let active = capture_interval(true).as_millis() as u64;
+        let idle = capture_interval(false).as_millis() as u64;
+        assert!((8..=10).contains(&(1000 / active)), "active = {active} мс");
+        assert!((2..=3).contains(&(1000 / idle)), "idle = {idle} мс");
+        assert!(idle > active, "idle-интервал должен быть больше");
     }
 
     #[test]

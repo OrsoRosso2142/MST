@@ -43,9 +43,30 @@ pub fn glossary_hash(pairs: &[[String; 2]]) -> String {
     sha256_hex(&joined).chars().take(16).collect()
 }
 
+/// Normalise text for the cache key: collapse runs of whitespace/newlines into
+/// one space and trim the ends.
+///
+/// OCR occasionally adds or drops a space between runs; without normalisation
+/// `"Hello  world"` and `"Hello\nworld"` would each trigger a separate network
+/// request. The cached **value** keeps the engine's original formatting.
+pub fn normalize_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Есть ли в тексте что переводить: пустые строки и строки только из знаков
+/// препинания/пробелов пропускаются (экономия запросов и памяти кэша).
+pub fn is_translatable(text: &str) -> bool {
+    text.chars().any(char::is_alphanumeric)
+}
+
 /// Build the cache key for one piece of text.
+///
+/// Текст в ключе нормализован ([`normalize_text`]), поэтому лишний пробел от
+/// OCR не создаёт новый сетевой запрос. Оригинальное форматирование первого
+/// ответа сохраняется в самом значении кэша.
 pub fn key(engine: &str, source: &str, target: &str, glossary: &str, text: &str) -> String {
-    format!("{engine}|{source}|{target}|{glossary}|{text}")
+    let normalized = normalize_text(text);
+    format!("{engine}|{source}|{target}|{glossary}|{normalized}")
 }
 
 /// Capacity-bounded least-recently-used cache.
@@ -162,8 +183,39 @@ mod tests {
         assert_ne!(empty, glossary_hash(&pairs("a", "b")));
     }
 
-    /// Редактирование глоссария меняет ключ кэша — устаревший перевод не
-    /// отдаётся (ТЗ, задача 14).
+    /// Лишние пробелы/переносы строк не меняют ключ кэша, а оригинальное
+    /// форматирование сохранённого перевода остаётся нетронутым.
+    #[test]
+    fn key_normalizes_whitespace_but_keeps_the_cached_value() {
+        let glossary = glossary_hash(&[]);
+        let multiline = key(
+            "google_free",
+            "en",
+            "ru",
+            &glossary,
+            "Hello\n\n  world \t again",
+        );
+        let spaced = key("google_free", "en", "ru", &glossary, "  Hello world again ");
+        assert_eq!(multiline, spaced, "ключ зависит от лишних пробелов");
+        assert!(multiline.ends_with("|Hello world again"));
+
+        let mut c = LruCache::new(4);
+        c.put(multiline, "Привет\n\nмир".to_string());
+        assert_eq!(c.get(&spaced).as_deref(), Some("Привет\n\nмир"));
+    }
+
+    /// Пустые строки и строки только из знаков препинания не переводятся.
+    #[test]
+    fn punctuation_only_text_is_not_translatable() {
+        assert!(!is_translatable(""));
+        assert!(!is_translatable("   \n\t "));
+        assert!(!is_translatable("... — !! ??"));
+        assert!(is_translatable("Hello"));
+        assert!(is_translatable("Привет"));
+        assert!(is_translatable("日本語"));
+        assert!(is_translatable("42"));
+    }
+
     #[test]
     fn key_changes_when_glossary_changes() {
         let before = key(

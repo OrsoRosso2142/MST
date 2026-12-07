@@ -261,7 +261,11 @@ impl LingvaTranslator {
                 }
                 Ok(Err(e)) => {
                     let message = format!("{e:#}");
-                    tracing::warn!(mirror = %base, error = %message, "зеркало Lingva недоступно");
+                    tracing::warn!(
+                        mirror = %base,
+                        error = %super::redact_secrets(&message),
+                        "зеркало Lingva недоступно"
+                    );
                     // Сохраняем первую содержательную ошибку (обычно 403/503
                     // от первого зеркала), а не таймаут мёртвого домена.
                     last.get_or_insert(message);

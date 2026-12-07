@@ -208,13 +208,194 @@ pub fn looks_like_html(body: &str) -> bool {
     head.contains("<!doctype") || head.contains("<html") || head.contains("<body")
 }
 
+/// Найти ASCII-подстроку без учёта регистра.
+fn find_ci(haystack: &str, needle: &str) -> Option<usize> {
+    let hay = haystack.as_bytes();
+    let needle = needle.as_bytes();
+    if needle.is_empty() || needle.len() > hay.len() {
+        return None;
+    }
+    hay.windows(needle.len())
+        .position(|window| window.eq_ignore_ascii_case(needle))
+}
+
+/// Замаскировать пароль в `scheme://user:password@host` URL.
+fn redact_url_passwords(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(scheme) = rest.find("://") {
+        let auth_start = scheme + 3;
+        out.push_str(&rest[..auth_start]);
+        let tail = &rest[auth_start..];
+        // Полномочия URL заканчиваются пробелом, путём, query или якорем.
+        // `@` ищется только внутри них, поэтому пароль другого URL в той же
+        // строке не остаётся открытым.
+        let authority_end = tail
+            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#'))
+            .unwrap_or(tail.len());
+        let authority = &tail[..authority_end];
+        if let Some(at) = authority.rfind('@')
+            && let Some(colon) = authority[..at].rfind(':')
+        {
+            out.push_str(&authority[..colon + 1]);
+            out.push_str("***@");
+            out.push_str(&authority[at + 1..]);
+        } else {
+            out.push_str(authority);
+        }
+        rest = &tail[authority_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Замаскировать значение query-параметра `name=...`.
+fn redact_param(text: &str, name: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let Some(pos) = find_ci(rest, name) else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + name.len()..];
+        let trimmed = after.trim_start();
+        let ws = after.len() - trimmed.len();
+        if let Some(value) = trimmed.strip_prefix('=') {
+            out.push_str(&rest[pos..pos + name.len()]);
+            out.push_str(&after[..ws]);
+            out.push('=');
+            let end = value
+                .char_indices()
+                .take_while(|(_, c)| {
+                    !c.is_whitespace()
+                        && !matches!(c, '&' | ';' | '"' | '\'' | ',' | '}' | ']' | ')')
+                })
+                .map(|(index, ch)| index + ch.len_utf8())
+                .last()
+                .unwrap_or(0);
+            out.push_str("***");
+            rest = &value[end..];
+        } else {
+            out.push_str(&rest[pos..pos + name.len()]);
+            rest = after;
+        }
+    }
+    out
+}
+
+/// Замаскировать значение после префикса (`Bearer <token>`).
+fn redact_prefixed_token(text: &str, prefix: &str, replacement: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let Some(pos) = find_ci(rest, prefix) else {
+            out.push_str(rest);
+            break;
+        };
+        out.push_str(&rest[..pos]);
+        out.push_str(&rest[pos..pos + prefix.len()]);
+        let after = &rest[pos + prefix.len()..];
+        let trimmed = after.trim_start();
+        let ws = after.len() - trimmed.len();
+        out.push_str(&after[..ws]);
+        let end = trimmed
+            .char_indices()
+            .take_while(|(_, c)| {
+                !c.is_whitespace() && !matches!(c, ',' | ';' | '"' | '\'' | '}' | ']' | ')')
+            })
+            .map(|(index, ch)| index + ch.len_utf8())
+            .last()
+            .unwrap_or(0);
+        if end == 0 {
+            out.push_str(trimmed);
+            break;
+        }
+        out.push_str(replacement);
+        rest = &trimmed[end..];
+    }
+    out
+}
+
+/// Замаскировать JWT (`header.payload.signature`, base64url).
+fn redact_jwts(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find("eyJ") {
+        out.push_str(&rest[..pos]);
+        let token = &rest[pos..];
+        let end = token
+            .char_indices()
+            .take_while(|(_, c)| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+            .map(|(index, ch)| index + ch.len_utf8())
+            .last()
+            .unwrap_or(0);
+        let candidate = &token[..end];
+        if candidate.len() > 40 && candidate.matches('.').count() == 2 {
+            out.push_str("<jwt>");
+            rest = &token[end..];
+        } else {
+            out.push_str("eyJ");
+            rest = &token[3..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Замаскировать значения заголовков `Cookie:` / `Set-Cookie:`.
+fn redact_cookie_lines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for segment in text.split_inclusive('\n') {
+        let trimmed = segment.trim_start();
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.starts_with("cookie:") || lower.starts_with("set-cookie:") {
+            let offset = segment.len() - trimmed.len();
+            let name_end = trimmed.find(':').unwrap_or(0) + 1;
+            out.push_str(&segment[..offset]);
+            out.push_str(&trimmed[..name_end]);
+            out.push_str(" <redacted>");
+            if segment.ends_with('\n') {
+                out.push('\n');
+            }
+        } else {
+            out.push_str(segment);
+        }
+    }
+    out
+}
+
+/// Убрать из текста ошибки cookies, JWT/Bearer-токены и пароли.
+pub fn redact_secrets(message: &str) -> String {
+    let mut out = redact_url_passwords(message);
+    for name in [
+        "authorization",
+        "refresh_token",
+        "access_token",
+        "api_key",
+        "apikey",
+        "password",
+        "passwd",
+        "cookie",
+        "token",
+        "jwt",
+    ] {
+        out = redact_param(&out, name);
+    }
+    out = redact_prefixed_token(&out, "Bearer ", "<redacted>");
+    out = redact_prefixed_token(&out, "Basic ", "<redacted>");
+    out = redact_jwts(&out);
+    redact_cookie_lines(&out)
+}
+
 /// Убрать сырой HTML из текста ошибки: такие ответы заменяются коротким
 /// сообщением [`RATE_LIMIT_MESSAGE`].
 pub fn sanitize_error(message: &str) -> String {
     if looks_like_html(message) {
         RATE_LIMIT_MESSAGE.to_string()
     } else {
-        message.to_string()
+        redact_secrets(message)
     }
 }
 
@@ -237,4 +418,43 @@ pub fn browser_net_err(e: wreq::Error) -> anyhow::Error {
 /// Error helper used by the engines and the worker.
 pub fn cancelled() -> anyhow::Error {
     anyhow!("запрос отменён")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Ошибки движков не выводят cookies, JWT/Bearer-токены и пароли.
+    #[test]
+    fn redact_secrets_removes_cookies_tokens_and_passwords() {
+        let jwt = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature";
+        let message = format!(
+            "GET https://user:hunter2@socks.example:1080 failed\n\
+             Authorization: Bearer {jwt}\n\
+             Cookie: yandexuid=abc123\n\
+             password=hunter2&token=secret-token"
+        );
+        let redacted = redact_secrets(&message);
+        assert!(!redacted.contains("hunter2"), "пароль остался: {redacted}");
+        assert!(!redacted.contains(jwt), "JWT остался: {redacted}");
+        assert!(!redacted.contains("yandexuid"), "cookie остался: {redacted}");
+        assert!(
+            !redacted.contains("secret-token"),
+            "token остался: {redacted}"
+        );
+        assert!(redacted.contains("user:***@socks.example"));
+        assert!(redacted.contains("password=***"));
+    }
+
+    /// `sanitize_error` по-прежнему скрывает HTML и заодно вычищает секреты.
+    #[test]
+    fn sanitize_error_hides_html_and_redacts_secrets() {
+        assert_eq!(
+            sanitize_error("<!DOCTYPE html><html><body>429</body></html>"),
+            RATE_LIMIT_MESSAGE
+        );
+        let redacted = sanitize_error("proxy socks5h://user:hunter2@127.0.0.1:1080");
+        assert!(!redacted.contains("hunter2"), "секрет в ошибке: {redacted}");
+        assert!(redacted.contains("user:***@127.0.0.1"));
+    }
 }

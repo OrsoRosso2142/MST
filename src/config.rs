@@ -112,7 +112,8 @@ pub struct OcrConfig {
     pub lang: String,
     /// Профиль моделей: `"ppocrv4"` (встроенный) или каталог в `models/`.
     pub model: String,
-    /// Потоки ONNX Runtime на сессию (`0` — по числу логических ядер CPU).
+    /// Потоки ONNX Runtime на сессию (`0` — авто: не больше 4, чтобы OCR не
+    /// занимал все ядра процессора).
     pub intra_threads: usize,
 }
 
@@ -461,7 +462,16 @@ impl Store {
         let migrated_paths = migrate_legacy_config();
         let path = config_path();
         let (mut config, existed) = match fs::read_to_string(&path) {
-            Ok(text) => (serde_json::from_str(&text).unwrap_or_default(), true),
+            Ok(text) => match serde_json::from_str(&text) {
+                Ok(config) => (config, true),
+                Err(e) => {
+                    tracing::warn!(
+                        path = %path.display(),
+                        "не удалось разобрать конфигурацию ({e}); используются значения по умолчанию"
+                    );
+                    (Config::default(), true)
+                }
+            },
             Err(_) => (Config::default(), false),
         };
         let migrated = migrate(&mut config);

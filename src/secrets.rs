@@ -36,7 +36,15 @@ impl Secrets {
     /// Preload secrets: file fallback first, then the keyring (one-time).
     pub fn load() -> Self {
         let mut cache = match fs::read_to_string(secrets_path()) {
-            Ok(text) => serde_json::from_str::<HashMap<String, String>>(&text).unwrap_or_default(),
+            Ok(text) => match serde_json::from_str::<HashMap<String, String>>(&text) {
+                Ok(map) => map,
+                Err(e) => {
+                    tracing::warn!(
+                        "не удалось разобрать secrets.json ({e}); файл резервных секретов пропущен"
+                    );
+                    HashMap::new()
+                }
+            },
             Err(_) => HashMap::new(),
         };
         let mut in_keyring = HashSet::new();

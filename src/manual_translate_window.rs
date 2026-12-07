@@ -493,7 +493,9 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>, job_tx: &JobSend
                     }
                 }
                 shared.set_manual_status("перевод…");
-                let _ = job_tx.send(Job::TranslateManual(trimmed));
+                if job_tx.send(Job::TranslateManual(trimmed)).is_err() {
+                    shared.set_manual_error("канал перевода закрыт");
+                }
             }
             ui.add_space(2.0);
 

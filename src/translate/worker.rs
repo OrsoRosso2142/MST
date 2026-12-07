@@ -155,7 +155,9 @@ fn ensure_session(
         );
         *slot = Some(Session::new(key, client, browser));
     }
-    Ok(slot.as_ref().expect("session").engine(cfg, secrets))
+    slot.as_ref()
+        .map(|session| session.engine(cfg, secrets))
+        .ok_or_else(|| anyhow!("translation session is not initialized"))
 }
 
 /// Everything a job needs: config handle, secrets, cache and the session slot.
@@ -207,9 +209,78 @@ fn end_manual_translating(shared: &Shared, task: u64) {
     }
 }
 
+/// True while `task` is still the newest main translation task.
+///
+/// Cancellation of the `CancellationToken` is the first line of defence; this
+/// generation check closes the race where a cancelled task resumes between the
+/// cancellation and the next write to [`Shared`].
+fn current_translation_task(shared: &Shared, task: u64) -> bool {
+    if shared.lock().translation_generation == task {
+        true
+    } else {
+        tracing::debug!(task, "результат устаревшей задачи перевода проигнорирован");
+        false
+    }
+}
+
+/// True while `task` is still the newest manual translation task.
+fn current_manual_task(shared: &Shared, task: u64) -> bool {
+    if shared.lock().manual_generation == task {
+        true
+    } else {
+        tracing::debug!(task, "результат устаревшей ручной задачи проигнорирован");
+        false
+    }
+}
+
+/// Publish a main translation result only if `task` still owns the generation.
+///
+/// Проверка поколения и запись выполняются под одним мьютексом, поэтому
+/// устаревшая задача не может перезаписать более новый перевод даже в гонке.
+fn publish_translation_result(
+    shared: &Shared,
+    task: u64,
+    text: String,
+    engine: String,
+    cached: bool,
+) -> bool {
+    let mut state = shared.lock();
+    if state.translation_generation != task {
+        tracing::debug!(task, "результат устаревшей задачи перевода проигнорирован");
+        return false;
+    }
+    state.translation = Some(text);
+    state.translation_engine = engine;
+    state.translation_status = if cached {
+        "из кэша".to_owned()
+    } else {
+        "готово".to_owned()
+    };
+    state.translation_error = None;
+    true
+}
+
+/// Publish a manual translation result only if `task` still owns the generation.
+fn publish_manual_result(shared: &Shared, task: u64, text: String, engine: String) -> bool {
+    let mut state = shared.lock();
+    if state.manual_generation != task {
+        tracing::debug!(task, "результат устаревшей ручной задачи проигнорирован");
+        return false;
+    }
+    state.manual_result = Some(text);
+    state.manual_status = if engine.is_empty() {
+        "готово".to_owned()
+    } else {
+        format!("готово · {engine}")
+    };
+    state.manual_error = None;
+    true
+}
+
 /// Spawn the translation worker thread.
 pub fn spawn(shared: Shared, store: Arc<Store>, secrets: Arc<Secrets>, rx: Receiver<Job>) {
-    std::thread::Builder::new()
+    let worker_shared = shared.clone();
+    let builder = std::thread::Builder::new()
         .name("translate".to_owned())
         .spawn(move || {
             let rt = match tokio::runtime::Builder::new_multi_thread()
@@ -218,20 +289,18 @@ pub fn spawn(shared: Shared, store: Arc<Store>, secrets: Arc<Secrets>, rx: Recei
             {
                 Ok(rt) => rt,
                 Err(e) => {
-                    shared.set_translation_error(format!("runtime: {e}"));
+                    worker_shared.set_translation_error(format!("runtime: {e}"));
                     return;
                 }
             };
             let ctx = Ctx {
-                shared,
+                shared: worker_shared,
                 store,
                 cache: Arc::new(Mutex::new(LruCache::new(256))),
                 secrets,
                 session: Arc::new(Mutex::new(None)),
             };
             let mut current: Option<CancellationToken> = None;
-            // Monotonic id of the task that owns the `translating` flag.
-            let mut next_task: u64 = 0;
 
             while let Ok(job) = rx.recv() {
                 // A new job always cancels the previous (possibly in-flight) one.
@@ -240,10 +309,14 @@ pub fn spawn(shared: Shared, store: Arc<Store>, secrets: Arc<Secrets>, rx: Recei
                 }
                 let token = CancellationToken::new();
                 current = Some(token.clone());
-                next_task += 1;
-                let task = next_task;
 
                 let ctx = ctx.clone();
+                // Поколение задачи выдаётся атомарно: более новая задача
+                // отменяет право старых записывать результат в Shared.
+                let task = match job {
+                    Job::TranslateManual(_) => ctx.shared.next_manual_task(),
+                    _ => ctx.shared.next_translation_task(),
+                };
                 match job {
                     Job::Translate(payload) => {
                         rt.spawn(translate_job(ctx, payload, token, task));
@@ -259,8 +332,11 @@ pub fn spawn(shared: Shared, store: Arc<Store>, secrets: Arc<Secrets>, rx: Recei
                     }
                 }
             }
-        })
-        .expect("failed to spawn translate thread");
+        });
+    if let Err(e) = builder {
+        tracing::error!("не удалось запустить поток перевода: {e}");
+        shared.set_translation_error(format!("поток перевода: {e}"));
+    }
 }
 
 async fn translate_job(ctx: Ctx, payload: Payload, token: CancellationToken, task: u64) {
@@ -268,18 +344,27 @@ async fn translate_job(ctx: Ctx, payload: Payload, token: CancellationToken, tas
     if text.is_empty() {
         return;
     }
+    // Задача могла устареть ещё до первого запроса (новый текст/разовый
+    // перевод пришёл раньше) — ничего не публикуем и не шлём в сеть.
+    if !ctx.shared.is_current_translation_task(task) || !current_translation_task(&ctx.shared, task) {
+        return;
+    }
     let snapshot = ctx.store.snapshot();
     let source_lang = crate::config::effective_source(&snapshot).to_owned();
     let cfg = snapshot.translate;
     if glossary::is_ignored(&text, &cfg.ignore) {
-        ctx.shared.set_translation_status("строка в игнор-листе");
+        if current_translation_task(&ctx.shared, task) {
+            ctx.shared.set_translation_status("строка в игнор-листе");
+        }
         return;
     }
     // Язык оригинала совпадает с языком перевода: движку нечего переводить,
     // в кэш ничего не пишем (иначе «ru → ru» навсегда занял бы ключ).
     if crate::config::same_language(&source_lang, &cfg.target_lang) {
-        ctx.shared
-            .set_translation_status("язык оригинала совпадает с языком перевода");
+        if current_translation_task(&ctx.shared, task) {
+            ctx.shared
+                .set_translation_status("язык оригинала совпадает с языком перевода");
+        }
         return;
     }
 
@@ -320,15 +405,26 @@ async fn translate_job(ctx: Ctx, payload: Payload, token: CancellationToken, tas
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&key)
     {
-        ctx.shared
-            .set_translation_result(hit.clone(), engine.name().to_string(), true);
-        ctx.shared
-            .push_history(text.clone(), hit, engine.name().to_string(), true);
+        if publish_translation_result(
+            &ctx.shared,
+            task,
+            hit.clone(),
+            engine.name().to_string(),
+            true,
+        ) {
+            ctx.shared
+                .push_history(text.clone(), hit, engine.name().to_string(), true);
+        }
     } else {
         let prepared = glossary::apply(&text, &cfg.glossary);
+        if !current_translation_task(&ctx.shared, task) {
+            return;
+        }
         begin_translating(&ctx.shared, task);
-        ctx.shared
-            .set_translation_status(format!("перевод через {}…", engine.name()));
+        if current_translation_task(&ctx.shared, task) {
+            ctx.shared
+                .set_translation_status(format!("перевод через {}…", engine.name()));
+        }
         let result = translate_with_retry(
             engine.as_ref(),
             &prepared,
@@ -346,22 +442,33 @@ async fn translate_job(ctx: Ctx, payload: Payload, token: CancellationToken, tas
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .put(key, final_text.clone());
-                ctx.shared.set_translation_result(
+                if publish_translation_result(
+                    &ctx.shared,
+                    task,
                     final_text.clone(),
                     engine.name().to_string(),
                     false,
-                );
-                ctx.shared
-                    .push_history(text.clone(), final_text, engine.name().to_string(), false);
+                ) {
+                    ctx.shared.push_history(
+                        text.clone(),
+                        final_text,
+                        engine.name().to_string(),
+                        false,
+                    );
+                }
             }
             Err(_) if token.is_cancelled() => {
-                ctx.shared
-                    .set_translation_status("запрос отменён (появился новый текст)");
+                if current_translation_task(&ctx.shared, task) {
+                    ctx.shared
+                        .set_translation_status("запрос отменён (появился новый текст)");
+                }
             }
             Err(e) => {
                 // Сырой HTML от Google (HTTP 429) в интерфейс не выводится.
-                ctx.shared
-                    .set_translation_error(sanitize_error(&format!("{e:#}")));
+                if current_translation_task(&ctx.shared, task) {
+                    ctx.shared
+                        .set_translation_error(sanitize_error(&format!("{e:#}")));
+                }
             }
         }
     }
@@ -375,6 +482,7 @@ async fn translate_job(ctx: Ctx, payload: Payload, token: CancellationToken, tas
         source_lang: &source_lang,
         glossary_hash: &glossary_hash,
         numbered: EngineKind::parse(&cfg.engine) == EngineKind::OpenRouter,
+        task,
     };
     translate_blocks(&blocks, &payload.blocks, &token).await;
 }
@@ -388,44 +496,62 @@ async fn translate_job(ctx: Ctx, payload: Payload, token: CancellationToken, tas
 async fn translate_manual_job(ctx: Ctx, text: String, token: CancellationToken, task: u64) {
     let text = text.trim().to_string();
     if text.is_empty() {
-        ctx.shared.set_manual_status("введите текст для перевода");
+        if current_manual_task(&ctx.shared, task) {
+            ctx.shared.set_manual_status("введите текст для перевода");
+        }
+        return;
+    }
+    if !ctx.shared.is_current_manual_task(task) || !current_manual_task(&ctx.shared, task) {
         return;
     }
     let snapshot = ctx.store.snapshot();
     let source_lang = crate::config::effective_source(&snapshot).to_owned();
     if glossary::is_ignored(&text, &snapshot.translate.ignore) {
-        ctx.shared.set_manual_status("строка в игнор-листе");
+        if current_manual_task(&ctx.shared, task) {
+            ctx.shared.set_manual_status("строка в игнор-листе");
+        }
         return;
     }
     if crate::config::same_language(&source_lang, &snapshot.translate.target_lang) {
-        ctx.shared
-            .set_manual_status("язык оригинала совпадает с языком перевода");
+        if current_manual_task(&ctx.shared, task) {
+            ctx.shared
+                .set_manual_status("язык оригинала совпадает с языком перевода");
+        }
         return;
     }
 
     begin_manual_translating(&ctx.shared, task);
-    ctx.shared.set_manual_status("перевод…");
+    if current_manual_task(&ctx.shared, task) {
+        ctx.shared.set_manual_status("перевод…");
+    }
     let result = manual_translate_core(&ctx, &snapshot, &source_lang, &text, &token).await;
     end_manual_translating(&ctx.shared, task);
 
     match result {
         Ok((out, engine, cached)) => {
-            ctx.shared.set_manual_result(out.clone(), engine.clone());
-            ctx.shared.push_history(text, out, engine, cached);
+            if publish_manual_result(&ctx.shared, task, out.clone(), engine.clone()) {
+                ctx.shared.push_history(text, out, engine, cached);
+            }
         }
-        Err(_) if token.is_cancelled() => ctx.shared.set_manual_status("запрос отменён"),
+        Err(_) if token.is_cancelled() => {
+            if current_manual_task(&ctx.shared, task) {
+                ctx.shared.set_manual_status("запрос отменён");
+            }
+        }
         Err(e) => {
             // Сообщение без сырого HTML; при HTTP 429 включаем паузу, чтобы
             // автоперевод не «долбил» бесплатный Google (версия 0.63.1).
             let msg = sanitize_error(&format!("{e:#}"));
-            if is_rate_limit(&msg) {
-                ctx.shared.start_manual_cooldown(RATE_LIMIT_COOLDOWN);
-                tracing::info!(
-                    cooldown_ms = RATE_LIMIT_COOLDOWN.as_millis(),
-                    "HTTP 429: пауза автоперевода ручного окна"
-                );
+            if current_manual_task(&ctx.shared, task) {
+                if is_rate_limit(&msg) {
+                    ctx.shared.start_manual_cooldown(RATE_LIMIT_COOLDOWN);
+                    tracing::info!(
+                        cooldown_ms = RATE_LIMIT_COOLDOWN.as_millis(),
+                        "HTTP 429: пауза автоперевода ручного окна"
+                    );
+                }
+                ctx.shared.set_manual_error(msg);
             }
-            ctx.shared.set_manual_error(msg);
         }
     }
 }
@@ -515,6 +641,8 @@ struct BlockCtx<'a> {
     glossary_hash: &'a str,
     /// LLM engines get a numbered list, everything else a sentinel separator.
     numbered: bool,
+    /// Поколение задачи: устаревшая задача не публикует блоки оверлея.
+    task: u64,
 }
 
 /// Translate overlay blocks and publish the plates.
@@ -524,21 +652,25 @@ struct BlockCtx<'a> {
 /// number of blocks are they translated one by one (each with retries). While
 /// the overlay is hidden nothing is translated at all.
 async fn translate_blocks(ctx: &BlockCtx<'_>, blocks: &[OverlayItem], token: &CancellationToken) {
-    if blocks.is_empty() || token.is_cancelled() {
+    if blocks.is_empty()
+        || token.is_cancelled()
+        || !ctx.shared.is_current_translation_task(ctx.task)
+        || !current_translation_task(ctx.shared, ctx.task)
+    {
         return;
     }
     // Оверлей не показан — по отдельным блокам переводить нечего.
-    if !ctx.shared.lock().overlay_enabled {
+    if !ctx.shared.overlay_enabled() {
         return;
     }
 
     let mut items: Vec<Block> = Vec::new();
     for block in blocks.iter().take(MAX_BATCH_BLOCKS) {
-        if token.is_cancelled() {
+        if token.is_cancelled() || !current_translation_task(ctx.shared, ctx.task) {
             break;
         }
         let src = block.text.trim();
-        if src.is_empty() {
+        if !super::cache::is_translatable(src) {
             continue;
         }
         let prepared = glossary::apply(src, &ctx.cfg.glossary);
@@ -608,8 +740,12 @@ async fn translate_blocks(ctx: &BlockCtx<'_>, blocks: &[OverlayItem], token: &Ca
         })
         .collect();
     if !overlay.is_empty() {
+        let mut state = ctx.shared.lock();
+        if state.translation_generation != ctx.task {
+            return;
+        }
         tracing::info!(blocks = overlay.len(), "overlay updated");
-        ctx.shared.set_overlay(overlay);
+        state.overlay_items = overlay;
     }
 }
 
@@ -789,6 +925,9 @@ async fn check_job(ctx: Ctx, token: CancellationToken, task: u64) {
         .set_translation_status(format!("проверка подключения ({})…", engine.name()));
     let result = engine.check(&source_lang, &cfg.target_lang, &token).await;
     end_translating(&ctx.shared, task);
+    if !current_translation_task(&ctx.shared, task) {
+        return;
+    }
     match result {
         Ok(()) => ctx
             .shared
@@ -820,6 +959,9 @@ async fn check_proxy_job(ctx: Ctx, token: CancellationToken, task: u64) {
         } => r,
     };
     end_translating(&ctx.shared, task);
+    if !current_translation_task(&ctx.shared, task) {
+        return;
+    }
     match result {
         Ok(ip) => ctx
             .shared
@@ -1339,6 +1481,7 @@ mod tests {
             source_lang: "en",
             glossary_hash: &hash,
             numbered: false,
+            task: 0,
         };
         let token = CancellationToken::new();
         let blocks = vec![overlay_block("hello", 0), overlay_block("world", 40)];
@@ -1365,6 +1508,7 @@ mod tests {
             source_lang: "en",
             glossary_hash: &hash,
             numbered: false,
+            task: 0,
         };
         let token = CancellationToken::new();
         let blocks = vec![
@@ -1398,6 +1542,7 @@ mod tests {
             source_lang: "en",
             glossary_hash: &hash,
             numbered: false,
+            task: 0,
         };
         let token = CancellationToken::new();
         let blocks = vec![overlay_block("hello", 0), overlay_block("world", 40)];
@@ -1523,6 +1668,7 @@ mod tests {
             source_lang: "en",
             glossary_hash: &hash,
             numbered: true,
+            task: 0,
         };
         let token = CancellationToken::new();
         let blocks = vec![overlay_block("hello", 0), overlay_block("world", 40)];
@@ -1535,6 +1681,68 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].text, "[hello]");
         assert_eq!(items[1].text, "[world]");
+    }
+
+    /// Устаревшая задача перевода не перезаписывает результат более новой.
+    #[test]
+    fn stale_translation_task_cannot_overwrite_result() {
+        let shared = Shared::new();
+        let stale = shared.next_translation_task();
+        assert!(publish_translation_result(
+            &shared,
+            stale,
+            "актуальный".to_string(),
+            "engine".to_string(),
+            false
+        ));
+        let current = shared.next_translation_task();
+        assert!(
+            !publish_translation_result(
+                &shared,
+                stale,
+                "устаревший".to_string(),
+                "engine".to_string(),
+                false
+            ),
+            "устаревшая задача опубликовала результат"
+        );
+        assert_eq!(shared.lock().translation.as_deref(), Some("актуальный"));
+        assert!(publish_translation_result(
+            &shared,
+            current,
+            "новый".to_string(),
+            "engine".to_string(),
+            false
+        ));
+        assert_eq!(shared.lock().translation.as_deref(), Some("новый"));
+    }
+
+    /// Устаревшая ручная задача также не перезаписывает результат.
+    #[test]
+    fn stale_manual_task_cannot_overwrite_result() {
+        let shared = Shared::new();
+        let stale = shared.next_manual_task();
+        assert!(publish_manual_result(
+            &shared,
+            stale,
+            "актуальный".to_string(),
+            "engine".to_string()
+        ));
+        let current = shared.next_manual_task();
+        assert!(!publish_manual_result(
+            &shared,
+            stale,
+            "устаревший".to_string(),
+            "engine".to_string()
+        ));
+        assert_eq!(shared.lock().manual_result.as_deref(), Some("актуальный"));
+        assert!(publish_manual_result(
+            &shared,
+            current,
+            "новый".to_string(),
+            "engine".to_string()
+        ));
+        assert_eq!(shared.lock().manual_result.as_deref(), Some("новый"));
     }
 
     /// `ru → ru`: движок не вызывается, в кэш и историю ничего не пишется, а
@@ -1559,7 +1767,7 @@ mod tests {
             text: "Привет, мир".to_string(),
             blocks: vec![overlay_block("Привет", 0)],
         };
-        translate_job(ctx, payload, CancellationToken::new(), 1).await;
+        translate_job(ctx, payload, CancellationToken::new(), 0).await;
 
         let state = shared.lock();
         assert_eq!(
@@ -1599,7 +1807,7 @@ mod tests {
             secrets: Arc::new(Secrets::empty()),
             session: Arc::new(Mutex::new(None)),
         };
-        translate_manual_job(ctx, "Привет, мир".to_string(), CancellationToken::new(), 1).await;
+        translate_manual_job(ctx, "Привет, мир".to_string(), CancellationToken::new(), 0).await;
 
         let state = shared.lock();
         assert_eq!(
@@ -1633,7 +1841,7 @@ mod tests {
             secrets: Arc::new(Secrets::empty()),
             session: Arc::new(Mutex::new(None)),
         };
-        translate_manual_job(ctx, "   ".to_string(), CancellationToken::new(), 1).await;
+        translate_manual_job(ctx, "   ".to_string(), CancellationToken::new(), 0).await;
         assert_eq!(shared.lock().manual_status, "введите текст для перевода");
         assert!(shared.lock().manual_result.is_none());
     }

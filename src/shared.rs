@@ -3,18 +3,40 @@
 //! Stage 0 only needs a tiny piece of state: FPS, frame counter, last captured
 //! frame and a couple of flags driving the eframe viewport commands.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::config::Region;
 
 /// Cloneable handle to the shared state (a reference-counted mutex).
+///
+/// Большие данные (кадры, OCR-текст, история) по-прежнему живут под одним
+/// `Mutex<State>`: разбивать его на несколько мьютексов нельзя — это открыло бы
+/// путь к deadlock при согласованном чтении нескольких полей. Для горячих
+/// путей, которые читаются каждый кадр (пауза, поколение задач перевода, окно
+/// быстрого захвата), добавлены отдельные lock-free атомики. Они являются
+/// **зеркалами** соответствующих полей `State` и обновляются только через
+/// методы [`Shared`], поэтому рассинхронизации нет.
 #[derive(Clone)]
 pub struct Shared {
     state: Arc<Mutex<State>>,
     /// Будит capture-поток, который ждёт запрос смены источника после отмены
     /// диалога портала (без опроса и без цикла перезапусков).
     reselect: Arc<tokio::sync::Notify>,
+    /// Lock-free зеркало [`State::paused`] (обновляется в [`Shared::set_paused`]).
+    paused: Arc<AtomicBool>,
+    /// Монотонное поколение последней задачи основного перевода. Новая задача
+    /// увеличивает число; результат считается актуальным только пока его
+    /// `task` совпадает с этим значением. Атомик читается без мьютекса.
+    translation_task: Arc<AtomicU64>,
+    /// То же для задач окна ручного перевода.
+    manual_task: Arc<AtomicU64>,
+    /// Deadline (мс от [`Shared::started`]), до которого захват работает на
+    /// 8–10 FPS. `0` — окно не активно, действует idle-частота 2–3 FPS.
+    fast_capture_until_ms: Arc<AtomicU64>,
+    /// Опорная точка для [`Shared::fast_capture_until_ms`].
+    started: Instant,
 }
 
 /// What the UI is currently doing.
@@ -174,6 +196,12 @@ pub struct State {
     /// A cancelled/stale task must not clear the flag of a newer one, so the
     /// worker stores its task id here and only the owner may reset the flag.
     pub translating_task: Option<u64>,
+    /// Поколение последней задачи основного перевода. Проверяется и
+    /// записывается под тем же мьютексом, что и сам перевод: устаревшая задача
+    /// не может перезаписать актуальный результат даже в гонке.
+    pub translation_generation: u64,
+    /// То же для задач окна ручного перевода.
+    pub manual_generation: u64,
     /// Translation history, newest first.
     pub history: Vec<HistoryEntry>,
     /// Translated blocks to paint in the overlay.
@@ -259,6 +287,8 @@ impl Default for State {
             translation_error: None,
             translating: false,
             translating_task: None,
+            translation_generation: 0,
+            manual_generation: 0,
             history: Vec::new(),
             overlay_items: Vec::new(),
             overlay_enabled: false,
@@ -292,10 +322,20 @@ impl Default for State {
 impl Shared {
     /// Create a fresh shared state handle.
     pub fn new() -> Self {
-        Self {
+        let shared = Self {
             state: Arc::new(Mutex::new(State::default())),
             reselect: Arc::new(tokio::sync::Notify::new()),
-        }
+            // `State::default()` стартует на паузе.
+            paused: Arc::new(AtomicBool::new(true)),
+            translation_task: Arc::new(AtomicU64::new(0)),
+            manual_task: Arc::new(AtomicU64::new(0)),
+            fast_capture_until_ms: Arc::new(AtomicU64::new(0)),
+            started: Instant::now(),
+        };
+        // Первые секунды после запуска захват работает быстро: пользователю
+        // нужен предпросмотр и первый стабильный кадр без задержки.
+        shared.request_fast_capture(Duration::from_secs(3));
+        shared
     }
 
     /// Lock and access the state.
@@ -419,9 +459,11 @@ impl Shared {
     /// Поставить одноразовый запрос OCR/перевода прямоугольника.
     ///
     /// Состояние `paused` намеренно не меняется: разовый перевод не включает
-    /// постоянное фоновое считывание и не снимает приложение с паузы.
+    /// постоянное фоновое считывание и не снимает приложение с паузы. Запрос
+    /// кадра при этом никогда не дропается, а захват на 3 с ускоряется.
     pub fn request_one_shot_region(&self, region: Region) {
         self.lock().one_shot_region = Some(region);
+        self.request_fast_capture(Duration::from_secs(3));
     }
 
     /// Забрать одноразовый запрос области (ровно один раз).
@@ -466,6 +508,8 @@ impl Shared {
     /// без изменений на экране (кнопка «Перевести сейчас»).
     pub fn request_ocr_force(&self) {
         self.lock().force_ocr = true;
+        // Ручной захват должен получить свежий кадр немедленно.
+        self.request_fast_capture(Duration::from_secs(3));
     }
 
     /// Забрать запрос принудительного цикла (одноразовый флаг).
@@ -477,15 +521,6 @@ impl Shared {
     pub fn set_translation_status(&self, msg: impl Into<String>) {
         let mut s = self.lock();
         s.translation_status = msg.into();
-        s.translation_error = None;
-    }
-
-    /// Publish a completed translation.
-    pub fn set_translation_result(&self, text: String, engine: String, cached: bool) {
-        let mut s = self.lock();
-        s.translation = Some(text);
-        s.translation_engine = engine;
-        s.translation_status = if cached { "из кэша".to_owned() } else { "готово".to_owned() };
         s.translation_error = None;
     }
 
@@ -502,18 +537,6 @@ impl Shared {
     pub fn set_manual_status(&self, msg: impl Into<String>) {
         let mut s = self.lock();
         s.manual_status = msg.into();
-        s.manual_error = None;
-    }
-
-    /// Опубликовать готовый перевод окна ручного перевода.
-    pub fn set_manual_result(&self, text: String, engine: String) {
-        let mut s = self.lock();
-        s.manual_result = Some(text);
-        s.manual_status = if engine.is_empty() {
-            "готово".to_owned()
-        } else {
-            format!("готово · {engine}")
-        };
         s.manual_error = None;
     }
 
@@ -547,11 +570,6 @@ impl Shared {
         s.history.truncate(200);
     }
 
-    /// Publish overlay blocks.
-    pub fn set_overlay(&self, items: Vec<OverlayItem>) {
-        self.lock().overlay_items = items;
-    }
-
     /// Enable/disable the overlay window.
     pub fn set_overlay_enabled(&self, value: bool) {
         self.lock().overlay_enabled = value;
@@ -578,13 +596,81 @@ impl Shared {
     }
 
     /// Whether capture → OCR is paused.
+    ///
+    /// Reads the lock-free mirror: this is called from the GUI every frame and
+    /// from the capture/OCR loops, so it must not contend on the state mutex.
     pub fn is_paused(&self) -> bool {
-        self.lock().paused
+        self.paused.load(Ordering::Acquire)
     }
 
     /// Pause/resume capture → OCR.
+    ///
+    /// Обновляет и атомарное зеркало, и [`State::paused`] (для снимков UI).
     pub fn set_paused(&self, value: bool) {
+        self.paused.store(value, Ordering::Release);
         self.lock().paused = value;
+        if !value {
+            // Возобновление мониторинга: сразу возвращаем 8–10 FPS.
+            self.request_fast_capture(Duration::from_secs(3));
+        }
+    }
+
+    /// Поколение новой задачи основного перевода (монотонно растёт).
+    ///
+    /// Число обновляется под мьютексом состояния вместе с полем
+    /// [`State::translation_generation`]; атомарная копия нужна для быстрых
+    /// проверок без блокировки.
+    pub fn next_translation_task(&self) -> u64 {
+        let mut state = self.lock();
+        state.translation_generation = state.translation_generation.saturating_add(1);
+        let task = state.translation_generation;
+        self.translation_task.store(task, Ordering::Release);
+        task
+    }
+
+    /// Является ли `task` самой новой задачей основного перевода.
+    pub fn is_current_translation_task(&self, task: u64) -> bool {
+        self.translation_task.load(Ordering::Acquire) == task
+    }
+
+    /// Поколение новой задачи ручного перевода.
+    pub fn next_manual_task(&self) -> u64 {
+        let mut state = self.lock();
+        state.manual_generation = state.manual_generation.saturating_add(1);
+        let task = state.manual_generation;
+        self.manual_task.store(task, Ordering::Release);
+        task
+    }
+
+    /// Является ли `task` самой новой задачей ручного перевода.
+    pub fn is_current_manual_task(&self, task: u64) -> bool {
+        self.manual_task.load(Ordering::Acquire) == task
+    }
+
+    /// Разрешить быстрый захват (8–10 FPS) на `dur`.
+    ///
+    /// Deadline хранится как число миллисекунд от [`Shared::started`], поэтому
+    /// проверка [`Shared::fast_capture_requested`] не берёт мьютекс.
+    pub fn request_fast_capture(&self, dur: Duration) {
+        let now = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let deadline = now.saturating_add(dur.as_millis().min(u64::MAX as u128) as u64);
+        self.fast_capture_until_ms.store(deadline, Ordering::Release);
+    }
+
+    /// Активно ли окно быстрого захвата (8–10 FPS вместо idle 2–3 FPS).
+    pub fn fast_capture_requested(&self) -> bool {
+        let now = self.started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        self.fast_capture_until_ms.load(Ordering::Acquire) > now
+    }
+
+    /// Короткий хелпер: включён ли оверлей (один быстрый захват мьютекса).
+    pub fn overlay_enabled(&self) -> bool {
+        self.lock().overlay_enabled
+    }
+
+    /// Короткий хелпер: идёт ли основной перевод.
+    pub fn translating(&self) -> bool {
+        self.lock().translating
     }
 }
 
@@ -843,6 +929,50 @@ mod tests {
         assert!(!shared.lock().manual_translating);
         assert_eq!(shared.lock().manual_status, "ожидание");
         assert!(shared.lock().manual_result.is_none());
+    }
+
+    /// Атомарное зеркало паузы совпадает с полем `State` и читается без
+    /// мьютекса (горячий путь GUI / capture / OCR).
+    #[test]
+    fn paused_atomic_mirror_tracks_the_state() {
+        let shared = Shared::new();
+        assert!(shared.is_paused());
+        assert!(shared.lock().paused);
+
+        shared.set_paused(false);
+        assert!(!shared.is_paused());
+        assert!(!shared.lock().paused);
+
+        shared.set_paused(true);
+        assert!(shared.is_paused());
+        assert!(shared.lock().paused);
+    }
+
+    /// Поколения задач перевода монотонны, а устаревшая задача не считается
+    /// актуальной (защита от перезаписи результата).
+    #[test]
+    fn translation_task_generations_are_monotonic() {
+        let shared = Shared::new();
+        let first = shared.next_translation_task();
+        let second = shared.next_translation_task();
+        assert_eq!(first + 1, second);
+        assert!(!shared.is_current_translation_task(first));
+        assert!(shared.is_current_translation_task(second));
+
+        let manual = shared.next_manual_task();
+        assert!(shared.is_current_manual_task(manual));
+        assert!(!shared.is_current_manual_task(manual + 1));
+    }
+
+    /// Окно быстрого захвата включается на заданный срок и истекает без
+    /// блокировок. Нулевой срок выключает его сразу.
+    #[test]
+    fn fast_capture_window_can_be_requested() {
+        let shared = Shared::new();
+        shared.request_fast_capture(Duration::from_secs(30));
+        assert!(shared.fast_capture_requested());
+        shared.request_fast_capture(Duration::ZERO);
+        assert!(!shared.fast_capture_requested());
     }
 
     /// Экранный прямоугольник окна переводится в физические пиксели с учётом

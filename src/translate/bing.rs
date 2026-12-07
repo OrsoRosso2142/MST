@@ -324,7 +324,7 @@ impl BingTranslator {
                     // же сервис Microsoft, без переключения на других
                     // провайдеров.
                     tracing::debug!(
-                        error = %format!("{e:#}"),
+                        error = %super::redact_secrets(&format!("{e:#}")),
                         "Bing JWT недоступен — используется Edge translatetext"
                     );
                     self.mark_legacy_unavailable();

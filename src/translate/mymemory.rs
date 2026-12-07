@@ -146,7 +146,9 @@ pub fn chunk_text(text: &str, max_bytes: usize) -> Vec<TextChunk> {
         // Пропускаем разделители между частями, запоминая перенос строки.
         start = split;
         while start < text.len() {
-            let ch = text[start..].chars().next().expect("non-empty slice");
+            let Some(ch) = text[start..].chars().next() else {
+                break;
+            };
             if ch == ' ' || ch == '\t' || ch == '\n' {
                 if ch == '\n' {
                     newline_after = true;
@@ -263,7 +265,10 @@ pub fn error_message(status: i64, details: &str) -> String {
     // Английский служебный текст MyMemory в интерфейс не выводится: только
     // короткая русская строка. Подробности остаются в логе.
     if !looks_like_html(details) {
-        tracing::debug!(details, "MyMemory: подробности ошибки");
+        tracing::debug!(
+            details = %super::redact_secrets(details),
+            "MyMemory: подробности ошибки"
+        );
     }
     UNEXPECTED_MESSAGE.to_string()
 }

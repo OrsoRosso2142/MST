@@ -1,4 +1,4 @@
-# MST_0.83 (Mishenkin Screen Translator)
+# MST_0.84 (Mishenkin Screen Translator)
 
 **MST — Mishenkin Screen Translator** — лёгкий экранный переводчик на Rust для
 Linux (Wayland / X11) в стиле Windows 2000: захват области экрана, локальный
@@ -34,14 +34,14 @@ Chrome). Нужен `rustc`/`cargo` **1.92+** (проверено на 1.93.1).
 
 ```bash
 cargo build --release
-cp -f target/release/MST MST_0.83
+cp -f target/release/MST MST_0.84
 
 # значок файла бинарника (необязательно, нужен gio):
-gio set "$(pwd)/MST_0.83" metadata::custom-icon "file://$(pwd)/assets/icon.png"
+gio set "$(pwd)/MST_0.84" metadata::custom-icon "file://$(pwd)/assets/icon.png"
 
-./MST_0.83
+./MST_0.84
 # точный оверлей на Wayland — через XWayland:
-WINIT_UNIX_BACKEND=x11 ./MST_0.83
+WINIT_UNIX_BACKEND=x11 ./MST_0.84
 ```
 
 Шрифт **Tahoma** устанавливается в `~/.local/share/fonts/tahoma/` (команда
@@ -50,7 +50,7 @@ WINIT_UNIX_BACKEND=x11 ./MST_0.83
 используется DejaVu Sans / встроенный шрифт egui.
 
 Все данные MST хранятся в `~/.config/mst/` и `~/.local/share/mst/models/`.
-При первом запуске 0.83 настройки, секреты и уже скачанные модели OCR
+При первом запуске 0.84 настройки, секреты и уже скачанные модели OCR
 автоматически переносятся из прежнего каталога приложения.
 
 При каждом запуске актуальный фирменный значок MST перезаписывается в
@@ -62,14 +62,14 @@ Nearest Neighbor, без размытия) вместе с минимальны�
 ### Основные CLI-флаги
 
 ```bash
-./MST_0.83 --toggle            # показать/скрыть окно (по умолчанию)
-./MST_0.83 --select-area       # выбрать область экрана
-./MST_0.83 --translate-now     # захват -> OCR -> перевод
-./MST_0.83 --snip-translate    # разовый перевод произвольной области по запросу
-./MST_0.83 --overlay           # включить/выключить оверлей
-./MST_0.83 --pause             # пауза / старт
-./MST_0.83 --quit              # выход
-./MST_0.83 --install-autostart # автозапуск ~/.config/autostart/mst.desktop
+./MST_0.84 --toggle            # показать/скрыть окно (по умолчанию)
+./MST_0.84 --select-area       # выбрать область экрана
+./MST_0.84 --translate-now     # захват -> OCR -> перевод
+./MST_0.84 --snip-translate    # разовый перевод произвольной области по запросу
+./MST_0.84 --overlay           # включить/выключить оверлей
+./MST_0.84 --pause             # пауза / старт
+./MST_0.84 --quit              # выход
+./MST_0.84 --install-autostart # автозапуск ~/.config/autostart/mst.desktop
 ```
 
 ### Перевод области по запросу (`--snip-translate`)
@@ -86,7 +86,7 @@ Nearest Neighbor, без размытия) вместе с минимальны�
 комбинации в настройках GNOME / KDE / Wayland:
 
 ```bash
-./MST_0.83 --snip-translate
+./MST_0.84 --snip-translate
 ```
 
 Все кнопки и переключатели снабжены классическими жёлтыми подсказками
