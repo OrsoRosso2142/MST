@@ -6,9 +6,34 @@ use std::pin::Pin;
 use anyhow::{anyhow, Result};
 use tokio_util::sync::CancellationToken;
 
-use super::{cancelled, lang_code, net_err, short, Request, Translation, Translator};
+use super::{
+    RATE_LIMIT_MESSAGE, cancelled, lang_code, looks_like_html, net_err, short, Request,
+    Translation, Translator,
+};
 
 const ENDPOINT: &str = "https://translate.googleapis.com/translate_a/single";
+
+/// Текст ошибки для неуспешного HTTP-ответа.
+///
+/// `HTTP 429 Too Many Requests` и любой HTML-ответ сервера заменяются коротким
+/// понятным сообщением [`RATE_LIMIT_MESSAGE`]: сырой HTML (`<!DOCTYPE …`,
+/// `<html …`) в интерфейс и логи больше не попадает (версия 0.63.1).
+pub fn http_error_message(status: reqwest::StatusCode, body: &str) -> String {
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS || looks_like_html(body) {
+        RATE_LIMIT_MESSAGE.to_string()
+    } else {
+        format!("HTTP {status}: {}", short(body))
+    }
+}
+
+/// Текст ошибки для неожиданного (не JSON) успешного ответа.
+pub fn unexpected_response_message(body: &str) -> String {
+    if looks_like_html(body) {
+        RATE_LIMIT_MESSAGE.to_string()
+    } else {
+        format!("неожиданный ответ: {}", short(body))
+    }
+}
 
 pub struct GoogleFree {
     client: reqwest::Client,
@@ -36,14 +61,14 @@ impl GoogleFree {
         let status = response.status();
         let body = response.text().await.map_err(net_err)?;
         if !status.is_success() {
-            return Err(anyhow!("HTTP {status}: {}", short(&body)));
+            return Err(anyhow!("{}", http_error_message(status, &body)));
         }
 
         let value: serde_json::Value = serde_json::from_str(&body)?;
         let segments = value
             .get(0)
             .and_then(|v| v.as_array())
-            .ok_or_else(|| anyhow!("неожиданный ответ: {}", short(&body)))?;
+            .ok_or_else(|| anyhow!("{}", unexpected_response_message(&body)))?;
 
         let mut text = String::new();
         for seg in segments {
@@ -102,5 +127,61 @@ impl Translator for GoogleFree {
             .await
             .map(|_| ())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HTML_BODY: &str = "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\">\
+<html><head><title>429 Too Many Requests</title></head><body>rate limited</body></html>";
+
+    /// `HTTP 429` с HTML-телом даёт короткое понятное сообщение без сырого HTML.
+    #[test]
+    fn http_429_is_replaced_with_a_short_human_message() {
+        let msg = http_error_message(reqwest::StatusCode::TOO_MANY_REQUESTS, HTML_BODY);
+        assert_eq!(msg, RATE_LIMIT_MESSAGE);
+        assert!(!msg.contains('<'), "в сообщении остался HTML: {msg}");
+        assert!(!msg.contains("DOCTYPE"));
+        assert!(msg.contains("429"));
+    }
+
+    /// `HTTP 429` с пустым телом — тоже короткое сообщение, а не «HTTP 429: ».
+    #[test]
+    fn http_429_with_empty_body_is_still_friendly() {
+        let msg = http_error_message(reqwest::StatusCode::TOO_MANY_REQUESTS, "");
+        assert_eq!(msg, RATE_LIMIT_MESSAGE);
+    }
+
+    /// Любой HTML-ответ (даже с другим статусом) не попадает в интерфейс.
+    #[test]
+    fn html_bodies_never_leak_into_errors() {
+        let msg = http_error_message(reqwest::StatusCode::FORBIDDEN, HTML_BODY);
+        assert_eq!(msg, RATE_LIMIT_MESSAGE);
+        assert!(!msg.contains("<html"));
+        // Неожиданный успешный ответ с HTML тоже очищается.
+        let msg = unexpected_response_message(HTML_BODY);
+        assert_eq!(msg, RATE_LIMIT_MESSAGE);
+        assert!(!msg.contains("DOCTYPE"));
+    }
+
+    /// Обычный статус без HTML сохраняет короткую диагностику.
+    #[test]
+    fn plain_http_errors_keep_the_short_body() {
+        let msg = http_error_message(reqwest::StatusCode::BAD_REQUEST, "bad input");
+        assert_eq!(msg, "HTTP 400 Bad Request: bad input");
+        let msg = unexpected_response_message("not json");
+        assert_eq!(msg, "неожиданный ответ: not json");
+    }
+
+    /// `sanitize_error` убирает HTML из уже собранного текста ошибки воркера,
+    /// а `is_rate_limit` распознаёт 429 для включения cooldown.
+    #[test]
+    fn worker_error_sanitizer_hides_html_and_detects_429() {
+        let raw = format!("HTTP 429 Too Many Requests: {HTML_BODY}");
+        assert_eq!(super::super::sanitize_error(&raw), RATE_LIMIT_MESSAGE);
+        assert!(super::super::is_rate_limit(RATE_LIMIT_MESSAGE));
+        assert!(!super::super::is_rate_limit("обычная ошибка сети"));
     }
 }

@@ -45,7 +45,13 @@ pub const WINDOW_SIZE: (f32, f32) = (744.0, 520.0);
 pub const MIN_WINDOW_SIZE: (f32, f32) = (528.0, 400.0);
 
 /// Версия программы, отображаемая в заголовке окна и статус-баре.
-pub const VERSION_LABEL: &str = "0.63";
+pub const VERSION_LABEL: &str = "0.63.1";
+
+/// Отступ версии в статус-баре от треугольного ресайз-грипа (точки).
+///
+/// Грип занимает правые [`theme::RESIZE_GRIP`] px, ещё 19 px — чёткий зазор,
+/// чтобы надпись `ver. 0.63.1` не упиралась в уголок окна (версия 0.63.1).
+pub const STATUS_VERSION_GAP: f32 = 19.0;
 
 /// Блоки главного окна, высота которых регулируется (сплиттеры).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -106,6 +112,9 @@ pub struct TranslatorApp {
     /// Меняются перетаскиванием сплиттеров; панели пропорционально
     /// растягиваются, заполняя свободную высоту окна.
     panel_weights: [f32; 3],
+    /// Свободное место под единственным активным блоком (0 — блок растянут на
+    /// всю доступную высоту). Меняется нижним сплиттером (версия 0.63.1).
+    bottom_gap: f32,
     /// Классические значки Windows 2000 для диалогов, предупреждений и статуса.
     icons: crate::icon::UiIcons,
 }
@@ -150,6 +159,7 @@ impl TranslatorApp {
             initialized: false,
             font_path,
             panel_weights: [140.0, 150.0, 140.0],
+            bottom_gap: 0.0,
             icons: crate::icon::UiIcons::load(&cc.egui_ctx),
         }
     }
@@ -588,6 +598,26 @@ impl TranslatorApp {
             return;
         }
         let n = active.len();
+        if n == 1 {
+            // Единственный активный блок (например, «Перевод» при скрытых
+            // OCR/Истории) адаптивно растягивается на всю доступную высоту
+            // окна (версия 0.63.1). Нижний сплиттер позволяет вручную уменьшить
+            // его высоту: перетаскивание вверх оставляет серое место под
+            // блоком, вниз — снова растягивает блок на всё окно.
+            let avail = ui.available_height().max(0.0);
+            let min_height = 60.0;
+            let max_gap = (avail - theme::SPLITTER_HEIGHT - min_height).max(0.0);
+            self.bottom_gap = self.bottom_gap.clamp(0.0, max_gap);
+            let height = (avail - theme::SPLITTER_HEIGHT - self.bottom_gap).max(min_height);
+            self.draw_sized_panel(ui, height, active[0], cfg);
+            if let Some(delta) = theme::splitter(ui, "mst-panel-bottom-split") {
+                // Тянем вниз (delta > 0) — блок выше, зазор меньше.
+                self.bottom_gap = (self.bottom_gap - delta).clamp(0.0, max_gap);
+            }
+            return;
+        }
+        // Несколько блоков: место делится по весам, между блоками — сплиттеры.
+        self.bottom_gap = 0.0;
         let gap = theme::SPLITTER_HEIGHT * (n.saturating_sub(1)) as f32;
         let avail = (ui.available_height() - gap).max(0.0);
         let weights: Vec<f32> = active.iter().map(|p| self.panel_weights[p.index()]).collect();
@@ -1319,17 +1349,24 @@ impl TranslatorApp {
         // Правый нижний угол: круглый индикатор состояния программы + версия,
         // слева от треугольного ресайз-грипа (вместо счётчика FPS).
         let program_active = !paused && !has_error;
-        let right_x = rect.right() - 6.0 - theme::RESIZE_GRIP;
-        painter.text(
-            egui::pos2(right_x, rect.center().y),
-            egui::Align2::RIGHT_CENTER,
-            VERSION_LABEL,
+        // Чёткий отступ 19 px от ресайз-грипа: надпись `ver. 0.63.1` не
+        // упирается в уголок окна (версия 0.63.1).
+        let right_x = rect.right() - theme::RESIZE_GRIP - STATUS_VERSION_GAP;
+        let version_text = format!("ver. {VERSION_LABEL}");
+        let galley = painter.layout_no_wrap(
+            version_text,
             egui::FontId::proportional(11.0),
             theme::TEXT,
         );
+        let text_pos = egui::pos2(
+            right_x - galley.size().x,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(text_pos, galley, theme::TEXT);
+        // Кружок состояния — слева от версии, тоже с небольшим зазором.
         theme::status_dot(
             painter,
-            egui::pos2(right_x - 30.0, rect.center().y),
+            egui::pos2(text_pos.x - 9.0, rect.center().y),
             5.0,
             program_active,
         );
@@ -2027,6 +2064,8 @@ impl TranslatorApp {
 
         let builder = egui::ViewportBuilder::default()
             .with_title("MST overlay")
+            .with_app_id(crate::icon::APP_ID)
+            .with_icon(crate::icon::shared())
             .with_decorations(false)
             .with_transparent(true)
             .with_window_level(egui::WindowLevel::AlwaysOnTop)
@@ -2249,6 +2288,20 @@ mod tests {
         // Запас справа: тулбар с кнопками и чекбоксами шире прежних 620 px.
         assert!(w >= 744.0, "ширина {w} не покрывает тулбар");
         assert!((w / 620.0 - 1.2).abs() < 1e-3, "прирост {}", w / 620.0);
+    }
+
+    /// Версия `0.63.1` отображается в заголовке и статус-баре, а отступ надписи
+/// `ver. 0.63.1` от ресайз-грипа — 18–20 px.
+    #[test]
+    fn version_and_status_bar_spacing_match_0_63_1() {
+        assert_eq!(VERSION_LABEL, "0.63.1");
+        assert!(
+            (18.0..=20.0).contains(&STATUS_VERSION_GAP),
+            "отступ {} px вне диапазона 18–20",
+            STATUS_VERSION_GAP
+        );
+        // Надпись не попадает в зону треугольного грипа (16 px) — проверяется
+        // диапазоном выше: 19 px > 16 px.
     }
 
     /// Значок строки состояния выбирается по состоянию: ошибки — warning,

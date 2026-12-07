@@ -503,8 +503,24 @@ pub fn group_box(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut 
 }
 
 /// Белая «утопленная» область вывода текста (OCR / перевод / история).
+///
+/// Область растягивается на всю доступную высоту родителя (версия 0.63.1):
+/// когда блоки «OCR» и «История» скрыты, белое поле «Перевод» заполняет окно,
+/// а под ним не остаётся пустого серого пространства.
 pub fn output_box(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
-    output_box_with_alpha(ui, 1.0, add_contents);
+    let fill_height = ui.available_height();
+    let frame = egui::Frame::NONE
+        .fill(FIELD_BG)
+        .inner_margin(Margin::same(4));
+    let response = frame.show(ui, |ui| {
+        ui.set_min_width(ui.available_width().max(1.0));
+        if fill_height.is_finite() && fill_height > 16.0 {
+            // 4 px внутреннего отступа сверху и снизу у вдавленной рамки.
+            ui.set_min_height((fill_height - 8.0).max(1.0));
+        }
+        add_contents(ui);
+    });
+    bevel(ui.painter(), response.response.rect, false);
 }
 
 // ---------------------------------------------------------------------------
@@ -832,7 +848,15 @@ pub fn text_bold(
     painter.text(pos + vec2(0.6, 0.0), align, text, font, color);
 }
 
+/// Максимальная высота раскрывающегося списка комбо-бокса (точки).
+pub const COMBO_MAX_HEIGHT: f32 = 220.0;
+
 /// Выпадающий список из пар `(код, подпись)`. Возвращает выбранный код.
+///
+/// Собственная кнопка Win2000 с 3D-фаской и стрелкой `▼`, а раскрытый список
+/// прокручивается тем же классическим скроллбаром [`scroll_area`], что и все
+/// остальные поля (ширина 16 px, кнопки `▲`/`▼`, 3D-бегунок). Стандартный
+/// серый слайдер `egui` в `ComboBox` больше не появляется (версия 0.63.1).
 pub fn combo<'a>(
     ui: &mut egui::Ui,
     id_salt: &str,
@@ -841,15 +865,69 @@ pub fn combo<'a>(
     options: &'a [(&'a str, &'a str)],
 ) -> Option<&'a str> {
     let mut picked = None;
-    egui::ComboBox::from_id_salt(id_salt)
+    let button_id = ui.make_persistent_id(("mst-combo", id_salt));
+    let popup_id = button_id.with("popup");
+    let is_open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+
+    let font = TextStyle::Button.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(selected.to_owned(), font, Color32::PLACEHOLDER);
+    let height = ui
+        .spacing()
+        .interact_size
+        .y
+        .max(galley.size().y + 6.0)
+        .max(20.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let response = ui.interact(rect, button_id, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let pressed = response.is_pointer_button_down_on() || is_open;
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::ZERO, FACE);
+        bevel(painter, rect, !pressed);
+        let offset = if pressed { vec2(1.0, 1.0) } else { Vec2::ZERO };
+        painter.galley(
+            pos2(rect.left() + 5.0, rect.center().y - galley.size().y * 0.5) + offset,
+            galley,
+            TEXT,
+        );
+        // Классическая стрелка вниз в правой части кнопки.
+        let arrow = Rect::from_center_size(
+            pos2(rect.right() - 9.0, rect.center().y),
+            vec2(9.0, 5.0),
+        )
+        .translate(offset);
+        painter.add(egui::Shape::convex_polygon(
+            vec![
+                arrow.left_top(),
+                arrow.right_top(),
+                pos2(arrow.center().x, arrow.bottom()),
+            ],
+            TEXT,
+            Stroke::NONE,
+        ));
+    }
+
+    egui::Popup::menu(&response)
+        .id(popup_id)
         .width(width)
-        .selected_text(selected)
-        .show_ui(ui, |ui| {
-            for (code, label) in options {
-                if ui.selectable_label(false, *label).clicked() {
-                    picked = Some(*code);
+        .frame(
+            egui::Frame::NONE
+                .fill(FACE)
+                .stroke(Stroke::new(1.0, BEVEL_DARK))
+                .inner_margin(Margin::same(2)),
+        )
+        .show(|ui| {
+            ui.set_min_width(ui.available_width());
+            let scroll_id = format!("mst-combo-scroll-{id_salt}");
+            scroll_area(ui, &scroll_id, Some(COMBO_MAX_HEIGHT), false, |ui| {
+                for (code, label) in options {
+                    if ui.selectable_label(false, *label).clicked() {
+                        picked = Some(*code);
+                    }
                 }
-            }
+            });
         });
     picked
 }
@@ -1743,6 +1821,29 @@ mod tests {
             let _ = tab(ui, "Языки", true);
             let opts = [("en", "Английский"), ("ru", "Русский")];
             assert_eq!(combo(ui, "test-combo", 120.0, "Английский", &opts), None);
+        });
+    }
+
+    /// Раскрытый список комбо-бокса прокручивается тем же классическим
+    /// скроллбаром Win2000, высота списка ограничена (версия 0.63.1).
+    #[test]
+    fn combo_uses_the_classic_scrollbar() {
+        let heights = [COMBO_MAX_HEIGHT];
+        assert!(
+            heights[0] >= 160.0,
+            "высота списка {} слишком мала",
+            heights[0]
+        );
+        let style = win2000_scroll_style();
+        assert_eq!(style.bar_width, SCROLLBAR_WIDTH);
+        assert!(!style.floating);
+        egui::__run_test_ui(|ui| {
+            apply(ui.ctx(), 13.0);
+            let opts = [("en", "Английский"), ("ru", "Русский")];
+            assert_eq!(
+                combo(ui, "test-combo-style", 120.0, "Русский", &opts),
+                None
+            );
         });
     }
 

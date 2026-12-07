@@ -16,7 +16,10 @@ use anyhow::{anyhow, Result};
 use tokio_util::sync::CancellationToken;
 
 use super::cache::{self, LruCache};
-use super::{build_engine, cancelled, glossary, proxy, EngineKind, Request, Translation, Translator};
+use super::{
+    RATE_LIMIT_COOLDOWN, build_engine, cancelled, glossary, is_rate_limit, proxy, sanitize_error,
+    EngineKind, Request, Translation, Translator,
+};
 use crate::config::{Config, ProxyConfig, Store, TranslateConfig};
 use crate::secrets::Secrets;
 use crate::shared::{OverlayItem, Shared};
@@ -339,7 +342,9 @@ async fn translate_job(ctx: Ctx, payload: Payload, token: CancellationToken, tas
                     .set_translation_status("запрос отменён (появился новый текст)");
             }
             Err(e) => {
-                ctx.shared.set_translation_error(format!("{e:#}"));
+                // Сырой HTML от Google (HTTP 429) в интерфейс не выводится.
+                ctx.shared
+                    .set_translation_error(sanitize_error(&format!("{e:#}")));
             }
         }
     }
@@ -392,7 +397,19 @@ async fn translate_manual_job(ctx: Ctx, text: String, token: CancellationToken, 
             ctx.shared.push_history(text, out, engine, cached);
         }
         Err(_) if token.is_cancelled() => ctx.shared.set_manual_status("запрос отменён"),
-        Err(e) => ctx.shared.set_manual_error(format!("{e:#}")),
+        Err(e) => {
+            // Сообщение без сырого HTML; при HTTP 429 включаем паузу, чтобы
+            // автоперевод не «долбил» бесплатный Google (версия 0.63.1).
+            let msg = sanitize_error(&format!("{e:#}"));
+            if is_rate_limit(&msg) {
+                ctx.shared.start_manual_cooldown(RATE_LIMIT_COOLDOWN);
+                tracing::info!(
+                    cooldown_ms = RATE_LIMIT_COOLDOWN.as_millis(),
+                    "HTTP 429: пауза автоперевода ручного окна"
+                );
+            }
+            ctx.shared.set_manual_error(msg);
+        }
     }
 }
 
@@ -760,9 +777,9 @@ async fn check_job(ctx: Ctx, token: CancellationToken, task: u64) {
             .shared
             .set_translation_status(format!("подключение OK ({})", engine.name())),
         Err(_) if token.is_cancelled() => ctx.shared.set_translation_status("проверка отменена"),
-        Err(e) => ctx
-            .shared
-            .set_translation_error(format!("проверка не удалась: {e:#}")),
+        Err(e) => ctx.shared.set_translation_error(sanitize_error(&format!(
+            "проверка не удалась: {e:#}"
+        ))),
     }
 }
 
@@ -793,9 +810,9 @@ async fn check_proxy_job(ctx: Ctx, token: CancellationToken, task: u64) {
         Err(_) if token.is_cancelled() => ctx
             .shared
             .set_translation_status("проверка прокси отменена"),
-        Err(e) => ctx
-            .shared
-            .set_translation_error(format!("прокси не работает: {e:#}")),
+        Err(e) => ctx.shared.set_translation_error(sanitize_error(&format!(
+            "прокси не работает: {e:#}"
+        ))),
     }
 }
 
@@ -857,6 +874,11 @@ async fn translate_with_policy(
             Ok(tr) => return Ok(tr),
             Err(e) => {
                 if cancel.is_cancelled() {
+                    return Err(e);
+                }
+                // HTTP 429 не повторяем: каждый лишний запрос только продлевает
+                // блокировку бесплатного Google (версия 0.63.1).
+                if is_rate_limit(&format!("{e:#}")) {
                     return Err(e);
                 }
                 last = Some(e);
@@ -982,6 +1004,62 @@ mod tests {
             .expect_err("перевод не должен удаться");
         assert!(format!("{err:#}").contains("временный"));
         assert_eq!(engine.calls(), 3);
+    }
+
+    /// Движок, который всегда отвечает `HTTP 429` (превышен лимит запросов).
+    struct RateLimited {
+        calls: AtomicU32,
+    }
+
+    impl Translator for RateLimited {
+        fn name(&self) -> &'static str {
+            "rate-limited"
+        }
+
+        fn translate<'a>(
+            &'a self,
+            _req: Request<'a>,
+            _cancel: &'a CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<Translation>> + Send + 'a>> {
+            Box::pin(async move {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Err(anyhow!(crate::translate::RATE_LIMIT_MESSAGE))
+            })
+        }
+
+        fn check<'a>(
+            &'a self,
+            _source: &'a str,
+            _target: &'a str,
+            _cancel: &'a CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// `HTTP 429` не повторяется: повторные запросы только продлевают блокировку
+    /// (версия 0.63.1).
+    #[tokio::test]
+    async fn rate_limit_is_not_retried() {
+        let engine = RateLimited {
+            calls: AtomicU32::new(0),
+        };
+        let cfg = TranslateConfig::default();
+        let token = CancellationToken::new();
+        let err = translate_with_policy(&engine, "hello", &cfg, "en", &token, fast_retry())
+            .await
+            .expect_err("429 должен вернуть ошибку");
+        assert_eq!(format!("{err:#}"), crate::translate::RATE_LIMIT_MESSAGE);
+        assert_eq!(engine.calls.load(Ordering::SeqCst), 1, "429 повторился");
+    }
+
+    /// `HTTP 429` включает паузу (cooldown) для автоперевода ручного окна.
+    #[test]
+    fn rate_limit_starts_the_manual_cooldown() {
+        let shared = Shared::new();
+        assert!(shared.lock().manual_cooldown_until.is_none());
+        shared.start_manual_cooldown(Duration::from_millis(50));
+        assert!(shared.lock().manual_cooldown_until.is_some());
     }
 
     /// Отменённая задача не делает ни одного запроса.

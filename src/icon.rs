@@ -94,6 +94,169 @@ pub fn shared() -> Arc<egui::IconData> {
     ICON.get_or_init(|| Arc::new(load())).clone()
 }
 
+/// `app_id` всех окон MST и `StartupWMClass` в `.desktop`-файле (Wayland/X11).
+///
+/// По этому идентификатору панель задач GNOME сопоставляет окно с ярлыком
+/// `mst.desktop` и показывает значок MST (версия 0.63.1).
+pub const APP_ID: &str = "mst";
+
+/// Сырые PNG-байты значка: внешний `assets/icon.png`, иначе встроенная копия.
+pub fn png_bytes() -> Vec<u8> {
+    if let Some(path) = find_icon_path()
+        && let Ok(bytes) = std::fs::read(&path)
+    {
+        return bytes;
+    }
+    EMBEDDED_PNG.to_vec()
+}
+
+/// Преобразовать RGBA в ARGB32 (network byte order) — формат `ksni::Icon`.
+pub fn rgba_to_argb32(rgba: &[u8]) -> Vec<u8> {
+    let mut data = rgba.to_vec();
+    for pixel in data.chunks_exact_mut(4) {
+        // RGBA -> ARGB (alpha встаёт первым байтом).
+        pixel.rotate_right(1);
+    }
+    data
+}
+
+/// Значок для системного трея (`StatusNotifierItem` / `ksni`).
+///
+/// В трее показывается настоящий значок `assets/icon.png`, а не стандартная
+/// «белая W на жёлтом фоне» (версия 0.63.1). Данные кэшируются.
+pub fn tray_icon() -> ksni::Icon {
+    static ICON: std::sync::OnceLock<ksni::Icon> = std::sync::OnceLock::new();
+    ICON.get_or_init(|| {
+        let rgba = decode_png(&png_bytes()).unwrap_or(egui::IconData {
+            rgba: vec![0, 0, 0, 0],
+            width: 1,
+            height: 1,
+        });
+        ksni::Icon {
+            width: rgba.width as i32,
+            height: rgba.height as i32,
+            data: rgba_to_argb32(&rgba.rgba),
+        }
+    })
+    .clone()
+}
+
+/// Путь значка в теме hicolor: `<data_dir>/icons/hicolor/48x48/apps/mst.png`.
+pub fn hicolor_icon_path(data_dir: &Path) -> PathBuf {
+    data_dir
+        .join("icons")
+        .join("hicolor")
+        .join("48x48")
+        .join("apps")
+        .join("mst.png")
+}
+
+/// Содержимое `mst.desktop` с `Icon=mst` и `StartupWMClass=mst`.
+///
+/// Чистая функция: используется при установке ярлыка и покрыта тестом.
+pub fn desktop_entry(exec: &str) -> String {
+    format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Version=1.0\n\
+         Name=MST\n\
+         Comment=MST — экранный переводчик\n\
+         Exec={exec}\n\
+         Icon={APP_ID}\n\
+         Terminal=false\n\
+         Categories=Utility;Translation;\n\
+         StartupNotify=false\n\
+         StartupWMClass={APP_ID}\n"
+    )
+}
+
+/// Установить значок и `.desktop`-файл в указанный каталог данных
+/// (`~/.local/share` в обычной системе). Вынесено в отдельную функцию, чтобы
+/// тестировать установку во временном каталоге.
+pub fn install_desktop_icon_in(data_dir: &Path) -> std::io::Result<()> {
+    let icon_path = hicolor_icon_path(data_dir);
+    if let Some(parent) = icon_path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&icon_path, png_bytes())?;
+
+    let apps = data_dir.join("applications");
+    std::fs::create_dir_all(&apps)?;
+    let exec = std::env::current_exe()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|_| "MST".to_owned());
+    let desktop_path = apps.join("mst.desktop");
+    let entry = desktop_entry(&exec);
+    // Не перезаписываем файл, если содержимое не изменилось.
+    if std::fs::read_to_string(&desktop_path).ok().as_deref() != Some(entry.as_str()) {
+        std::fs::write(&desktop_path, entry)?;
+    }
+    Ok(())
+}
+
+/// Best-effort установка значка и ярлыка при старте программы.
+///
+/// Создаёт `~/.local/share/icons/hicolor/48x48/apps/mst.png` и
+/// `~/.local/share/applications/mst.desktop` (`Icon=mst`,
+/// `StartupWMClass=mst`), чтобы панель задач GNOME/Wayland/X11 показывала
+/// значок MST. Ошибки только логируются — запуск не падает.
+pub fn install_desktop_icon() {
+    let Some(data_dir) = dirs::data_dir() else {
+        tracing::warn!("каталог данных пользователя не найден — значок панели не установлен");
+        return;
+    };
+    match install_desktop_icon_in(&data_dir) {
+        Ok(()) => tracing::info!(
+            path = %hicolor_icon_path(&data_dir).display(),
+            "значок панели задач MST установлен"
+        ),
+        Err(e) => tracing::warn!("не удалось установить значок панели задач: {e}"),
+    }
+}
+
+/// URI файла для `gio set metadata::custom-icon` (пробелы кодируются).
+pub fn file_uri(path: &Path) -> String {
+    let mut uri = String::from("file://");
+    for ch in path.to_string_lossy().chars() {
+        if ch == ' ' {
+            uri.push_str("%20");
+        } else {
+            uri.push(ch);
+        }
+    }
+    uri
+}
+
+/// Привязать значок `assets/icon.png` к самому файлу бинарника через `gio`
+/// (`metadata::custom-icon`). Best-effort: если `gio` недоступен или файловая
+/// система не поддерживает метаданные, запуск продолжается.
+pub fn install_file_icon() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(icon) = find_icon_path() else {
+        tracing::debug!("assets/icon.png не найден — иконка файла не обновлена");
+        return;
+    };
+    match std::process::Command::new("gio")
+        .arg("set")
+        .arg(&exe)
+        .arg("metadata::custom-icon")
+        .arg(file_uri(&icon))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+    {
+        Ok(status) if status.success() => tracing::info!(
+            file = %exe.display(),
+            icon = %icon.display(),
+            "иконка файла бинарника MST обновлена"
+        ),
+        Ok(status) => tracing::debug!("gio set завершился с {status}"),
+        Err(e) => tracing::debug!("gio недоступен: {e}"),
+    }
+}
+
 /// Классический значок интерфейса Windows 2000 (из `assets/icons/`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum IconKind {
@@ -289,5 +452,68 @@ mod tests {
             icon.width * icon.height * 4,
             "RGBA buffer matches the icon size"
         );
+    }
+
+    /// RGBA -> ARGB32 (network byte order): первый байт пикселя — альфа.
+    #[test]
+    fn rgba_converts_to_argb32_network_byte_order() {
+        let rgba = [10, 20, 30, 40, 50, 60, 70, 80];
+        assert_eq!(
+            rgba_to_argb32(&rgba),
+            vec![40, 10, 20, 30, 80, 50, 60, 70]
+        );
+    }
+
+    /// Значок трея — настоящий `assets/icon.png` 48×48 в формате ARGB32,
+    /// а не стандартная «белая W на жёлтом фоне» (версия 0.63.1).
+    #[test]
+    fn tray_icon_is_the_real_mst_icon_in_argb32() {
+        let icon = tray_icon();
+        assert_eq!((icon.width, icon.height), (48, 48));
+        assert_eq!(icon.data.len(), 48 * 48 * 4);
+        let rgba = decode_png(EMBEDDED_PNG).expect("значок декодируется");
+        let expected = rgba_to_argb32(&rgba.rgba);
+        assert_eq!(icon.data, expected);
+    }
+
+    /// `.desktop`-файл содержит `Icon=mst` и `StartupWMClass=mst`.
+    #[test]
+    fn desktop_entry_uses_mst_icon_and_wm_class() {
+        let entry = desktop_entry("/home/mine/MST_0.63.1");
+        assert!(entry.starts_with("[Desktop Entry]"));
+        assert!(entry.contains("Name=MST"));
+        assert!(entry.contains("Exec=/home/mine/MST_0.63.1"));
+        assert!(entry.contains(&format!("Icon={APP_ID}")));
+        assert!(entry.contains(&format!("StartupWMClass={APP_ID}")));
+        assert!(entry.contains("Icon=mst"));
+        assert!(entry.contains("StartupWMClass=mst"));
+    }
+
+    /// Установка во временный каталог создаёт `mst.png` (48×48) и `mst.desktop`.
+    #[test]
+    fn desktop_icon_installs_into_a_data_dir() {
+        let base = std::env::temp_dir().join(format!("mst-data-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        install_desktop_icon_in(&base).expect("установка значка");
+        let icon_path = hicolor_icon_path(&base);
+        assert!(icon_path.is_file(), "нет {}", icon_path.display());
+        assert!(icon_path.ends_with("icons/hicolor/48x48/apps/mst.png"));
+        let img = std::fs::read(&icon_path).expect("чтение значка");
+        let decoded = decode_png(&img).expect("значок декодируется");
+        assert_eq!((decoded.width, decoded.height), (48, 48));
+
+        let desktop = std::fs::read_to_string(base.join("applications/mst.desktop"))
+            .expect("mst.desktop создан");
+        assert!(desktop.contains("Icon=mst"));
+        assert!(desktop.contains("StartupWMClass=mst"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// URI файла для `gio` кодирует пробелы.
+    #[test]
+    fn file_uri_encodes_spaces() {
+        let uri = file_uri(Path::new("/home/mine/my assets/icon.png"));
+        assert_eq!(uri, "file:///home/mine/my%20assets/icon.png");
+        assert!(!uri.contains(' '));
     }
 }

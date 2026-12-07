@@ -19,7 +19,15 @@ impl Tray for TrayHandler {
     }
 
     fn icon_name(&self) -> String {
-        "applications-utilities".to_string()
+        // Тема hicolor: `~/.local/share/icons/hicolor/48x48/apps/mst.png`
+        // устанавливается при старте (`icon::install_desktop_icon`).
+        crate::icon::APP_ID.to_string()
+    }
+
+    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+        // Настоящий значок MST (ARGB32), а не стандартная «белая W на жёлтом
+        // фоне» из темы `applications-utilities` (версия 0.63.1).
+        vec![crate::icon::tray_icon()]
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {

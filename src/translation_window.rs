@@ -79,6 +79,7 @@ pub fn show(ctx: &egui::Context, shared: Shared, store: Arc<Store>) {
     let (width, height) = cfg.ui.translation_window_size.unwrap_or(DEFAULT_SIZE);
     let mut builder = egui::ViewportBuilder::default()
         .with_title(TITLE)
+        .with_app_id(crate::icon::APP_ID)
         .with_decorations(false)
         .with_resizable(true)
         .with_transparent(true)

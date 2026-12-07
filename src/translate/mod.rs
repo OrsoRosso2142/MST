@@ -149,6 +149,43 @@ pub fn short(body: &str) -> String {
     s.replace('\n', " ")
 }
 
+/// Понятное короткое сообщение вместо сырого HTML от Google (HTTP 429).
+///
+/// Бесплатный endpoint Google при частых запросах отвечает страницей ошибки
+/// `429 Too Many Requests`. В интерфейс нельзя выводить весь HTML — вместо него
+/// показывается это сообщение (версия 0.63.1).
+pub const RATE_LIMIT_MESSAGE: &str =
+    "Слишком много запросов к Google (HTTP 429) — подождите несколько секунд";
+
+/// Пауза перед следующими автоматическими запросами ручного перевода после
+/// получения `HTTP 429` (версия 0.63.1).
+pub const RATE_LIMIT_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Похоже ли тело ответа (или текст ошибки) на HTML-страницу.
+///
+/// Проверяются только первые 512 символов: достаточно, чтобы отличить
+/// HTML-ответ сервера от короткого диагностического сообщения.
+pub fn looks_like_html(body: &str) -> bool {
+    let head: String = body.chars().take(512).collect();
+    let head = head.to_ascii_lowercase();
+    head.contains("<!doctype") || head.contains("<html") || head.contains("<body")
+}
+
+/// Убрать сырой HTML из текста ошибки: такие ответы заменяются коротким
+/// сообщением [`RATE_LIMIT_MESSAGE`].
+pub fn sanitize_error(message: &str) -> String {
+    if looks_like_html(message) {
+        RATE_LIMIT_MESSAGE.to_string()
+    } else {
+        message.to_string()
+    }
+}
+
+/// Относится ли ошибка к превышению лимита запросов (`HTTP 429`).
+pub fn is_rate_limit(message: &str) -> bool {
+    message.contains("429") || message.contains("Слишком много запросов")
+}
+
 /// Convert a reqwest error into an anyhow error with the URL stripped, so API
 /// keys embedded in query strings never reach the logs (SPEC §4.4).
 pub fn net_err(e: reqwest::Error) -> anyhow::Error {

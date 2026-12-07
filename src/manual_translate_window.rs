@@ -31,7 +31,17 @@ pub const DEFAULT_SIZE: (f32, f32) = (520.0, 430.0);
 /// помещаются целиком без обрезания справа.
 pub const MIN_SIZE: (f32, f32) = (440.0, 300.0);
 /// Задержка автоперевода после последнего нажатия клавиши (debounce), мс.
-pub const AUTOTRANSLATE_DEBOUNCE_MS: u64 = 300;
+///
+/// Увеличена с 300 до **800 мс** (версия 0.63.1): во время обычного набора
+/// слова промежуточные запросы к бесплатному Google больше не уходят, а перевод
+/// по клавише `Enter` по-прежнему запускается мгновенно.
+pub const AUTOTRANSLATE_DEBOUNCE_MS: u64 = 800;
+/// Минимальный интервал между автоматическими запросами ручного перевода, мс.
+///
+/// Даже если пользователь печатает непрерывно, автоперевод отправляет не
+/// больше одного запроса за **1.3 с** — это заметно снижает риск `HTTP 429`
+/// у бесплатного endpoint Google (версия 0.63.1).
+pub const AUTO_REQUEST_MIN_INTERVAL_MS: u64 = 1_300;
 /// Высота компактной верхней полоски с кнопками `_` и `×` (точки).
 pub const TOP_STRIP_HEIGHT: f32 = 20.0;
 /// Сторона кнопок «Свернуть» и «Закрыть» (точки).
@@ -61,6 +71,35 @@ pub fn title_buttons(area: egui::Rect) -> (egui::Rect, egui::Rect) {
     (minimize, close)
 }
 
+/// Сколько ещё ждать перед следующим автоматическим запросом.
+///
+/// Учитываются два ограничения (версия 0.63.1):
+/// * минимальный интервал [`AUTO_REQUEST_MIN_INTERVAL_MS`] с прошлого
+///   автоматического запроса;
+/// * пауза (cooldown) после `HTTP 429` — `cooldown_until`.
+///
+/// Возвращает `Duration::ZERO`, если автозапрос можно отправлять прямо сейчас.
+pub fn auto_request_wait(
+    now: Instant,
+    last_auto_request: Option<Instant>,
+    cooldown_until: Option<Instant>,
+) -> Duration {
+    let mut wait = Duration::ZERO;
+    if let Some(last) = last_auto_request {
+        let interval = Duration::from_millis(AUTO_REQUEST_MIN_INTERVAL_MS);
+        let elapsed = now.saturating_duration_since(last);
+        if elapsed < interval {
+            wait = interval - elapsed;
+        }
+    }
+    if let Some(until) = cooldown_until
+        && until > now
+    {
+        wait = wait.max(until.duration_since(now));
+    }
+    wait
+}
+
 /// Показать окно ручного перевода, если оно включено в настройках.
 ///
 /// Вызывается каждый кадр; пока флаг `ui.manual_translate_window` включён,
@@ -75,6 +114,7 @@ pub fn show(ctx: &egui::Context, shared: Shared, store: Arc<Store>, job_tx: JobS
     let (width, height) = cfg.ui.manual_translate_window_size.unwrap_or(DEFAULT_SIZE);
     let mut builder = egui::ViewportBuilder::default()
         .with_title(TITLE)
+        .with_app_id(crate::icon::APP_ID)
         .with_decorations(false)
         .with_resizable(true)
         .with_inner_size([width.max(MIN_SIZE.0), height.max(MIN_SIZE.1)])
@@ -127,7 +167,17 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>, job_tx: &JobSend
     let submit_key =
         focused && ctx.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift);
     let debounce = Duration::from_millis(AUTOTRANSLATE_DEBOUNCE_MS);
-    let (mut input, result, status, error, translating, mut last_edit, last_request) = {
+    let (
+        mut input,
+        result,
+        status,
+        error,
+        translating,
+        mut last_edit,
+        last_request,
+        last_auto_request,
+        cooldown_until,
+    ) = {
         let s = shared.lock();
         (
             s.manual_source.clone(),
@@ -137,12 +187,9 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>, job_tx: &JobSend
             s.manual_translating,
             s.manual_last_edit,
             s.manual_last_request.clone(),
+            s.manual_last_auto_request,
+            s.manual_cooldown_until,
         )
-    };
-    let title_color = if focused {
-        theme::BEVEL_DARK
-    } else {
-        theme::BEVEL_SHADOW
     };
     let outer_rect = ui.max_rect();
 
@@ -178,21 +225,17 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>, job_tx: &JobSend
                 egui::Sense::click_and_drag(),
             );
             let painter = ui.painter();
-            painter.rect_filled(
-                egui::Rect::from_min_max(
-                    egui::pos2(strip_rect.left(), strip_rect.bottom() - 1.0),
-                    strip_rect.right_bottom(),
-                ),
-                egui::CornerRadius::ZERO,
-                theme::BEVEL_HILIGHT,
-            );
+            // Контрастный тёмно-синий градиентный заголовок Win2000
+            // (`#0A246A → #A6CAF0`) — такой же, как в главном окне, вместо
+            // прежней серой шапки (версия 0.63.1).
+            theme::title_bar_background(painter, strip_rect, focused, 1.0);
             theme::text_bold(
                 painter,
-                egui::pos2(strip_rect.left() + 4.0, strip_rect.center().y),
+                egui::pos2(strip_rect.left() + 6.0, strip_rect.center().y),
                 egui::Align2::LEFT_CENTER,
                 TITLE,
                 egui::FontId::proportional(11.0),
-                title_color,
+                theme::TITLE_TEXT,
             );
             if strip.drag_started() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
@@ -323,8 +366,10 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>, job_tx: &JobSend
                 ui.label("Enter — перевести, Shift+Enter — новая строка");
             });
 
-            // Debounce: автоперевод через 0.3 с после последнего нажатия клавиши,
-            // если текст не пустой и ещё не переводился.
+            // Debounce: автоперевод через 0.8 с после последнего нажатия клавиши,
+            // если текст не пустой и ещё не переводился. Дополнительно
+            // выдерживаются минимальный интервал между автозапросами и пауза
+            // после HTTP 429 (версия 0.63.1).
             let now = Instant::now();
             let trimmed = input.trim().to_string();
             let auto_due = matches!(last_edit, Some(t) if now.duration_since(t) >= debounce);
@@ -334,16 +379,32 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>, job_tx: &JobSend
                     ctx.request_repaint_after(debounce - elapsed);
                 }
             }
+            let wait = auto_request_wait(now, last_auto_request, cooldown_until);
+            let auto_pending = auto_due
+                && !trimmed.is_empty()
+                && last_request.as_deref() != Some(trimmed.as_str())
+                && !translating
+                && !wait.is_zero();
+            if auto_pending {
+                // Перепроверить условие, когда истекут интервал/cooldown.
+                ctx.request_repaint_after(wait);
+            }
             let need_auto = auto_due
                 && !trimmed.is_empty()
                 && last_request.as_deref() != Some(trimmed.as_str())
-                && !translating;
+                && !translating
+                && wait.is_zero();
             if !translating && !trimmed.is_empty() && (request || need_auto) {
                 {
                     let mut s = shared.lock();
                     s.manual_source = input.clone();
                     s.manual_last_request = Some(trimmed.clone());
                     s.manual_last_edit = None;
+                    if need_auto {
+                        // Запоминаем момент автозапроса для минимального
+                        // интервала со следующим (0.63.1).
+                        s.manual_last_auto_request = Some(now);
+                    }
                 }
                 shared.set_manual_status("перевод…");
                 let _ = job_tx.send(Job::TranslateManual(trimmed));
@@ -519,14 +580,57 @@ mod tests {
         assert!(MIN_SIZE.0 >= 110.0 + 40.0, "кнопке «Копировать» мало места");
     }
 
-    /// Автоперевод запускается через 0.3 с после последнего нажатия клавиши.
+    /// Автоперевод запускается через 0.8 с после последнего нажатия клавиши
+    /// (увеличено с 0.3 с в версии 0.63.1, чтобы не упираться в HTTP 429).
     #[test]
-    fn autotranslate_debounce_is_300ms() {
-        assert_eq!(AUTOTRANSLATE_DEBOUNCE_MS, 300);
+    fn autotranslate_debounce_is_800ms() {
+        assert_eq!(AUTOTRANSLATE_DEBOUNCE_MS, 800);
         assert_eq!(
             Duration::from_millis(AUTOTRANSLATE_DEBOUNCE_MS),
-            Duration::from_millis(300)
+            Duration::from_millis(800)
         );
+    }
+
+    /// Минимальный интервал между автозапросами — 1.2–1.5 с (здесь 1.3 с).
+    #[test]
+    fn auto_request_interval_is_between_1_2_and_1_5_seconds() {
+        assert!(
+            (1_200..=1_500).contains(&AUTO_REQUEST_MIN_INTERVAL_MS),
+            "интервал {} мс вне диапазона 1.2–1.5 с",
+            AUTO_REQUEST_MIN_INTERVAL_MS
+        );
+    }
+
+    /// Автозапрос ждёт истечения минимального интервала.
+    #[test]
+    fn auto_request_waits_for_the_minimum_interval() {
+        let now = Instant::now();
+        let last = now - Duration::from_millis(200);
+        let wait = auto_request_wait(now, Some(last), None);
+        assert_eq!(
+            wait,
+            Duration::from_millis(AUTO_REQUEST_MIN_INTERVAL_MS - 200)
+        );
+        // Интервал выдержан — можно отправлять сразу.
+        let last = now - Duration::from_millis(AUTO_REQUEST_MIN_INTERVAL_MS);
+        assert!(auto_request_wait(now, Some(last), None).is_zero());
+        assert!(auto_request_wait(now, None, None).is_zero());
+    }
+
+    /// Пауза после HTTP 429 блокирует автозапросы (cooldown 5–10 с).
+    #[test]
+    fn auto_request_respects_the_http_429_cooldown() {
+        let now = Instant::now();
+        let until = now + Duration::from_secs(8);
+        let wait = auto_request_wait(now, None, Some(until));
+        assert_eq!(wait, Duration::from_secs(8));
+        // Истёкшая пауза больше не мешает.
+        let past = now - Duration::from_secs(1);
+        assert!(auto_request_wait(now, None, Some(past)).is_zero());
+        // Cooldown и минимальный интервал берутся как максимум.
+        let last = now - Duration::from_millis(100);
+        let wait = auto_request_wait(now, Some(last), Some(now + Duration::from_secs(2)));
+        assert_eq!(wait, Duration::from_secs(2));
     }
 
     /// Верхняя полоска содержит ровно две компактные кнопки `_` и `×` справа.

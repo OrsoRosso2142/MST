@@ -75,6 +75,12 @@ fn main() -> anyhow::Result<()> {
         std::process::exit(0);
     }
 
+    // Значок MST для панели задач / дока (Wayland и X11) и иконка самого файла
+    // бинарника. Best-effort: при отсутствии `gio` или каталога данных запуск
+    // продолжается (версия 0.63.1).
+    icon::install_desktop_icon();
+    icon::install_file_icon();
+
     let store = Arc::new(config::Store::load());
     let cfg = store.snapshot();
     let force_selection = matches!(requested, Some(shared::Command::SelectArea));
@@ -148,6 +154,7 @@ fn main() -> anyhow::Result<()> {
     let viewport = if need_selection {
         egui::ViewportBuilder::default()
             .with_title("MST — выбор области")
+            .with_app_id(icon::APP_ID)
             .with_fullscreen(true)
             .with_transparent(true)
             .with_decorations(false)
@@ -156,6 +163,7 @@ fn main() -> anyhow::Result<()> {
     } else {
         let mut viewport = egui::ViewportBuilder::default()
             .with_title("MST")
+            .with_app_id(icon::APP_ID)
             .with_inner_size([app::WINDOW_SIZE.0, app::WINDOW_SIZE.1])
             .with_min_inner_size([app::MIN_WINDOW_SIZE.0, app::MIN_WINDOW_SIZE.1])
             .with_resizable(true)

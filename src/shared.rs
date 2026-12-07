@@ -209,6 +209,13 @@ pub struct State {
     /// Текст, который уже был отправлен на ручной перевод (чтобы не
     /// отправлять один и тот же текст повторно при автопереводе).
     pub manual_last_request: Option<String>,
+    /// Время последнего автоматического запроса ручного перевода (версия
+    /// 0.63.1): между автозапросами выдерживается минимальный интервал, чтобы
+    /// не упираться в `HTTP 429` бесплатного Google.
+    pub manual_last_auto_request: Option<Instant>,
+    /// До какого момента автоперевод ручного окна на паузе после `HTTP 429`
+    /// (cooldown, версия 0.63.1).
+    pub manual_cooldown_until: Option<Instant>,
 }
 
 impl Default for State {
@@ -258,6 +265,8 @@ impl Default for State {
             manual_task: None,
             manual_last_edit: None,
             manual_last_request: None,
+            manual_last_auto_request: None,
+            manual_cooldown_until: None,
         }
     }
 }
@@ -459,6 +468,15 @@ impl Shared {
         let mut s = self.lock();
         s.manual_error = Some(msg);
         s.manual_status = "ошибка".to_owned();
+    }
+
+    /// Начать паузу перед следующими автоматическими запросами ручного
+    /// перевода (после `HTTP 429`). Пока пауза действует, окно ручного
+    /// перевода не отправляет автозапросы — это снижает частоту обращений к
+    /// бесплатному Google (версия 0.63.1).
+    pub fn start_manual_cooldown(&self, pause: Duration) {
+        let mut s = self.lock();
+        s.manual_cooldown_until = Some(Instant::now() + pause);
     }
 
     /// Push an entry onto the translation history (bounded to 200).
