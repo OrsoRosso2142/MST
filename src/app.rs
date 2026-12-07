@@ -45,12 +45,12 @@ pub const WINDOW_SIZE: (f32, f32) = (744.0, 520.0);
 pub const MIN_WINDOW_SIZE: (f32, f32) = (528.0, 400.0);
 
 /// Версия программы, отображаемая в заголовке окна и статус-баре.
-pub const VERSION_LABEL: &str = "0.7.2";
+pub const VERSION_LABEL: &str = "0.73";
 
 /// Отступ версии в статус-баре от треугольного ресайз-грипа (точки).
 ///
 /// Грип занимает правые [`theme::RESIZE_GRIP`] px, ещё 19 px — чёткий зазор,
-/// чтобы надпись `ver. 0.7.2` не упиралась в уголок окна (версия 0.7.2).
+/// чтобы надпись `ver. 0.73` не упиралась в уголок окна (версия 0.73).
 pub const STATUS_VERSION_GAP: f32 = 19.0;
 
 /// Блоки главного окна, высота которых регулируется (сплиттеры).
@@ -1361,8 +1361,8 @@ impl TranslatorApp {
         // Правый нижний угол: круглый индикатор состояния программы + версия,
         // слева от треугольного ресайз-грипа (вместо счётчика FPS).
         let program_active = !paused && !has_error;
-        // Чёткий отступ 19 px от ресайз-грипа: надпись `ver. 0.7.2` не
-        // упирается в уголок окна (версия 0.7.2).
+        // Чёткий отступ 19 px от ресайз-грипа: надпись `ver. 0.73` не
+        // упирается в уголок окна (версия 0.73).
         let right_x = rect.right() - theme::RESIZE_GRIP - STATUS_VERSION_GAP;
         let version_text = format!("ver. {VERSION_LABEL}");
         let galley = painter.layout_no_wrap(
@@ -1623,7 +1623,7 @@ impl TranslatorApp {
                          Исходный язык при «Авто» определяется по алфавиту текста.",
                     );
                     ui.horizontal(|ui| {
-                        ui.label("Email (необязательно):");
+                        ui.label("Email для MyMemory (опционально):");
                         let mut email = cfg.translate.mymemory_email.clone();
                         if theme::text_edit(ui, &mut email, 240.0, false, "you@example.com")
                             .changed()
@@ -1631,6 +1631,17 @@ impl TranslatorApp {
                             self.save_translate(|c| c.mymemory_email = email.clone());
                         }
                     });
+                    ui.label(
+                        "Укажите любой email (без регистрации), чтобы увеличить лимит \
+                         MyMemory с 5 000 до 50 000 символов в день.",
+                    );
+                }
+                EngineKind::Bing => {
+                    ui.label(
+                        "API-ключ и регистрация не требуются (бесплатный Microsoft Edge \
+                         Translator). JWT-сессия Edge обновляется автоматически; длинные \
+                         тексты отправляются целиком.",
+                    );
                 }
                 EngineKind::GoogleCloud => {
                     self.api_key_row(ui, "google_cloud_key", "Google Cloud API key");
@@ -2366,11 +2377,11 @@ mod tests {
         assert!((w / 620.0 - 1.2).abs() < 1e-3, "прирост {}", w / 620.0);
     }
 
-    /// Версия `0.7.2` отображается в заголовке и статус-баре, а отступ надписи
-    /// `ver. 0.7.2` от ресайз-грипа — 18–20 px.
+    /// Версия `0.73` отображается в заголовке и статус-баре, а отступ надписи
+    /// `ver. 0.73` от ресайз-грипа — 18–20 px.
     #[test]
-    fn version_and_status_bar_spacing_match_0_7_2() {
-        assert_eq!(VERSION_LABEL, "0.7.2");
+    fn version_and_status_bar_spacing_match_0_73() {
+        assert_eq!(VERSION_LABEL, "0.73");
         assert!(
             (18.0..=20.0).contains(&STATUS_VERSION_GAP),
             "отступ {} px вне диапазона 18–20",

@@ -1,9 +1,10 @@
 //! Translation engines, LRU cache and the async translation worker.
 //!
-//! A single [`Translator`] trait backs all seven engines. The trait returns
+//! A single [`Translator`] trait backs all eight engines. The trait returns
 //! pinned boxed futures (instead of `async fn`) purely so it stays
 //! `dyn`-compatible without pulling in an external `async-trait` crate.
 
+pub mod bing;
 pub mod cache;
 pub mod glossary;
 pub mod google;
@@ -67,19 +68,21 @@ pub enum EngineKind {
     YandexFree,
     Lingva,
     MyMemory,
+    Bing,
     GoogleCloud,
     Yandex,
     OpenRouter,
 }
 
 impl EngineKind {
-    /// Все движки в порядке отображения в выпадающих списках (версия 0.7):
+    /// Все движки в порядке отображения в выпадающих списках (версия 0.73):
     /// сначала бесплатные (без ключей и капчи), затем облачные.
-    pub const ALL: [EngineKind; 7] = [
+    pub const ALL: [EngineKind; 8] = [
         EngineKind::GoogleFree,
         EngineKind::YandexFree,
         EngineKind::Lingva,
         EngineKind::MyMemory,
+        EngineKind::Bing,
         EngineKind::GoogleCloud,
         EngineKind::Yandex,
         EngineKind::OpenRouter,
@@ -90,6 +93,7 @@ impl EngineKind {
             "yandex_free" => Self::YandexFree,
             "lingva" => Self::Lingva,
             "mymemory" => Self::MyMemory,
+            "bing" => Self::Bing,
             "google_cloud" => Self::GoogleCloud,
             "yandex" => Self::Yandex,
             "openrouter" => Self::OpenRouter,
@@ -103,6 +107,7 @@ impl EngineKind {
             Self::YandexFree => "yandex_free",
             Self::Lingva => "lingva",
             Self::MyMemory => "mymemory",
+            Self::Bing => "bing",
             Self::GoogleCloud => "google_cloud",
             Self::Yandex => "yandex",
             Self::OpenRouter => "openrouter",
@@ -115,6 +120,7 @@ impl EngineKind {
             Self::YandexFree => yandex_free::ENGINE_NAME,
             Self::Lingva => lingva::ENGINE_NAME,
             Self::MyMemory => mymemory::ENGINE_NAME,
+            Self::Bing => bing::ENGINE_NAME,
             Self::GoogleCloud => "Google Cloud v2",
             Self::Yandex => "Yandex Cloud v2",
             Self::OpenRouter => "OpenRouter",
@@ -147,6 +153,7 @@ pub fn build_engine(
             client,
             cfg.mymemory_email.clone(),
         )),
+        EngineKind::Bing => Arc::new(bing::BingTranslator::new(client)),
         EngineKind::GoogleCloud => Arc::new(google::GoogleCloud::new(
             client,
             key("google_cloud_key", &cfg.google_cloud_key),

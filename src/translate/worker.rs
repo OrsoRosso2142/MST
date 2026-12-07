@@ -897,14 +897,14 @@ async fn await_free_web_slot(cancel: &CancellationToken) -> Result<()> {
 }
 
 /// Относится ли движок к бесплатным веб-эндпоинтам (для них действует
-/// rate-limit): «Google (бесплатный)», «Yandex (бесплатный)»,
-/// «Lingva Translate (бесплатный)» и «MyMemory (бесплатный)» (версия 0.7).
+/// rate-limit): Google, Yandex, Lingva, MyMemory и Bing / Edge (версия 0.73).
 fn is_free_web_engine(engine: &dyn Translator) -> bool {
     let name = engine.name();
     name == EngineKind::GoogleFree.label()
         || name == EngineKind::YandexFree.label()
         || name == EngineKind::Lingva.label()
         || name == EngineKind::MyMemory.label()
+        || name == EngineKind::Bing.label()
 }
 
 /// Up to three attempts (initial + 2 retries) with exponential backoff.
@@ -1190,14 +1190,15 @@ mod tests {
         }
     }
 
-    /// Бесплатные Google, Yandex, Lingva и MyMemory попадают под общий
-    /// rate-limit, платные — нет (версия 0.7).
+    /// Бесплатные Google, Yandex, Lingva, MyMemory и Bing / Edge попадают под
+    /// общий rate-limit, платные — нет (версия 0.73).
     #[test]
     fn free_web_engines_are_rate_limited() {
         assert!(is_free_web_engine(&Named(EngineKind::GoogleFree.label())));
         assert!(is_free_web_engine(&Named(EngineKind::YandexFree.label())));
         assert!(is_free_web_engine(&Named(EngineKind::Lingva.label())));
         assert!(is_free_web_engine(&Named(EngineKind::MyMemory.label())));
+        assert!(is_free_web_engine(&Named(EngineKind::Bing.label())));
         assert!(!is_free_web_engine(&Named(EngineKind::GoogleCloud.label())));
         assert!(!is_free_web_engine(&Named(EngineKind::Yandex.label())));
         assert!(!is_free_web_engine(&Named(EngineKind::OpenRouter.label())));

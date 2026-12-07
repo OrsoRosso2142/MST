@@ -669,11 +669,11 @@ mod tests {
         );
     }
 
-    /// В окне ручного перевода доступны все семь провайдеров, включая новые
-    /// бесплатные Lingva Translate и MyMemory; строка селектора помещается в
-    /// минимальную ширину (версия 0.7).
+    /// В окне ручного перевода доступны все восемь провайдеров, включая новые
+    /// бесплатные Lingva Translate, MyMemory и Bing / Edge; строка селектора
+    /// помещается в минимальную ширину (версия 0.73).
     #[test]
-    fn provider_selector_lists_all_seven_engines() {
+    fn provider_selector_lists_all_eight_engines() {
         let labels: Vec<&str> = EngineKind::ALL.iter().map(|kind| kind.label()).collect();
         assert_eq!(
             labels,
@@ -682,6 +682,7 @@ mod tests {
                 "Yandex (бесплатный)",
                 "Lingva Translate (бесплатный)",
                 "MyMemory (бесплатный)",
+                "Bing / Edge (бесплатный)",
                 "Google Cloud v2",
                 "Yandex Cloud v2",
                 "OpenRouter",

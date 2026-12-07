@@ -1,16 +1,20 @@
-# MST_0.7.2 (Mishenkin Screen Translator)
+# MST_0.73 (Mishenkin Screen Translator)
 
 **MST — Mishenkin Screen Translator** — лёгкий экранный переводчик на Rust для
 Linux (Wayland / X11) в стиле Windows 2000: захват области экрана, локальный
-OCR (PP-OCR) и перевод через Google, Yandex, Lingva Translate, MyMemory
-(включая бесплатные) или OpenRouter. Результат показывается в главном окне, в
-прозрачном оверлее поверх оригинала или в отдельном окне ручного перевода.
+OCR (PP-OCR) и перевод через Google, Yandex, Bing / Edge, Lingva Translate,
+MyMemory (включая бесплатные) или OpenRouter. Результат показывается в главном
+окне, в прозрачном оверлее поверх оригинала или в отдельном окне ручного
+перевода.
 
 Бесплатные движки без API-ключей и капчи: **Google (бесплатный)**,
-**Yandex (бесплатный)**, **Lingva Translate** и **MyMemory**. Google и Yandex
-работают через HTTP-клиент с имитацией **TLS/HTTP2-отпечатка браузера Chrome**
-(крейты `wreq` + `wreq-util`, профиль Chrome 136), поэтому запросы выглядят для
-сервера как обычный настольный браузер. Приложение использует ровно выбранный
+**Yandex (бесплатный)**, **Bing / Edge (бесплатный)**, **Lingva Translate**
+и **MyMemory**. Google и Yandex работают через HTTP-клиент с имитацией
+**TLS/HTTP2-отпечатка браузера Chrome** (крейты `wreq` + `wreq-util`, профиль
+Chrome 136), поэтому запросы выглядят для сервера как обычный настольный
+браузер. Для **MyMemory** можно указать email в настройках — дневной лимит
+вырастет с 5 000 до 50 000 символов, а длинные тексты автоматически
+разбиваются на части по 450 байт. Приложение использует ровно выбранный
 провайдер — без скрытого авто-переключения на другой сервис.
 
 ## Системные зависимости (Ubuntu 26.04 / Debian)
@@ -30,14 +34,14 @@ Chrome). Нужен `rustc`/`cargo` **1.92+** (проверено на 1.93.1).
 
 ```bash
 cargo build --release
-cp -f target/release/MST MST_0.7.2
+cp -f target/release/MST MST_0.73
 
 # значок файла бинарника (необязательно, нужен gio):
-gio set "$(pwd)/MST_0.7.2" metadata::custom-icon "file://$(pwd)/assets/icon.png"
+gio set "$(pwd)/MST_0.73" metadata::custom-icon "file://$(pwd)/assets/icon.png"
 
-./MST_0.7.2
+./MST_0.73
 # точный оверлей на Wayland — через XWayland:
-WINIT_UNIX_BACKEND=x11 ./MST_0.7.2
+WINIT_UNIX_BACKEND=x11 ./MST_0.73
 ```
 
 При каждом запуске актуальный фирменный значок MST перезаписывается в
@@ -49,13 +53,13 @@ Nearest Neighbor, без размытия) вместе с минимальны�
 ### Основные CLI-флаги
 
 ```bash
-./MST_0.7.2 --toggle            # показать/скрыть окно (по умолчанию)
-./MST_0.7.2 --select-area       # выбрать область экрана
-./MST_0.7.2 --translate-now     # захват → OCR → перевод
-./MST_0.7.2 --overlay           # включить/выключить оверлей
-./MST_0.7.2 --pause             # пауза / старт
-./MST_0.7.2 --quit              # выход
-./MST_0.7.2 --install-autostart # автозапуск ~/.config/autostart/mst.desktop
+./MST_0.73 --toggle            # показать/скрыть окно (по умолчанию)
+./MST_0.73 --select-area       # выбрать область экрана
+./MST_0.73 --translate-now     # захват → OCR → перевод
+./MST_0.73 --overlay           # включить/выключить оверлей
+./MST_0.73 --pause             # пауза / старт
+./MST_0.73 --quit              # выход
+./MST_0.73 --install-autostart # автозапуск ~/.config/autostart/mst.desktop
 ```
 
 ## Первый запуск

@@ -11,8 +11,12 @@
 //! `source == "auto"` исходный язык определяется по алфавиту текста:
 //! кириллица → `ru`, кана → `ja`, иероглифы → `zh`, иначе → `en`.
 //!
+//! Один GET-запрос MyMemory принимает не больше ~500 байт, поэтому длинный
+//! текст заранее разбивается на части по [`MAX_CHUNK_BYTES`] (450 байт) по
+//! границам предложений/слов без разрыва UTF-8 (версия 0.73).
+//!
 //! Необязательный email (`translate.mymemory_email`) передаётся в параметре
-//! `de` и увеличивает дневной лимит бесплатных переводов.
+//! `de` и увеличивает дневной лимит с 5 000 до 50 000 символов.
 
 use std::future::Future;
 use std::pin::Pin;
@@ -42,6 +46,142 @@ pub const UNEXPECTED_MESSAGE: &str =
 /// Сообщение для ошибки «выберите два разных языка».
 pub const SAME_LANGUAGE_MESSAGE: &str =
     "MyMemory: язык оригинала совпадает с языком перевода";
+
+/// Максимальный размер одной части запроса MyMemory в байтах.
+///
+/// Лимит API — 500 байт на `q`; 450 байт оставляют запас на экранирование.
+pub const MAX_CHUNK_BYTES: usize = 450;
+
+/// Одна часть длинного текста для отдельного GET-запроса.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextChunk {
+    /// Текст части (без завершающих пробелов/переносов).
+    pub text: String,
+    /// Между этой и следующей частью в исходнике был перенос строки.
+    pub newline_after: bool,
+}
+
+/// Разбить текст на части не длиннее `max_bytes` байт.
+///
+/// Границы выбираются по переносу строки, концу предложения (`. `, `! `,
+/// `? `) или пробелу; UTF-8-символы не разрываются. Переносы строк
+/// запоминаются в [`TextChunk::newline_after`], чтобы при склейке перевода
+/// сохранить абзацы.
+pub fn chunk_text(text: &str, max_bytes: usize) -> Vec<TextChunk> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let max_bytes = max_bytes.max(1);
+    if text.len() <= max_bytes {
+        return vec![TextChunk {
+            text: text.trim_end().to_string(),
+            newline_after: false,
+        }];
+    }
+
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    while start < text.len() {
+        let remaining = text.len() - start;
+        if remaining <= max_bytes {
+            chunks.push(TextChunk {
+                text: text[start..].trim_end().to_string(),
+                newline_after: false,
+            });
+            break;
+        }
+
+        let mut end = start;
+        let mut sentence_break: Option<usize> = None;
+        let mut word_break: Option<usize> = None;
+        let mut newline_break: Option<usize> = None;
+        let mut prev: Option<char> = None;
+        for (offset, ch) in text[start..].char_indices() {
+            let pos = start + offset;
+            let next = pos + ch.len_utf8();
+            if next - start > max_bytes {
+                break;
+            }
+            if ch == '\n' {
+                newline_break = Some(next);
+            } else if ch == ' ' {
+                if prev.is_some_and(|p| matches!(p, '.' | '!' | '?')) {
+                    sentence_break = Some(next);
+                }
+                word_break = Some(next);
+            }
+            if !ch.is_whitespace() {
+                prev = Some(ch);
+            }
+            end = next;
+        }
+
+        // Конец предложения/абзаца предпочтительнее, но не в начале части.
+        let min_good = start + (max_bytes / 2).max(1);
+        let split = newline_break
+            .filter(|pos| *pos >= min_good)
+            .or(sentence_break.filter(|pos| *pos >= min_good))
+            .or(word_break.filter(|pos| *pos > start))
+            .unwrap_or(end);
+        // Гарантируем прогресс даже на строке без пробелов.
+        let split = if split <= start {
+            text[start..]
+                .char_indices()
+                .nth(1)
+                .map(|(offset, ch)| start + offset + ch.len_utf8())
+                .unwrap_or(text.len())
+        } else {
+            split
+        };
+
+        let piece = text[start..split].trim_end().to_string();
+        let mut newline_after = text[start..split].ends_with('\n');
+        if !piece.is_empty() {
+            chunks.push(TextChunk {
+                text: piece,
+                newline_after,
+            });
+        }
+
+        // Пропускаем разделители между частями, запоминая перенос строки.
+        start = split;
+        while start < text.len() {
+            let ch = text[start..].chars().next().expect("non-empty slice");
+            if ch == ' ' || ch == '\t' || ch == '\n' {
+                if ch == '\n' {
+                    newline_after = true;
+                }
+                start += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if newline_after
+            && let Some(last) = chunks.last_mut()
+        {
+            last.newline_after = true;
+        }
+    }
+    chunks
+}
+
+/// Query-параметры MyMemory: `q`, `langpair` и необязательный `de=<email>`.
+pub fn query_params(
+    text: &str,
+    source: &str,
+    target: &str,
+    email: &str,
+) -> Vec<(&'static str, String)> {
+    let mut params = vec![
+        ("q", text.to_string()),
+        ("langpair", langpair(source, target, text)),
+    ];
+    let email = email.trim();
+    if !email.is_empty() {
+        params.push(("de", email.to_string()));
+    }
+    params
+}
 
 /// Определить исходный язык по алфавиту текста.
 ///
@@ -201,18 +341,9 @@ impl MyMemoryTranslator {
         Self { client, email }
     }
 
-    /// Один запрос к MyMemory (другие провайдеры не используются).
-    async fn fetch(&self, req: Request<'_>) -> Result<Translation> {
-        let pair = langpair(req.source, req.target, req.text);
-        let mut query: Vec<(&str, String)> = vec![
-            ("q", req.text.to_string()),
-            ("langpair", pair),
-        ];
-        let email = self.email.trim();
-        if !email.is_empty() {
-            query.push(("de", email.to_string()));
-        }
-
+    /// Один GET-запрос к MyMemory (другие провайдеры не используются).
+    async fn request(&self, text: &str, source: &str, target: &str) -> Result<Translation> {
+        let query = query_params(text, source, target, &self.email);
         let response = self
             .client
             .get(ENDPOINT)
@@ -228,6 +359,44 @@ impl MyMemoryTranslator {
             return Err(anyhow!("{}", http_error_message(status, &body)));
         }
         parse_response(&body)
+    }
+
+    /// Перевод с разбиением длинного текста на части не длиннее
+    /// [`MAX_CHUNK_BYTES`] (лимит MyMemory — ~500 байт на запрос).
+    async fn fetch(&self, req: Request<'_>) -> Result<Translation> {
+        // Язык «авто» определяется один раз по полному тексту, чтобы все части
+        // уходили с одинаковым `langpair`.
+        let source = if lang_code(req.source).eq_ignore_ascii_case("auto") {
+            detect_source(req.text).to_string()
+        } else {
+            lang_code(req.source).to_string()
+        };
+        let chunks = chunk_text(req.text, MAX_CHUNK_BYTES);
+        if chunks.len() <= 1 {
+            return self.request(req.text, &source, req.target).await;
+        }
+
+        let mut translated_text = String::new();
+        for (index, chunk) in chunks.iter().enumerate() {
+            let translated = self.request(&chunk.text, &source, req.target).await?;
+            if index > 0 {
+                // Сохраняем абзацы: между частями исходника был перенос строки.
+                translated_text.push(if chunks[index - 1].newline_after {
+                    '\n'
+                } else {
+                    ' '
+                });
+            }
+            translated_text.push_str(translated.text.trim());
+        }
+        if translated_text.trim().is_empty() {
+            return Err(anyhow!("MyMemory: пустой перевод"));
+        }
+        Ok(Translation {
+            text: translated_text,
+            detected: None,
+            engine: ENGINE_NAME.to_string(),
+        })
     }
 }
 
@@ -346,5 +515,101 @@ mod tests {
         assert_eq!(ENGINE_NAME, "MyMemory (бесплатный)");
         assert!(ENDPOINT.starts_with("https://api.mymemory.translated.net/"));
         assert!(ENDPOINT.ends_with("/get"));
+    }
+
+    /// Длинный текст (>500 байт) режется на части <= 450 байт по границам
+    /// предложений/слов; UTF-8-символы не разрываются.
+    #[test]
+    fn chunks_long_text_by_sentences_without_breaking_utf8() {
+        let text = "Привет, мир! Это длинный текст для проверки чанкинга. ".repeat(30);
+        assert!(text.len() > 500, "тест должен быть длиннее лимита");
+        let chunks = chunk_text(&text, MAX_CHUNK_BYTES);
+        assert!(chunks.len() > 1, "длинный текст должен разбиться");
+        for chunk in &chunks {
+            assert!(!chunk.text.is_empty());
+            assert!(
+                chunk.text.len() <= MAX_CHUNK_BYTES,
+                "часть {} байт > лимита",
+                chunk.text.len()
+            );
+            // Срез строки в Rust всегда лежит на границе UTF-8.
+            assert!(std::str::from_utf8(chunk.text.as_bytes()).is_ok());
+        }
+        // Содержимое сохраняется (с точностью до пробелов/переносов).
+        let joined: String = chunks
+            .iter()
+            .enumerate()
+            .map(|(index, chunk)| {
+                let mut part = String::new();
+                if index > 0 {
+                    part.push(if chunks[index - 1].newline_after { '\n' } else { ' ' });
+                }
+                part.push_str(&chunk.text);
+                part
+            })
+            .collect();
+        assert_eq!(
+            joined.split_whitespace().collect::<Vec<_>>(),
+            text.split_whitespace().collect::<Vec<_>>()
+        );
+    }
+
+    /// Перенос строки между абзацами сохраняется при склейке перевода.
+    #[test]
+    fn chunking_preserves_newlines_between_paragraphs() {
+        let text = format!("{}\n{}", "a".repeat(300), "b".repeat(300));
+        let chunks = chunk_text(&text, MAX_CHUNK_BYTES);
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].text, "a".repeat(300));
+        assert_eq!(chunks[1].text, "b".repeat(300));
+        assert!(chunks[0].newline_after, "перенос строки потерян");
+    }
+
+    /// Очень длинное слово без пробелов режется по границе символа.
+    #[test]
+    fn chunking_never_breaks_utf8_on_a_long_word() {
+        let text = "ж".repeat(500); // 1000 байт, ни одного пробела
+        let chunks = chunk_text(&text, MAX_CHUNK_BYTES);
+        assert!(chunks.len() >= 3);
+        for chunk in &chunks {
+            assert!(chunk.text.len() <= MAX_CHUNK_BYTES);
+            assert!(chunk.text.chars().all(|ch| ch == 'ж'));
+        }
+        assert!(text.is_char_boundary(0));
+    }
+
+    /// Email из настроек уходит в query-параметр `de`, пустой — не уходит.
+    #[test]
+    fn query_params_pass_email_only_when_set() {
+        let params = query_params("Hello", "auto", "ru", "user@example.com");
+        let get = |key: &str| {
+            params
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| value.as_str())
+        };
+        assert_eq!(get("q"), Some("Hello"));
+        assert_eq!(get("langpair"), Some("en|ru"));
+        assert_eq!(get("de"), Some("user@example.com"));
+
+        let params = query_params("Привет", "auto", "en", "   ");
+        assert!(params.iter().all(|(name, _)| *name != "de"));
+        assert_eq!(
+            params
+                .iter()
+                .find(|(name, _)| *name == "langpair")
+                .map(|(_, value)| value.as_str()),
+            Some("ru|en")
+        );
+
+        // Явные языки сохраняются, автоопределение не подменяет их.
+        let params = query_params("Привет", "ru", "en", "");
+        assert_eq!(
+            params
+                .iter()
+                .find(|(name, _)| *name == "langpair")
+                .map(|(_, value)| value.as_str()),
+            Some("ru|en")
+        );
     }
 }
