@@ -587,7 +587,9 @@ fn run_worker(
         if !force_cycle && has_checked && !frame_changed(&checked, &cur) {
             continue;
         }
-        if shared.is_paused() {
+        // Пауза останавливает автозахват, но принудительный цикл «Перевести
+        // сейчас» должен работать в любой момент — даже на паузе.
+        if shared.is_paused() && !force_cycle {
             continue;
         }
 

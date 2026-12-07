@@ -16,6 +16,7 @@ mod config;
 mod hotkeys;
 mod icon;
 mod ipc;
+mod manual_translate_window;
 mod ocr;
 mod secrets;
 mod shared;

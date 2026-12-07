@@ -44,6 +44,28 @@ pub const WINDOW_SIZE: (f32, f32) = (744.0, 520.0);
 /// (440 · 1.2 = 528 px), чтобы при сжатии элементы не вылезали за границу.
 pub const MIN_WINDOW_SIZE: (f32, f32) = (528.0, 400.0);
 
+/// Версия программы, отображаемая в заголовке окна и статус-баре.
+pub const VERSION_LABEL: &str = "0.63";
+
+/// Блоки главного окна, высота которых регулируется (сплиттеры).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Panel {
+    Ocr,
+    Translation,
+    History,
+}
+
+impl Panel {
+    /// Индекс веса панели в [`TranslatorApp::panel_weights`].
+    fn index(self) -> usize {
+        match self {
+            Panel::Ocr => 0,
+            Panel::Translation => 1,
+            Panel::History => 2,
+        }
+    }
+}
+
 impl SettingsTab {
     /// Подписи вкладок в порядке отображения.
     const ALL: [(SettingsTab, &'static str); 5] = [
@@ -80,6 +102,10 @@ pub struct TranslatorApp {
     allow_close: bool,
     initialized: bool,
     font_path: Option<String>,
+    /// Относительные «веса» высот панелей «OCR», «Перевод», «История».
+    /// Меняются перетаскиванием сплиттеров; панели пропорционально
+    /// растягиваются, заполняя свободную высоту окна.
+    panel_weights: [f32; 3],
     /// Классические значки Windows 2000 для диалогов, предупреждений и статуса.
     icons: crate::icon::UiIcons,
 }
@@ -123,6 +149,7 @@ impl TranslatorApp {
             allow_close: false,
             initialized: false,
             font_path,
+            panel_weights: [140.0, 150.0, 140.0],
             icons: crate::icon::UiIcons::load(&cc.egui_ctx),
         }
     }
@@ -486,11 +513,17 @@ impl TranslatorApp {
         );
 
         let opacity = cfg.ui.opacity.clamp(0.25, 1.0);
-        // Отступ 7 px: толстая рамка окна (6 px) целиком лежит внутри
-        // интерактивной зоны ресайза (10 px), а содержимое не заезжает под неё.
+        // Внутренние отступы 10 px по горизонтали: строка меню и кнопки не
+        // прижимаются к левой/правой 3D-рамке окна. Вертикальный отступ 7 px
+        // держит содержимое внутри интерактивной зоны ресайза.
         let frame = egui::Frame::NONE
             .fill(theme::with_alpha(theme::FACE, opacity))
-            .inner_margin(egui::Margin::same(7));
+            .inner_margin(egui::Margin {
+                left: 10,
+                right: 10,
+                top: 7,
+                bottom: 7,
+            });
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             self.draw_title_bar(ui, ctx, opacity);
             self.draw_menu_bar(ui, ctx, &cfg);
@@ -498,12 +531,11 @@ impl TranslatorApp {
             egui::Panel::bottom("mst-status-bar")
                 .frame(egui::Frame::NONE)
                 .show(ui, |ui| self.draw_status_bar(ui));
-            theme::scroll_area(ui, "mst-main-scroll", None, true, |ui| {
-                self.draw_capture_panel(ui, &cfg);
-                self.draw_ocr_panel(ui);
-                self.draw_translation_panel(ui, &cfg);
-                self.draw_history_panel(ui);
-            });
+            // Без внешнего ScrollArea: у каждого текстового поля ровно один
+            // классический скроллбар Win2000, а панели заполняют высоту окна и
+            // регулируются интерактивными сплиттерами.
+            self.draw_capture_panel(ui, &cfg);
+            self.draw_panels_with_splitters(ui, &cfg);
         });
         // Классическая объёмная рамка окна по внешнему краю.
         theme::window_border(ui.painter(), ui.max_rect());
@@ -533,6 +565,72 @@ impl TranslatorApp {
         self.draw_about_window(ctx);
         self.draw_overlay_viewport(ctx, &cfg);
     }
+
+    /// Нарисовать активные блоки «OCR», «Перевод», «История» с изменяемой
+    /// высотой и интерактивными сплиттерами между ними.
+    ///
+    /// Высоты распределяются пропорционально весам [`TranslatorApp::panel_weights`]
+    /// через [`theme::layout_panel_heights`], поэтому при растягивании окна
+    /// панели растягиваются, заполняя свободное пространство. Перетаскивание
+    /// сплиттера меняет веса соседних панелей.
+    fn draw_panels_with_splitters(&mut self, ui: &mut egui::Ui, cfg: &Config) {
+        let mut active: Vec<Panel> = Vec::with_capacity(3);
+        if cfg.ui.show_ocr_panel {
+            active.push(Panel::Ocr);
+        }
+        if cfg.ui.show_translation_panel {
+            active.push(Panel::Translation);
+        }
+        if cfg.ui.show_history_panel {
+            active.push(Panel::History);
+        }
+        if active.is_empty() {
+            return;
+        }
+        let n = active.len();
+        let gap = theme::SPLITTER_HEIGHT * (n.saturating_sub(1)) as f32;
+        let avail = (ui.available_height() - gap).max(0.0);
+        let weights: Vec<f32> = active.iter().map(|p| self.panel_weights[p.index()]).collect();
+        let heights = theme::layout_panel_heights(avail, &weights, 60.0);
+
+        for (i, kind) in active.iter().enumerate() {
+            if i > 0 {
+                let above = active[i - 1];
+                if let Some(delta) = theme::splitter(ui, &format!("mst-panel-split-{i}")) {
+                    // Тянем вниз — текущая панель становится выше, верхняя ниже.
+                    let ci = kind.index();
+                    let pi = above.index();
+                    self.panel_weights[ci] = (self.panel_weights[ci] + delta).max(40.0);
+                    self.panel_weights[pi] = (self.panel_weights[pi] - delta).max(40.0);
+                }
+            }
+            let height = heights.get(i).copied().unwrap_or(120.0);
+            self.draw_sized_panel(ui, height, *kind, cfg);
+        }
+    }
+
+    /// Нарисовать один блок в прямоугольнике заданной высоты. Внутреннее
+    /// содержимое клипается по границам, а текстовое поле заполняет остаток
+    /// высоты и прокручивается своим единственным классическим скроллбаром.
+    fn draw_sized_panel(&mut self, ui: &mut egui::Ui, height: f32, kind: Panel, cfg: &Config) {
+        let width = ui.available_width().max(1.0);
+        let (rect, _) =
+            ui.allocate_exact_size(egui::vec2(width, height.max(20.0)), egui::Sense::hover());
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+            |ui| {
+                ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+                match kind {
+                    Panel::Ocr => self.draw_ocr_panel(ui),
+                    Panel::Translation => self.draw_translation_panel(ui, cfg),
+                    Panel::History => self.draw_history_panel(ui),
+                }
+            },
+        );
+    }
+
 /// Собственный заголовок окна Win2000: градиент, название, три кнопки
     /// управления (`_`, `□`/двойной квадрат, `×`) и перетаскивание окна мышью.
     fn draw_title_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, opacity: f32) {
@@ -603,15 +701,15 @@ impl TranslatorApp {
         }
 
         let title = if self.shared.is_paused() {
-            "MST — экранный переводчик [пауза]"
+            format!("MST {VERSION_LABEL} — экранный переводчик [остановлен]")
         } else {
-            "MST — экранный переводчик"
+            format!("MST {VERSION_LABEL} — экранный переводчик")
         };
         theme::text_bold(
             ui.painter(),
             egui::pos2(rect.left() + 6.0, rect.center().y),
             egui::Align2::LEFT_CENTER,
-            title,
+            &title,
             egui::FontId::proportional(12.0),
             theme::TITLE_TEXT,
         );
@@ -657,7 +755,7 @@ impl TranslatorApp {
                         theme::close_menu(ui);
                     }
                     let paused = self.shared.is_paused();
-                    let pause_label = if paused { "Возобновить" } else { "Пауза" };
+                    let pause_label = if paused { "Запустить перевод" } else { "Пауза" };
                     if theme::menu_item(ui, pause_label, true) {
                         self.shared.set_paused(!paused);
                         theme::close_menu(ui);
@@ -680,6 +778,16 @@ impl TranslatorApp {
                     ) {
                         let next = !cfg.ui.translation_window;
                         self.save_ui(|c| c.translation_window = next);
+                        theme::close_menu(ui);
+                    }
+                    if theme::menu_item_checked(
+                        ui,
+                        "Ручной перевод",
+                        Some(cfg.ui.manual_translate_window),
+                        true,
+                    ) {
+                        let next = !cfg.ui.manual_translate_window;
+                        self.save_ui(|c| c.manual_translate_window = next);
                         theme::close_menu(ui);
                     }
                     theme::menu_separator(ui);
@@ -729,6 +837,49 @@ impl TranslatorApp {
                     }
                     if theme::menu_item_checked(
                         ui,
+                        "Ручной перевод",
+                        Some(cfg.ui.manual_translate_window),
+                        true,
+                    ) {
+                        let next = !cfg.ui.manual_translate_window;
+                        self.save_ui(|c| c.manual_translate_window = next);
+                        theme::close_menu(ui);
+                    }
+                    theme::menu_separator(ui);
+                    // Видимость блоков главного окна.
+                    if theme::menu_item_checked(
+                        ui,
+                        "Панель «Перевод»",
+                        Some(cfg.ui.show_translation_panel),
+                        true,
+                    ) {
+                        let next = !cfg.ui.show_translation_panel;
+                        self.save_ui(|c| c.show_translation_panel = next);
+                        theme::close_menu(ui);
+                    }
+                    if theme::menu_item_checked(
+                        ui,
+                        "Панель «OCR»",
+                        Some(cfg.ui.show_ocr_panel),
+                        true,
+                    ) {
+                        let next = !cfg.ui.show_ocr_panel;
+                        self.save_ui(|c| c.show_ocr_panel = next);
+                        theme::close_menu(ui);
+                    }
+                    if theme::menu_item_checked(
+                        ui,
+                        "Панель «История»",
+                        Some(cfg.ui.show_history_panel),
+                        true,
+                    ) {
+                        let next = !cfg.ui.show_history_panel;
+                        self.save_ui(|c| c.show_history_panel = next);
+                        theme::close_menu(ui);
+                    }
+                    theme::menu_separator(ui);
+                    if theme::menu_item_checked(
+                        ui,
                         "Автозапуск",
                         Some(crate::autostart::is_installed()),
                         true,
@@ -770,10 +921,9 @@ impl TranslatorApp {
     }
 /// Статистика захвата, быстрые действия и предпросмотр.
     fn draw_capture_panel(&mut self, ui: &mut egui::Ui, cfg: &Config) {
-        let (fps, total, status, error, width, height, frame, stream, passthrough) = {
+        let (total, status, error, width, height, frame, stream, passthrough) = {
             let s = self.shared.lock();
             (
-                s.fps,
                 s.frames_total,
                 s.status.clone(),
                 s.error.clone(),
@@ -800,9 +950,18 @@ impl TranslatorApp {
             }
         }
 
+        // Вместо текстового счётчика FPS/кадров — наглядный цветной индикатор:
+        // зелёный кружок «Захват активен» или красный «Захват остановлен / Пауза».
+        let capture_active = !self.shared.is_paused() && error.is_none() && cfg.region.is_some();
         ui.horizontal_wrapped(|ui| {
-            ui.label(format!("FPS: {fps:.1}"));
-            ui.label(format!("кадров: {total}"));
+            let (dot_rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), egui::Sense::hover());
+            theme::status_dot(ui.painter(), dot_rect.center(), 6.0, capture_active);
+            let label = if capture_active {
+                "Захват активен"
+            } else {
+                "Захват остановлен / Пауза"
+            };
+            ui.label(label);
             theme::separator_vertical(ui);
             ui.label(status.clone());
         });
@@ -822,9 +981,11 @@ impl TranslatorApp {
             if theme::button(ui, "Перевести сейчас").clicked() {
                 self.translate_now();
             }
+            // По умолчанию перевод стоит на паузе: кнопка «Старт» запускает
+            // автозахват, а в активном режиме превращается в «Пауза».
             let paused = self.shared.is_paused();
-            let pause_label = if paused { "Возобновить" } else { "Пауза" };
-            if theme::button(ui, pause_label).clicked() {
+            let start_label = if paused { "Старт" } else { "Пауза" };
+            if theme::button(ui, start_label).clicked() {
                 self.shared.set_paused(!paused);
             }
             let mut overlay = self.shared.lock().overlay_enabled;
@@ -835,6 +996,10 @@ impl TranslatorApp {
             if theme::checkbox(ui, &mut translation_window, "Окно перевода").changed() {
                 self.save_ui(|c| c.translation_window = translation_window);
             }
+            let mut manual_window = cfg.ui.manual_translate_window;
+            if theme::checkbox(ui, &mut manual_window, "Ручной перевод").changed() {
+                self.save_ui(|c| c.manual_translate_window = manual_window);
+            }
             let mut pt = passthrough;
             if theme::checkbox(ui, &mut pt, "Сквозной клик").changed() {
                 self.set_passthrough(ui.ctx(), pt);
@@ -843,6 +1008,23 @@ impl TranslatorApp {
             let mut show_preview = cfg.ui.show_preview;
             if theme::checkbox(ui, &mut show_preview, "Превью").changed() {
                 self.save_ui(|c| c.show_preview = show_preview);
+            }
+        });
+        // Переключатели видимости блоков главного окна: выключенный блок
+        // полностью скрывается, поэтому интерфейс остаётся компактным.
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Блоки:");
+            let mut show_translation = cfg.ui.show_translation_panel;
+            if theme::checkbox(ui, &mut show_translation, "Перевод").changed() {
+                self.save_ui(|c| c.show_translation_panel = show_translation);
+            }
+            let mut show_ocr = cfg.ui.show_ocr_panel;
+            if theme::checkbox(ui, &mut show_ocr, "OCR").changed() {
+                self.save_ui(|c| c.show_ocr_panel = show_ocr);
+            }
+            let mut show_history = cfg.ui.show_history_panel;
+            if theme::checkbox(ui, &mut show_history, "История").changed() {
+                self.save_ui(|c| c.show_history_panel = show_history);
             }
         });
 
@@ -870,8 +1052,10 @@ impl TranslatorApp {
                     // окно; изображение вписывается по центру без обрезки.
                     let avail_w = ui.available_width().max(1.0);
                     let aspect = width as f32 / height as f32;
-                    let max_h = ui.available_height().clamp(160.0, 420.0);
-                    let container_h = (avail_w / aspect).clamp(120.0, max_h);
+                    // Превью ограничено по высоте, чтобы под ним оставалось
+                    // место для изменяемых панелей «Перевод»/«OCR»/«История».
+                    let max_h = ui.available_height().clamp(110.0, 220.0);
+                    let container_h = (avail_w / aspect).clamp(96.0, max_h);
                     let (frame_rect, _) = ui.allocate_exact_size(
                         vec2(avail_w, container_h),
                         egui::Sense::hover(),
@@ -953,8 +1137,10 @@ impl TranslatorApp {
                 if paragraphs.is_empty() {
                     ui.label("Текст пока не распознан.");
                 } else {
-                    let height = theme::text_area_height(ui.ctx());
-                    theme::scroll_area(ui, "mst-ocr-scroll", Some(height), false, |ui| {
+                    // Поле заполняет панель; прокрутка — единственный
+                    // классический скроллбар Win2000 (без вложенного второго).
+                    let height = ui.available_height().max(40.0);
+                    theme::scroll_area(ui, "mst-ocr-scroll", Some(height), true, |ui| {
                         for p in &paragraphs {
                             ui.label(&p.text);
                         }
@@ -1032,8 +1218,10 @@ impl TranslatorApp {
             // показывается в строке статуса выше, а не вместо пустого текста.
             theme::output_box(ui, |ui| match translation.as_deref().map(str::trim) {
                 Some(text) if !text.is_empty() => {
-                    let height = theme::text_area_height(ui.ctx());
-                    theme::scroll_area(ui, "mst-translation-scroll", Some(height), false, |ui| {
+                    // Единственный классический скроллбар Win2000 на поле,
+                    // заполняющее всю доступную высоту панели.
+                    let height = ui.available_height().max(40.0);
+                    theme::scroll_area(ui, "mst-translation-scroll", Some(height), true, |ui| {
                         ui.label(egui::RichText::new(text).size(cfg.ui.font_size));
                     });
                 }
@@ -1054,17 +1242,21 @@ impl TranslatorApp {
             });
             theme::output_box(ui, |ui| {
                 let query = self.history_query.to_lowercase();
-                let mut shown = 0usize;
-                let height = theme::text_area_height(ui.ctx());
-                theme::scroll_area(ui, "mst-history-scroll", Some(height), false, |ui| {
-                    for h in &history {
-                            if !query.is_empty()
-                                && !h.source.to_lowercase().contains(&query)
-                                && !h.translation.to_lowercase().contains(&query)
-                            {
-                                continue;
-                            }
-                            shown += 1;
+                let visible: Vec<&crate::shared::HistoryEntry> = history
+                    .iter()
+                    .filter(|h| {
+                        query.is_empty()
+                            || h.source.to_lowercase().contains(&query)
+                            || h.translation.to_lowercase().contains(&query)
+                    })
+                    .collect();
+                if visible.is_empty() {
+                    ui.label("Пока пусто.");
+                } else {
+                    // Единственный классический скроллбар Win2000 на поле.
+                    let height = ui.available_height().max(40.0);
+                    theme::scroll_area(ui, "mst-history-scroll", Some(height), true, |ui| {
+                        for h in &visible {
                             let tag = if h.cached { " (кэш)" } else { "" };
                             ui.label(format!(
                                 "{} → {}{tag} [{}]",
@@ -1074,8 +1266,6 @@ impl TranslatorApp {
                             ));
                         }
                     });
-                if shown == 0 {
-                    ui.label("Пока пусто.");
                 }
             });
         });
@@ -1083,11 +1273,10 @@ impl TranslatorApp {
 
     /// Классический статус-бар внизу окна со значком состояния.
     fn draw_status_bar(&mut self, ui: &mut egui::Ui) {
-        let (status, fps, paused, has_error, translating, mode) = {
+        let (status, paused, has_error, translating, mode) = {
             let s = self.shared.lock();
             (
                 s.status.clone(),
-                s.fps,
                 s.paused,
                 s.error.is_some(),
                 s.translating,
@@ -1099,7 +1288,7 @@ impl TranslatorApp {
             egui::Sense::hover(),
         );
         let left = if paused {
-            "Пауза — захват приостановлен".to_owned()
+            "Перевод остановлен — нажмите «Старт»".to_owned()
         } else {
             status
         };
@@ -1127,15 +1316,22 @@ impl TranslatorApp {
             egui::FontId::proportional(11.0),
             theme::TEXT,
         );
+        // Правый нижний угол: круглый индикатор состояния программы + версия,
+        // слева от треугольного ресайз-грипа (вместо счётчика FPS).
+        let program_active = !paused && !has_error;
+        let right_x = rect.right() - 6.0 - theme::RESIZE_GRIP;
         painter.text(
-            egui::pos2(
-                rect.right() - 6.0 - theme::RESIZE_GRIP,
-                rect.center().y,
-            ),
+            egui::pos2(right_x, rect.center().y),
             egui::Align2::RIGHT_CENTER,
-            format!("FPS {fps:.1}"),
+            VERSION_LABEL,
             egui::FontId::proportional(11.0),
             theme::TEXT,
+        );
+        theme::status_dot(
+            painter,
+            egui::pos2(right_x - 30.0, rect.center().y),
+            5.0,
+            program_active,
         );
     }
 /// Модальное окно настроек в стиле Win2000 (вкладки + группы).
@@ -1266,6 +1462,26 @@ impl TranslatorApp {
     }
 /// Вкладка «OCR и перевод»: модель OCR, провайдер, ключ, глоссарий.
     fn settings_ocr_translate(&mut self, ui: &mut egui::Ui, cfg: &Config) {
+        theme::group_box(ui, "Как правильно настроить языки", |ui| {
+            ui.label(egui::RichText::new("EN → RU (английский → русский):").strong());
+            ui.label("• Язык оригинала (OCR): «Авто» или «Английский» — встроенная модель хорошо читает латиницу.");
+            ui.label("• Язык перевода: «Русский».");
+            ui.add_space(5.0);
+            ui.label(egui::RichText::new("RU → EN (русский → английский):").strong());
+            ui.label("• Язык оригинала (OCR): обязательно «Русский» — подключается кириллическая модель распознавания.");
+            ui.label("• Язык перевода: «Английский».");
+            ui.add_space(5.0);
+            ui.horizontal_wrapped(|ui| {
+                self.ui_icon(ui, crate::icon::IconKind::Warning, 16.0);
+                ui.colored_label(
+                    theme::ERROR_TEXT,
+                    "Важно: если на экране русский текст, а в OCR выбрано «Авто» или \
+                     «Английский», русские буквы будут распознаны как похожие латинские \
+                     символы.",
+                );
+            });
+        });
+
         theme::group_box(ui, "OCR", |ui| {
             ui.horizontal(|ui| {
                 ui.label("Движок / модель OCR:");
@@ -1524,6 +1740,31 @@ impl TranslatorApp {
     }
 /// Вкладка «Вид»: поверх всех окон, прозрачность, кегль, исходный текст.
     fn settings_appearance(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, cfg: &Config) {
+        theme::group_box(ui, "Панели главного окна", |ui| {
+            let mut show_translation = cfg.ui.show_translation_panel;
+            if theme::checkbox(ui, &mut show_translation, "Блок «Перевод»").changed() {
+                self.save_ui(|c| c.show_translation_panel = show_translation);
+            }
+            let mut show_ocr = cfg.ui.show_ocr_panel;
+            if theme::checkbox(ui, &mut show_ocr, "Блок «Распознанный текст (OCR)»").changed() {
+                self.save_ui(|c| c.show_ocr_panel = show_ocr);
+            }
+            let mut show_history = cfg.ui.show_history_panel;
+            if theme::checkbox(ui, &mut show_history, "Блок «История»").changed() {
+                self.save_ui(|c| c.show_history_panel = show_history);
+            }
+            let mut manual_window = cfg.ui.manual_translate_window;
+            if theme::checkbox(ui, &mut manual_window, "Окно «Ручной перевод»")
+                .changed()
+            {
+                self.save_ui(|c| c.manual_translate_window = manual_window);
+            }
+            ui.label(
+                "Выключенный блок полностью скрывается из главного окна. По умолчанию \
+                 виден только блок «Перевод».",
+            );
+        });
+
         theme::group_box(ui, "Окно", |ui| {
             let mut on_top = cfg.ui.always_on_top;
             if theme::checkbox(ui, &mut on_top, "Поверх всех окон (Always on Top)").changed() {
@@ -1941,6 +2182,13 @@ impl eframe::App for TranslatorApp {
         }
         // Отдельное окно готового перевода (deferred viewport).
         crate::translation_window::show(&ctx, self.shared.clone(), self.store.clone());
+        // Отдельное окно ручного перевода текста (deferred viewport).
+        crate::manual_translate_window::show(
+            &ctx,
+            self.shared.clone(),
+            self.store.clone(),
+            self.job_tx.clone(),
+        );
         self.draw_close_confirm(&ctx);
 
         // Пробел переключает сквозной клик, но не мешает вводу в поля.

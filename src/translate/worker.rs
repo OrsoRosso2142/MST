@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::cache::{self, LruCache};
 use super::{build_engine, cancelled, glossary, proxy, EngineKind, Request, Translation, Translator};
-use crate::config::{ProxyConfig, Store, TranslateConfig};
+use crate::config::{Config, ProxyConfig, Store, TranslateConfig};
 use crate::secrets::Secrets;
 use crate::shared::{OverlayItem, Shared};
 
@@ -33,6 +33,9 @@ pub struct Payload {
 pub enum Job {
     /// Translate text (and produce overlay blocks).
     Translate(Payload),
+    /// Перевести произвольный текст из окна ручного перевода (без OCR и
+    /// оверлея); результат пишется в поля окна ручного перевода.
+    TranslateManual(String),
     /// "Проверить подключение".
     Check,
     /// "Проверить прокси".
@@ -166,6 +169,24 @@ fn end_translating(shared: &Shared, task: u64) {
     }
 }
 
+/// Mark the manual-translation flag as owned by `task`.
+fn begin_manual_translating(shared: &Shared, task: u64) {
+    let mut state = shared.lock();
+    if state.manual_task.is_none_or(|owner| task >= owner) {
+        state.manual_translating = true;
+        state.manual_task = Some(task);
+    }
+}
+
+/// Clear the manual-translation flag — only for the owning task.
+fn end_manual_translating(shared: &Shared, task: u64) {
+    let mut state = shared.lock();
+    if state.manual_task == Some(task) {
+        state.manual_translating = false;
+        state.manual_task = None;
+    }
+}
+
 /// Spawn the translation worker thread.
 pub fn spawn(shared: Shared, store: Arc<Store>, secrets: Arc<Secrets>, rx: Receiver<Job>) {
     std::thread::Builder::new()
@@ -206,6 +227,9 @@ pub fn spawn(shared: Shared, store: Arc<Store>, secrets: Arc<Secrets>, rx: Recei
                 match job {
                     Job::Translate(payload) => {
                         rt.spawn(translate_job(ctx, payload, token, task));
+                    }
+                    Job::TranslateManual(text) => {
+                        rt.spawn(translate_manual_job(ctx, text, token, task));
                     }
                     Job::Check => {
                         rt.spawn(check_job(ctx, token, task));
@@ -331,6 +355,100 @@ async fn translate_job(ctx: Ctx, payload: Payload, token: CancellationToken, tas
         numbered: EngineKind::parse(&cfg.engine) == EngineKind::OpenRouter,
     };
     translate_blocks(&blocks, &payload.blocks, &token).await;
+}
+
+/// Перевести текст из окна ручного перевода.
+///
+/// Использует тот же пайплайн, что и автоперевод (движок, прокси, ключи,
+/// LRU‑кэш, глоссарий и игнор‑лист), но результат публикуется в поля
+/// [`crate::shared::State::manual_result`] / `manual_status` и не затрагивает
+/// оверлей и основной результат распознавания экрана.
+async fn translate_manual_job(ctx: Ctx, text: String, token: CancellationToken, task: u64) {
+    let text = text.trim().to_string();
+    if text.is_empty() {
+        ctx.shared.set_manual_status("введите текст для перевода");
+        return;
+    }
+    let snapshot = ctx.store.snapshot();
+    let source_lang = crate::config::effective_source(&snapshot).to_owned();
+    if glossary::is_ignored(&text, &snapshot.translate.ignore) {
+        ctx.shared.set_manual_status("строка в игнор-листе");
+        return;
+    }
+    if crate::config::same_language(&source_lang, &snapshot.translate.target_lang) {
+        ctx.shared
+            .set_manual_status("язык оригинала совпадает с языком перевода");
+        return;
+    }
+
+    begin_manual_translating(&ctx.shared, task);
+    ctx.shared.set_manual_status("перевод…");
+    let result = manual_translate_core(&ctx, &snapshot, &source_lang, &text, &token).await;
+    end_manual_translating(&ctx.shared, task);
+
+    match result {
+        Ok((out, engine, cached)) => {
+            ctx.shared.set_manual_result(out.clone(), engine.clone());
+            ctx.shared.push_history(text, out, engine, cached);
+        }
+        Err(_) if token.is_cancelled() => ctx.shared.set_manual_status("запрос отменён"),
+        Err(e) => ctx.shared.set_manual_error(format!("{e:#}")),
+    }
+}
+
+/// Ядро ручного перевода: сессия/движок, кэш, глоссарий, повторы.
+///
+/// Возвращает `(перевод, имя движка, из_кэша)`.
+async fn manual_translate_core(
+    ctx: &Ctx,
+    snapshot: &Config,
+    source_lang: &str,
+    text: &str,
+    token: &CancellationToken,
+) -> Result<(String, String, bool)> {
+    let cfg = &snapshot.translate;
+    let password = ctx.secrets.get("proxy_password").unwrap_or_default();
+    let keys = ApiKeys::resolve(cfg, &ctx.secrets);
+    let engine = {
+        let mut slot = ctx
+            .session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ensure_session(
+            &mut slot,
+            cfg,
+            &snapshot.proxy,
+            &password,
+            &keys,
+            &ctx.secrets,
+        )?
+    };
+    let glossary_hash = cache::glossary_hash(&cfg.glossary);
+    let key = cache::key(
+        &cfg.engine,
+        source_lang,
+        &cfg.target_lang,
+        &glossary_hash,
+        text,
+    );
+    if let Some(hit) = ctx
+        .cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+    {
+        return Ok((hit, engine.name().to_string(), true));
+    }
+
+    let prepared = glossary::apply(text, &cfg.glossary);
+    let tr = translate_with_retry(engine.as_ref(), &prepared, cfg, source_lang, token).await?;
+    tracing::info!(engine = %tr.engine, detected = ?tr.detected, "manual translation ok");
+    let final_text = glossary::apply(&tr.text, &cfg.glossary);
+    ctx.cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .put(key, final_text.clone());
+    Ok((final_text, engine.name().to_string(), false))
 }
 
 /// Separator for batched block requests to non-LLM engines.
@@ -1233,6 +1351,63 @@ mod tests {
             0,
             "в кэш записан перевод «ru → ru»"
         );
+    }
+
+    /// Ручной перевод с совпадающими языками не вызывает движок и пишет
+    /// информационный статус в поля окна ручного перевода.
+    #[tokio::test]
+    async fn manual_job_skips_identical_source_and_target() {
+        use crate::config::Config;
+
+        let mut cfg = Config::default();
+        cfg.translate.source_lang = "ru".to_string();
+        cfg.translate.target_lang = "ru".to_string();
+        let shared = Shared::new();
+        let lru = Arc::new(Mutex::new(LruCache::new(8)));
+        let ctx = Ctx {
+            shared: shared.clone(),
+            store: Arc::new(Store::ephemeral(cfg)),
+            cache: lru.clone(),
+            secrets: Arc::new(Secrets::empty()),
+            session: Arc::new(Mutex::new(None)),
+        };
+        translate_manual_job(ctx, "Привет, мир".to_string(), CancellationToken::new(), 1).await;
+
+        let state = shared.lock();
+        assert_eq!(
+            state.manual_status,
+            "язык оригинала совпадает с языком перевода"
+        );
+        assert!(state.manual_result.is_none(), "движок всё-таки вызван");
+        assert!(state.manual_error.is_none(), "статус выставлен как ошибка");
+        assert!(!state.manual_translating);
+        drop(state);
+        assert_eq!(
+            lru.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            0,
+            "в кэш записан перевод «ru → ru»"
+        );
+    }
+
+    /// Пустой текст ручного перевода не запускает движок, а подсказывает
+    /// пользователю ввести текст.
+    #[tokio::test]
+    async fn manual_job_rejects_empty_text() {
+        use crate::config::Config;
+
+        let shared = Shared::new();
+        let ctx = Ctx {
+            shared: shared.clone(),
+            store: Arc::new(Store::ephemeral(Config::default())),
+            cache: Arc::new(Mutex::new(LruCache::new(8))),
+            secrets: Arc::new(Secrets::empty()),
+            session: Arc::new(Mutex::new(None)),
+        };
+        translate_manual_job(ctx, "   ".to_string(), CancellationToken::new(), 1).await;
+        assert_eq!(shared.lock().manual_status, "введите текст для перевода");
+        assert!(shared.lock().manual_result.is_none());
     }
 }
 

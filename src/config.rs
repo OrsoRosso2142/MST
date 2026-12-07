@@ -186,6 +186,18 @@ pub struct UiConfig {
     pub translation_window_opacity: f32,
     /// Держать окно перевода поверх остальных окон.
     pub translation_window_on_top: bool,
+    /// Показывать блок «Перевод» в главном окне.
+    pub show_translation_panel: bool,
+    /// Показывать блок «Распознанный текст (OCR)» в главном окне.
+    pub show_ocr_panel: bool,
+    /// Показывать блок «История» в главном окне.
+    pub show_history_panel: bool,
+    /// Показывать отдельное окно ручного перевода текста (как Google Translate).
+    pub manual_translate_window: bool,
+    /// Последняя позиция окна ручного перевода (в точках экрана, X11).
+    pub manual_translate_window_pos: Option<(f32, f32)>,
+    /// Последний размер окна ручного перевода (в точках).
+    pub manual_translate_window_size: Option<(f32, f32)>,
 }
 
 impl Default for UiConfig {
@@ -204,6 +216,13 @@ impl Default for UiConfig {
             translation_window_size: None,
             translation_window_opacity: 1.0,
             translation_window_on_top: true,
+            // Чистый интерфейс по умолчанию: виден только блок «Перевод».
+            show_translation_panel: true,
+            show_ocr_panel: false,
+            show_history_panel: false,
+            manual_translate_window: false,
+            manual_translate_window_pos: None,
+            manual_translate_window_size: None,
         }
     }
 }
@@ -558,6 +577,62 @@ mod tests {
         assert_eq!(ui.translation_window_size, None);
         assert_eq!(ui.translation_window_opacity, 1.0);
         assert!(ui.translation_window_on_top);
+        // Чистый интерфейс по умолчанию: виден только блок «Перевод».
+        assert!(ui.show_translation_panel);
+        assert!(!ui.show_ocr_panel);
+        assert!(!ui.show_history_panel);
+        assert!(!ui.manual_translate_window);
+        assert_eq!(ui.manual_translate_window_pos, None);
+        assert_eq!(ui.manual_translate_window_size, None);
+    }
+
+    /// Видимость панелей и окно ручного перевода сохраняются и восстанавливаются.
+    #[test]
+    fn panel_visibility_and_manual_window_roundtrip() {
+        let mut cfg = Config::default();
+        cfg.ui.show_translation_panel = false;
+        cfg.ui.show_ocr_panel = true;
+        cfg.ui.show_history_panel = true;
+        cfg.ui.manual_translate_window = true;
+        cfg.ui.manual_translate_window_pos = Some((88.0, 99.5));
+        cfg.ui.manual_translate_window_size = Some((520.0, 430.0));
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert!(!back.ui.show_translation_panel);
+        assert!(back.ui.show_ocr_panel);
+        assert!(back.ui.show_history_panel);
+        assert!(back.ui.manual_translate_window);
+        assert_eq!(back.ui.manual_translate_window_pos, Some((88.0, 99.5)));
+        assert_eq!(back.ui.manual_translate_window_size, Some((520.0, 430.0)));
+    }
+
+    /// Старый конфиг без полей видимости панелей загружается с безопасными
+    /// значениями по умолчанию благодаря `#[serde(default)]`: включён только
+    /// блок «Перевод».
+    #[test]
+    fn old_config_without_panel_fields_uses_defaults() {
+        let json = r#"{
+            "ui": {
+                "always_on_top": true,
+                "opacity": 0.9,
+                "translation_window": true
+            }
+        }"#;
+        let cfg: Config = serde_json::from_str(json).unwrap();
+        assert!(cfg.ui.translation_window);
+        assert!((cfg.ui.opacity - 0.9).abs() < f32::EPSILON);
+        assert!(cfg.ui.show_translation_panel);
+        assert!(!cfg.ui.show_ocr_panel);
+        assert!(!cfg.ui.show_history_panel);
+        assert!(!cfg.ui.manual_translate_window);
+    }
+
+    /// Приложение стартует с неактивным переводом (`paused == true`).
+    #[test]
+    fn application_starts_paused() {
+        let shared = crate::shared::Shared::new();
+        assert!(shared.is_paused(), "перевод должен стартовать на паузе");
     }
 
     #[test]

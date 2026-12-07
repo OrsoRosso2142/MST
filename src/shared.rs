@@ -189,6 +189,26 @@ pub struct State {
     pub main_window_rect: Option<[i32; 4]>,
     /// То же для отдельного окна перевода (`MST — перевод`).
     pub translation_window_rect: Option<[i32; 4]>,
+    /// Экранный прямоугольник окна ручного перевода (маскируется в OCR).
+    pub manual_window_rect: Option<[i32; 4]>,
+    /// Исходный текст в окне ручного перевода (ввод пользователя).
+    pub manual_source: String,
+    /// Готовый перевод в окне ручного перевода.
+    pub manual_result: Option<String>,
+    /// Строка состояния окна ручного перевода (ожидание / идёт перевод / готово / ошибка).
+    pub manual_status: String,
+    /// Ошибка ручного перевода, если была.
+    pub manual_error: Option<String>,
+    /// Идёт ли сейчас перевод в окне ручного перевода.
+    pub manual_translating: bool,
+    /// Владелец флага [`State::manual_translating`] (номер задачи воркера).
+    pub manual_task: Option<u64>,
+    /// Время последнего изменения текста в окне ручного перевода (для
+    /// автоперевода через 300 мс после окончания ввода).
+    pub manual_last_edit: Option<Instant>,
+    /// Текст, который уже был отправлен на ручной перевод (чтобы не
+    /// отправлять один и тот же текст повторно при автопереводе).
+    pub manual_last_request: Option<String>,
 }
 
 impl Default for State {
@@ -222,10 +242,22 @@ impl Default for State {
             overlay_enabled: false,
             overlay_blank_until: None,
             commands: Vec::new(),
-            paused: false,
+            // Перевод по умолчанию неактивен: автозахват и автоперевод не
+            // запускаются до явного нажатия «Старт». Ручной «Перевести сейчас»
+            // и окно ручного перевода работают и в этом режиме.
+            paused: true,
             reselect_source: false,
             main_window_rect: None,
             translation_window_rect: None,
+            manual_window_rect: None,
+            manual_source: String::new(),
+            manual_result: None,
+            manual_status: "ожидание".to_owned(),
+            manual_error: None,
+            manual_translating: false,
+            manual_task: None,
+            manual_last_edit: None,
+            manual_last_request: None,
         }
     }
 }
@@ -283,17 +315,26 @@ impl Shared {
         self.lock().translation_window_rect = rect;
     }
 
-    /// Экранные прямоугольники всех видимых окон MST (главного и перевода).
+    /// Сообщить актуальные экранные координаты окна ручного перевода.
+    pub fn set_manual_window_rect(&self, rect: Option<[i32; 4]>) {
+        self.lock().manual_window_rect = rect;
+    }
+
+    /// Экранные прямоугольники всех видимых окон MST (главного, перевода и
+    /// ручного перевода).
     ///
     /// OCR-воркер закрашивает эти области в кадре, чтобы не распознавать и не
     /// переводить собственный интерфейс (и не зацикливаться на своём переводе).
     pub fn mst_windows(&self) -> Vec<[i32; 4]> {
         let s = self.lock();
-        let mut rects = Vec::with_capacity(2);
+        let mut rects = Vec::with_capacity(3);
         if let Some(rect) = s.main_window_rect {
             rects.push(rect);
         }
         if let Some(rect) = s.translation_window_rect {
+            rects.push(rect);
+        }
+        if let Some(rect) = s.manual_window_rect {
             rects.push(rect);
         }
         rects
@@ -390,6 +431,34 @@ impl Shared {
         let mut s = self.lock();
         s.translation_error = Some(msg);
         s.translation_status = "ошибка".to_owned();
+    }
+
+    /// Строка состояния окна ручного перевода (сбрасывает прошлую ошибку).
+    pub fn set_manual_status(&self, msg: impl Into<String>) {
+        let mut s = self.lock();
+        s.manual_status = msg.into();
+        s.manual_error = None;
+    }
+
+    /// Опубликовать готовый перевод окна ручного перевода.
+    pub fn set_manual_result(&self, text: String, engine: String) {
+        let mut s = self.lock();
+        s.manual_result = Some(text);
+        s.manual_status = if engine.is_empty() {
+            "готово".to_owned()
+        } else {
+            format!("готово · {engine}")
+        };
+        s.manual_error = None;
+    }
+
+    /// Записать ошибку окна ручного перевода.
+    pub fn set_manual_error(&self, msg: impl Into<String>) {
+        let msg = msg.into();
+        tracing::warn!("manual translation error: {msg}");
+        let mut s = self.lock();
+        s.manual_error = Some(msg);
+        s.manual_status = "ошибка".to_owned();
     }
 
     /// Push an entry onto the translation history (bounded to 200).
@@ -611,11 +680,37 @@ mod tests {
             shared.mst_windows(),
             vec![[10, 20, 300, 200], [400, 50, 380, 240]]
         );
+        // Окно ручного перевода тоже маскируется, чтобы не распознавать его.
+        shared.set_manual_window_rect(Some([700, 60, 520, 420]));
+        assert_eq!(
+            shared.mst_windows(),
+            vec![
+                [10, 20, 300, 200],
+                [400, 50, 380, 240],
+                [700, 60, 520, 420]
+            ]
+        );
         // Главное окно свернули — его прямоугольник перестаёт маскироваться.
         shared.set_main_window_rect(None);
-        assert_eq!(shared.mst_windows(), vec![[400, 50, 380, 240]]);
+        assert_eq!(
+            shared.mst_windows(),
+            vec![[400, 50, 380, 240], [700, 60, 520, 420]]
+        );
         shared.set_translation_window_rect(None);
+        assert_eq!(shared.mst_windows(), vec![[700, 60, 520, 420]]);
+        shared.set_manual_window_rect(None);
         assert!(shared.mst_windows().is_empty());
+    }
+
+    /// По умолчанию приложение стартует в режиме паузы: автоперевод не
+    /// запускается сам, пока пользователь не нажмёт «Старт».
+    #[test]
+    fn default_state_starts_paused() {
+        let shared = Shared::new();
+        assert!(shared.is_paused(), "перевод должен стартовать на паузе");
+        assert!(!shared.lock().manual_translating);
+        assert_eq!(shared.lock().manual_status, "ожидание");
+        assert!(shared.lock().manual_result.is_none());
     }
 
     /// Экранный прямоугольник окна переводится в физические пиксели с учётом

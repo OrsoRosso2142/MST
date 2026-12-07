@@ -1264,9 +1264,149 @@ pub fn fit_rect(container: Rect, image_size: Vec2) -> Rect {
     Rect::from_center_size(container.center(), vec2(iw * scale, ih * scale))
 }
 
-/// Адаптивная высота белых текстовых полей: растёт вместе с окном.
-pub fn text_area_height(ctx: &egui::Context) -> f32 {
-    (ctx.content_rect().height() * 0.18).clamp(90.0, 200.0)
+// ---------------------------------------------------------------------------
+// Индикаторы состояния и изменяемые по высоте панели (версия 0.63)
+// ---------------------------------------------------------------------------
+
+/// Зелёный «активный» индикатор захвата/программы.
+pub const STATUS_DOT_GREEN: Color32 = Color32::from_rgb(0x00, 0xA8, 0x00);
+/// Красный «остановлен / ошибка» индикатор.
+pub const STATUS_DOT_RED: Color32 = Color32::from_rgb(0xC8, 0x00, 0x00);
+
+/// Круглый цветной индикатор состояния с тёмной окантовкой 1 px.
+///
+/// `active = true` — зелёный кружок (`#00A800`), иначе красный (`#C80000`).
+/// Используется вместо текстового счётчика FPS/кадров в тулбаре и в правом
+/// нижнем углу статус-бара.
+pub fn status_dot(painter: &egui::Painter, center: Pos2, radius: f32, active: bool) {
+    let fill = if active {
+        STATUS_DOT_GREEN
+    } else {
+        STATUS_DOT_RED
+    };
+    let r = radius.max(1.0);
+    painter.circle_filled(center, r, fill);
+    // Тёмная окантовка 1 px, чтобы кружок читался на сером фоне Win2000.
+    painter.circle_stroke(center, r, Stroke::new(1.0, BEVEL_DARK));
+}
+
+/// Высота интерактивного разделителя (сплиттера) панелей, точки.
+pub const SPLITTER_HEIGHT: f32 = 6.0;
+
+/// Чистый расчёт высот панелей «Перевод», «OCR» и «История».
+///
+/// На вход — доступная по высоте область `avail` (уже без учёта сплиттеров),
+/// «веса» панелей `weights` (пропорции, заданные пользователем) и минимальная
+/// высота одной панели `min_each`. Возвращает высоты панелей так, чтобы их
+/// сумма равнялась `avail`:
+/// * если места мало (`avail <= n · min_each`), все панели получают поровну —
+///   панели остаются видимыми, а переполнение уходит во внутренний скролл;
+/// * иначе веса масштабируются под `avail`, но ни одна панель не становится
+///   ниже `min_each` (излишек пропорционально снимается с самых высоких).
+///
+/// Функция детерминирована и покрыта тестами (расчёт высот панелей).
+pub fn layout_panel_heights(avail: f32, weights: &[f32], min_each: f32) -> Vec<f32> {
+    let n = weights.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let min_each = min_each.max(1.0);
+    let avail = avail.max(0.0);
+    if avail <= min_each * n as f32 {
+        let share = (avail / n as f32).max(0.0);
+        return vec![share; n];
+    }
+    let mut w: Vec<f32> = weights
+        .iter()
+        .map(|value| {
+            if value.is_finite() && *value > 0.0 {
+                *value
+            } else {
+                1.0
+            }
+        })
+        .collect();
+    for value in &mut w {
+        *value = value.max(min_each);
+    }
+    let sum: f32 = w.iter().sum();
+    let scale = if sum > 0.0 { avail / sum } else { 1.0 };
+    let mut heights: Vec<f32> = w.iter().map(|value| value * scale).collect();
+
+    // Ни одна панель не ниже минимальной; дефицит снимаем с высоких.
+    let mut deficit = 0.0;
+    for height in &mut heights {
+        if *height < min_each {
+            deficit += min_each - *height;
+            *height = min_each;
+        }
+    }
+    if deficit > 0.0 {
+        let spare: f32 = heights.iter().map(|h| (h - min_each).max(0.0)).sum();
+        if spare > 0.0 {
+            let factor = (deficit / spare).min(1.0);
+            for height in &mut heights {
+                let above = (*height - min_each).max(0.0);
+                *height -= above * factor;
+            }
+        }
+    }
+
+    // Точная подгонка суммы к `avail` (излишек отдаём самой высокой панели).
+    let total: f32 = heights.iter().sum();
+    let diff = avail - total;
+    if let Some(max_index) = (0..n).max_by(|&a, &b| {
+        heights[a]
+            .partial_cmp(&heights[b])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    }) {
+        heights[max_index] = (heights[max_index] + diff).max(min_each);
+    }
+    heights
+}
+
+/// Горизонтальный интерактивный разделитель (сплиттер) панелей.
+///
+/// Занимает [`SPLITTER_HEIGHT`] точек по высоте и всю ширину; при наведении и
+/// перетаскивании показывает курсор [`egui::CursorIcon::ResizeVertical`].
+/// Возвращает вертикальную дельту перетаскивания (точек) только пока
+/// пользователь реально тянет разделитель.
+pub fn splitter(ui: &mut egui::Ui, id_salt: &str) -> Option<f32> {
+    ui.push_id(id_salt, |ui| {
+        let width = ui.available_width().max(1.0);
+        let (rect, response) =
+            ui.allocate_exact_size(vec2(width, SPLITTER_HEIGHT), Sense::click_and_drag());
+        let hovered = response.hovered() || response.dragged();
+        if hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+        }
+        let painter = ui.painter();
+        // Светлая «вдавленная» дорожка с двумя рельефными линиями по центру.
+        painter.rect_filled(rect, CornerRadius::ZERO, SCROLL_TRACK);
+        let mid_y = rect.center().y;
+        painter.rect_filled(
+            Rect::from_min_max(
+                pos2(rect.left() + 2.0, mid_y - 1.0),
+                pos2(rect.right() - 2.0, mid_y),
+            ),
+            CornerRadius::ZERO,
+            BEVEL_SHADOW,
+        );
+        painter.rect_filled(
+            Rect::from_min_max(
+                pos2(rect.left() + 2.0, mid_y),
+                pos2(rect.right() - 2.0, mid_y + 1.0),
+            ),
+            CornerRadius::ZERO,
+            BEVEL_LIGHT,
+        );
+        if response.dragged() {
+            Some(response.drag_delta().y)
+        } else {
+            None
+        }
+    })
+    .inner
 }
 
 #[cfg(test)]
@@ -1515,11 +1655,52 @@ mod tests {
         });
     }
 
+    /// Расчёт высот панелей: сумма равна доступной области, панели не ниже
+    /// минимума, веса масштабируются пропорционально, при нехватке места —
+    /// поровну.
     #[test]
-    fn text_area_height_stays_within_bounds() {
-        let ctx = egui::Context::default();
-        let height = text_area_height(&ctx);
-        assert!((90.0..=200.0).contains(&height), "height = {height}");
+    fn panel_heights_fill_available_space() {
+        // Веса масштабируются под доступную высоту: сумма == avail.
+        let heights = layout_panel_heights(300.0, &[100.0, 200.0], 40.0);
+        assert_eq!(heights.len(), 2);
+        let sum: f32 = heights.iter().sum();
+        assert!((sum - 300.0).abs() < 0.01, "sum = {sum}");
+        // Больший вес — большая панель.
+        assert!(heights[1] > heights[0], "heights = {heights:?}");
+
+        // Места хватает с запасом — растягиваются на всё свободное пространство.
+        let grown = layout_panel_heights(600.0, &[100.0, 200.0], 40.0);
+        let grown_sum: f32 = grown.iter().sum();
+        assert!((grown_sum - 600.0).abs() < 0.01, "sum = {grown_sum}");
+
+        // Слишком мало места — панели получают поровну и остаются видимыми.
+        let tiny = layout_panel_heights(80.0, &[100.0, 200.0, 150.0], 40.0);
+        assert_eq!(tiny.len(), 3);
+        let tiny_sum: f32 = tiny.iter().sum();
+        assert!((tiny_sum - 80.0).abs() < 0.01, "sum = {tiny_sum}");
+        for h in &tiny {
+            assert!(*h > 0.0, "панель исчезла: {tiny:?}");
+        }
+
+        // Ни одна панель не ниже минимума при достаточном месте.
+        let floored = layout_panel_heights(400.0, &[1.0, 1000.0], 50.0);
+        assert!(floored[0] >= 50.0 - 0.01, "heights = {floored:?}");
+        // Пустой список — пустой результат.
+        assert!(layout_panel_heights(100.0, &[], 40.0).is_empty());
+    }
+
+    /// Индикатор состояния и сплиттер рисуются без окна и не паникуют.
+    #[test]
+    fn status_dot_and_splitter_render_headless() {
+        egui::__run_test_ui(|ui| {
+            apply(ui.ctx(), 13.0);
+            let center = pos2(10.0, 10.0);
+            status_dot(ui.painter(), center, 6.0, true);
+            status_dot(ui.painter(), center, 6.0, false);
+            let _ = splitter(ui, "mst-test-splitter");
+            assert_eq!(STATUS_DOT_GREEN, Color32::from_rgb(0x00, 0xA8, 0x00));
+            assert_eq!(STATUS_DOT_RED, Color32::from_rgb(0xC8, 0x00, 0x00));
+        });
     }
 
     #[test]
