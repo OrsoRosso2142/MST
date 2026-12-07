@@ -10,7 +10,7 @@
 
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use tokio_util::sync::CancellationToken;
@@ -837,6 +837,55 @@ impl Default for Retry {
     }
 }
 
+/// Минимальный интервал между последовательными запросами к бесплатным
+/// веб-эндпоинтам (Google и Яндекс) — **1.5 с** (версия 0.65).
+///
+/// Бесплатные неофициальные endpoint’ы отвечают `HTTP 429` при частых
+/// обращениях. Даже если пользователь печатает быстро, воркер выдерживает этот
+/// интервал в фоновом асинхронном потоке и не отправляет запрос раньше срока.
+pub const GOOGLE_FREE_MIN_INTERVAL: Duration = Duration::from_millis(1_500);
+
+/// Глобальный слот последнего запроса к бесплатному веб-эндпоинту.
+///
+/// Один на процесс, поэтому ограничение действует и для автоперевода, и для
+/// окна ручного перевода одновременно. `tokio::sync::Mutex` позволяет держать
+/// блокировку во время асинхронного ожидания слота.
+fn google_free_slot() -> &'static tokio::sync::Mutex<Option<Instant>> {
+    static SLOT: OnceLock<tokio::sync::Mutex<Option<Instant>>> = OnceLock::new();
+    SLOT.get_or_init(|| tokio::sync::Mutex::new(None))
+}
+
+/// Сколько ещё ждать до разрешённого момента запроса (чистая функция).
+pub fn google_free_slot_delay(now: Instant, last: Option<Instant>) -> Duration {
+    match last {
+        Some(last) => GOOGLE_FREE_MIN_INTERVAL.saturating_sub(now.saturating_duration_since(last)),
+        None => Duration::ZERO,
+    }
+}
+
+/// Дождаться истечения минимального интервала с прошлого запроса.
+///
+/// Ожидание прерывается отменой задачи и не блокирует GUI-поток.
+async fn await_free_web_slot(cancel: &CancellationToken) -> Result<()> {
+    let mut last = google_free_slot().lock().await;
+    let delay = google_free_slot_delay(Instant::now(), *last);
+    if !delay.is_zero() {
+        tokio::select! {
+            _ = cancel.cancelled() => return Err(cancelled()),
+            _ = tokio::time::sleep(delay) => {}
+        }
+    }
+    *last = Some(Instant::now());
+    Ok(())
+}
+
+/// Относится ли движок к бесплатным веб-эндпоинтам (для них действует
+/// rate-limit): «Google (бесплатный)» и «Yandex (бесплатный)» (версия 0.65).
+fn is_free_web_engine(engine: &dyn Translator) -> bool {
+    let name = engine.name();
+    name == EngineKind::GoogleFree.label() || name == EngineKind::YandexFree.label()
+}
+
 /// Up to three attempts (initial + 2 retries) with exponential backoff.
 async fn translate_with_retry(
     engine: &dyn Translator,
@@ -864,6 +913,12 @@ async fn translate_with_policy(
     for attempt in 0..attempts {
         if cancel.is_cancelled() {
             return Err(cancelled());
+        }
+        // Для бесплатных веб-движков (Google/Yandex) выдерживаем минимальный
+        // интервал между запросами (версия 0.65): новый текст ждёт своей
+        // очереди асинхронно.
+        if is_free_web_engine(engine) {
+            await_free_web_slot(cancel).await?;
         }
         let req = Request {
             text,
@@ -1060,6 +1115,69 @@ mod tests {
         assert!(shared.lock().manual_cooldown_until.is_none());
         shared.start_manual_cooldown(Duration::from_millis(50));
         assert!(shared.lock().manual_cooldown_until.is_some());
+    }
+
+    /// Rate-limit бесплатного Google — 1.5–2.0 секунды (версия 0.64).
+    #[test]
+    fn google_free_interval_is_within_1_5_to_2_seconds() {
+        let intervals = [GOOGLE_FREE_MIN_INTERVAL];
+        assert!(intervals[0] >= Duration::from_millis(1_500));
+        assert!(intervals[0] <= Duration::from_millis(2_000));
+    }
+
+    /// Между двумя запросами к Google выдерживается полный интервал.
+    #[test]
+    fn google_free_slot_delay_waits_for_the_interval() {
+        let now = Instant::now();
+        assert!(google_free_slot_delay(now, None).is_zero());
+        assert_eq!(
+            google_free_slot_delay(now, Some(now)),
+            GOOGLE_FREE_MIN_INTERVAL
+        );
+        let half = now - Duration::from_millis(500);
+        assert_eq!(
+            google_free_slot_delay(now, Some(half)),
+            Duration::from_millis(1_000)
+        );
+        let expired = now - GOOGLE_FREE_MIN_INTERVAL;
+        assert!(google_free_slot_delay(now, Some(expired)).is_zero());
+    }
+
+    /// Движок с заданным именем (проверка rate-limit бесплатных эндпоинтов).
+    struct Named(&'static str);
+
+    impl Translator for Named {
+        fn name(&self) -> &'static str {
+            self.0
+        }
+
+        fn translate<'a>(
+            &'a self,
+            _req: Request<'a>,
+            _cancel: &'a CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<Translation>> + Send + 'a>> {
+            Box::pin(async { Err(anyhow!("no")) })
+        }
+
+        fn check<'a>(
+            &'a self,
+            _source: &'a str,
+            _target: &'a str,
+            _cancel: &'a CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// Бесплатные Google и Yandex попадают под общий rate-limit, платные — нет
+    /// (версия 0.65).
+    #[test]
+    fn free_web_engines_are_rate_limited() {
+        assert!(is_free_web_engine(&Named(EngineKind::GoogleFree.label())));
+        assert!(is_free_web_engine(&Named(EngineKind::YandexFree.label())));
+        assert!(!is_free_web_engine(&Named(EngineKind::GoogleCloud.label())));
+        assert!(!is_free_web_engine(&Named(EngineKind::Yandex.label())));
+        assert!(!is_free_web_engine(&Named(EngineKind::OpenRouter.label())));
     }
 
     /// Отменённая задача не делает ни одного запроса.

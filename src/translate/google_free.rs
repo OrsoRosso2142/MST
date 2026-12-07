@@ -13,6 +13,15 @@ use super::{
 
 const ENDPOINT: &str = "https://translate.googleapis.com/translate_a/single";
 
+/// Стандартный браузерный `User-Agent` (версия 0.64).
+///
+/// Бесплатный endpoint Google отвечает `HTTP 429`, если запросы выглядят как
+/// автоматические (пустой/нестандартный `User-Agent`). Заголовок повторяет
+/// обычный настольный Chrome на Linux и снижает вероятность ложной блокировки.
+pub const BROWSER_USER_AGENT: &str =
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) \
+     Chrome/122.0.0.0 Safari/537.36";
+
 /// Текст ошибки для неуспешного HTTP-ответа.
 ///
 /// `HTTP 429 Too Many Requests` и любой HTML-ответ сервера заменяются коротким
@@ -52,6 +61,10 @@ impl GoogleFree {
         let response = self
             .client
             .post(ENDPOINT)
+            // Браузерный User-Agent и `client=gtx`, как у обычного веб-клиента
+            // Google Translate: меньше шансов получить HTTP 429 (версия 0.64).
+            .header(reqwest::header::USER_AGENT, BROWSER_USER_AGENT)
+            .header(reqwest::header::ACCEPT, "*/*")
             .query(&[("client", "gtx"), ("sl", sl), ("tl", tl), ("dt", "t")])
             .form(&[("q", req.text)])
             .send()
@@ -173,6 +186,16 @@ mod tests {
         assert_eq!(msg, "HTTP 400 Bad Request: bad input");
         let msg = unexpected_response_message("not json");
         assert_eq!(msg, "неожиданный ответ: not json");
+    }
+
+    /// Запрос к бесплатному Google выглядит как обычный браузер (версия 0.64).
+    #[test]
+    fn browser_user_agent_is_a_standard_desktop_browser() {
+        assert!(BROWSER_USER_AGENT.starts_with("Mozilla/5.0"));
+        assert!(BROWSER_USER_AGENT.contains("X11; Linux x86_64"));
+        assert!(BROWSER_USER_AGENT.contains("Chrome/122"));
+        assert!(!BROWSER_USER_AGENT.contains('\n'));
+        assert!(!BROWSER_USER_AGENT.trim().is_empty());
     }
 
     /// `sanitize_error` убирает HTML из уже собранного текста ошибки воркера,

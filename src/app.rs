@@ -45,12 +45,12 @@ pub const WINDOW_SIZE: (f32, f32) = (744.0, 520.0);
 pub const MIN_WINDOW_SIZE: (f32, f32) = (528.0, 400.0);
 
 /// Версия программы, отображаемая в заголовке окна и статус-баре.
-pub const VERSION_LABEL: &str = "0.63.1";
+pub const VERSION_LABEL: &str = "0.65";
 
 /// Отступ версии в статус-баре от треугольного ресайз-грипа (точки).
 ///
 /// Грип занимает правые [`theme::RESIZE_GRIP`] px, ещё 19 px — чёткий зазор,
-/// чтобы надпись `ver. 0.63.1` не упиралась в уголок окна (версия 0.63.1).
+/// чтобы надпись `ver. 0.65` не упиралась в уголок окна (версия 0.65).
 pub const STATUS_VERSION_GAP: f32 = 19.0;
 
 /// Блоки главного окна, высота которых регулируется (сплиттеры).
@@ -529,10 +529,12 @@ impl TranslatorApp {
         let frame = egui::Frame::NONE
             .fill(theme::with_alpha(theme::FACE, opacity))
             .inner_margin(egui::Margin {
-                left: 10,
-                right: 10,
-                top: 7,
-                bottom: 7,
+                // Отступы 12 px по бокам и 10 px снизу: кнопки не прижимаются
+                // к толстой 3D-рамке окна (версия 0.64).
+                left: 12,
+                right: 12,
+                top: 8,
+                bottom: 10,
             });
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             self.draw_title_bar(ui, ctx, opacity);
@@ -664,13 +666,14 @@ impl TranslatorApp {
 /// Собственный заголовок окна Win2000: градиент, название, три кнопки
     /// управления (`_`, `□`/двойной квадрат, `×`) и перетаскивание окна мышью.
     fn draw_title_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, opacity: f32) {
-        let active = ctx.input(|i| i.viewport().focused.unwrap_or(true));
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         let (rect, response) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), 22.0),
             egui::Sense::click_and_drag(),
         );
-        theme::title_bar_background(ui.painter(), rect, active, opacity);
+        // Синий заголовок Win2000 всегда (в том числе в неактивном окне):
+        // серых шапок в интерфейсе быть не должно (версия 0.64).
+        theme::title_bar_background(ui.painter(), rect, true, opacity);
 
         // Классическая группа из трёх квадратных кнопок справа; крестик
         // отделён чуть большим отступом от кнопки развёртывания.
@@ -984,6 +987,7 @@ impl TranslatorApp {
         // зелёный кружок «Захват активен» или красный «Захват остановлен / Пауза».
         let capture_active = !self.shared.is_paused() && error.is_none() && cfg.region.is_some();
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 9.0;
             let (dot_rect, _) = ui.allocate_exact_size(vec2(14.0, 14.0), egui::Sense::hover());
             theme::status_dot(ui.painter(), dot_rect.center(), 6.0, capture_active);
             let label = if capture_active {
@@ -1005,6 +1009,7 @@ impl TranslatorApp {
         // Кнопки и чекбоксы переносятся на следующую строку при сужении окна
         // (`horizontal_wrapped`), поэтому правый край ничего не обрезает.
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 9.0;
             if theme::button(ui, "Выбрать область").clicked() {
                 self.enter_selector(ui.ctx());
             }
@@ -1043,6 +1048,7 @@ impl TranslatorApp {
         // Переключатели видимости блоков главного окна: выключенный блок
         // полностью скрывается, поэтому интерфейс остаётся компактным.
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 9.0;
             ui.label("Блоки:");
             let mut show_translation = cfg.ui.show_translation_panel;
             if theme::checkbox(ui, &mut show_translation, "Перевод").changed() {
@@ -1067,6 +1073,7 @@ impl TranslatorApp {
             .unwrap_or_else(|| "не задана".to_owned());
         // Смена источника в два клика: кнопка рядом с текущим разрешением.
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 9.0;
             if theme::button(ui, "Сменить монитор / окно…").clicked() {
                 self.request_reselect_source();
             }
@@ -1349,8 +1356,8 @@ impl TranslatorApp {
         // Правый нижний угол: круглый индикатор состояния программы + версия,
         // слева от треугольного ресайз-грипа (вместо счётчика FPS).
         let program_active = !paused && !has_error;
-        // Чёткий отступ 19 px от ресайз-грипа: надпись `ver. 0.63.1` не
-        // упирается в уголок окна (версия 0.63.1).
+        // Чёткий отступ 19 px от ресайз-грипа: надпись `ver. 0.65` не
+        // упирается в уголок окна (версия 0.65).
         let right_x = rect.right() - theme::RESIZE_GRIP - STATUS_VERSION_GAP;
         let version_text = format!("ver. {VERSION_LABEL}");
         let galley = painter.layout_no_wrap(
@@ -1576,6 +1583,12 @@ impl TranslatorApp {
             match kind {
                 EngineKind::GoogleFree => {
                     ui.label("API-ключ не требуется (неофициальный эндпоинт Google).");
+                }
+                EngineKind::YandexFree => {
+                    ui.label(
+                        "API-ключ и folder_id не требуются (бесплатный веб-эндпоинт Яндекса). \
+                         Для пары EN ↔ RU качество перевода выше.",
+                    );
                 }
                 EngineKind::GoogleCloud => {
                     self.api_key_row(ui, "google_cloud_key", "Google Cloud API key");
@@ -2290,11 +2303,11 @@ mod tests {
         assert!((w / 620.0 - 1.2).abs() < 1e-3, "прирост {}", w / 620.0);
     }
 
-    /// Версия `0.63.1` отображается в заголовке и статус-баре, а отступ надписи
-/// `ver. 0.63.1` от ресайз-грипа — 18–20 px.
+    /// Версия `0.65` отображается в заголовке и статус-баре, а отступ надписи
+    /// `ver. 0.65` от ресайз-грипа — 18–20 px.
     #[test]
-    fn version_and_status_bar_spacing_match_0_63_1() {
-        assert_eq!(VERSION_LABEL, "0.63.1");
+    fn version_and_status_bar_spacing_match_0_65() {
+        assert_eq!(VERSION_LABEL, "0.65");
         assert!(
             (18.0..=20.0).contains(&STATUS_VERSION_GAP),
             "отступ {} px вне диапазона 18–20",

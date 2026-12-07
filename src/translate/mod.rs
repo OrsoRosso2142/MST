@@ -1,6 +1,6 @@
 //! Translation engines, LRU cache and the async translation worker.
 //!
-//! A single [`Translator`] trait backs all four engines. The trait returns
+//! A single [`Translator`] trait backs all five engines. The trait returns
 //! pinned boxed futures (instead of `async fn`) purely so it stays
 //! `dyn`-compatible without pulling in an external `async-trait` crate.
 
@@ -12,6 +12,7 @@ pub mod openrouter;
 pub mod proxy;
 pub mod worker;
 pub mod yandex;
+pub mod yandex_free;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -61,14 +62,17 @@ pub trait Translator: Send + Sync {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum EngineKind {
     GoogleFree,
+    YandexFree,
     GoogleCloud,
     Yandex,
     OpenRouter,
 }
 
 impl EngineKind {
-    pub const ALL: [EngineKind; 4] = [
+    /// Все движки в порядке отображения в выпадающих списках (версия 0.65).
+    pub const ALL: [EngineKind; 5] = [
         EngineKind::GoogleFree,
+        EngineKind::YandexFree,
         EngineKind::GoogleCloud,
         EngineKind::Yandex,
         EngineKind::OpenRouter,
@@ -76,6 +80,7 @@ impl EngineKind {
 
     pub fn parse(s: &str) -> Self {
         match s {
+            "yandex_free" => Self::YandexFree,
             "google_cloud" => Self::GoogleCloud,
             "yandex" => Self::Yandex,
             "openrouter" => Self::OpenRouter,
@@ -86,6 +91,7 @@ impl EngineKind {
     pub fn id(self) -> &'static str {
         match self {
             Self::GoogleFree => "google_free",
+            Self::YandexFree => "yandex_free",
             Self::GoogleCloud => "google_cloud",
             Self::Yandex => "yandex",
             Self::OpenRouter => "openrouter",
@@ -95,9 +101,10 @@ impl EngineKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::GoogleFree => "Google (бесплатный)",
-            Self::GoogleCloud => "Google Cloud API v2",
-            Self::Yandex => "Yandex Translate v2",
-            Self::OpenRouter => "OpenRouter (LLM)",
+            Self::YandexFree => yandex_free::ENGINE_NAME,
+            Self::GoogleCloud => "Google Cloud v2",
+            Self::Yandex => "Yandex Cloud v2",
+            Self::OpenRouter => "OpenRouter",
         }
     }
 }
@@ -117,6 +124,7 @@ pub fn build_engine(
     };
     match EngineKind::parse(&cfg.engine) {
         EngineKind::GoogleFree => Arc::new(google_free::GoogleFree::new(client)),
+        EngineKind::YandexFree => Arc::new(yandex_free::YandexFreeTranslator::new(client)),
         EngineKind::GoogleCloud => Arc::new(google::GoogleCloud::new(
             client,
             key("google_cloud_key", &cfg.google_cloud_key),
@@ -158,8 +166,8 @@ pub const RATE_LIMIT_MESSAGE: &str =
     "Слишком много запросов к Google (HTTP 429) — подождите несколько секунд";
 
 /// Пауза перед следующими автоматическими запросами ручного перевода после
-/// получения `HTTP 429` (версия 0.63.1).
-pub const RATE_LIMIT_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(8);
+/// получения `HTTP 429` (версия 0.64: 10 секунд).
+pub const RATE_LIMIT_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Похоже ли тело ответа (или текст ошибки) на HTML-страницу.
 ///

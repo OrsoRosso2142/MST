@@ -70,14 +70,14 @@ impl Yandex {
         Ok(Translation {
             text: translated,
             detected,
-            engine: "Yandex Translate v2".to_string(),
+            engine: "Yandex Cloud v2".to_string(),
         })
     }
 }
 
 impl Translator for Yandex {
     fn name(&self) -> &'static str {
-        "Yandex Translate v2"
+        "Yandex Cloud v2"
     }
 
     fn translate<'a>(

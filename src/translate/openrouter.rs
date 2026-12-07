@@ -85,14 +85,14 @@ impl OpenRouter {
         Ok(Translation {
             text: content,
             detected: None,
-            engine: "OpenRouter (LLM)".to_string(),
+            engine: "OpenRouter".to_string(),
         })
     }
 }
 
 impl Translator for OpenRouter {
     fn name(&self) -> &'static str {
-        "OpenRouter (LLM)"
+        "OpenRouter"
     }
 
     fn translate<'a>(

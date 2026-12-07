@@ -1181,6 +1181,34 @@ pub fn thin_window_border(painter: &egui::Painter, rect: Rect) {
     }
 }
 
+/// Сторона квадратной кнопки заголовка (`_`, `□`, `×`), точки.
+pub const TITLE_BUTTON_SIZE: f32 = 16.0;
+
+/// Прямоугольники трёх классических кнопок заголовка Win2000 в `area`.
+///
+/// Возвращает `(minimize, maximize, close)`. Кнопка `×` прижата к правому краю
+/// с отступом 3 px, между `□` и `×` — 4 px, между `_` и `□` — 2 px. Геометрия
+/// едина для главного окна, окна перевода и окна ручного перевода (версия 0.64).
+pub fn window_title_buttons(area: Rect) -> (Rect, Rect, Rect) {
+    let side = TITLE_BUTTON_SIZE
+        .min(area.height().max(0.0))
+        .min((area.width() / 3.0).max(0.0));
+    let top = area.center().y - side * 0.5;
+    let close = Rect::from_min_size(
+        pos2(area.right() - 3.0 - side, top),
+        vec2(side, side),
+    );
+    let maximize = Rect::from_min_size(
+        pos2(close.left() - 4.0 - side, top),
+        vec2(side, side),
+    );
+    let minimize = Rect::from_min_size(
+        pos2(maximize.left() - 2.0 - side, top),
+        vec2(side, side),
+    );
+    (minimize, maximize, close)
+}
+
 /// Глиф на квадратной кнопке заголовка окна Win2000.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum WindowGlyph {
@@ -1703,6 +1731,22 @@ mod tests {
         // Даже «пустой» размер не ломает раскладку.
         let degenerate = fit_rect(container, Vec2::ZERO);
         assert!(degenerate.width() > 0.0 && degenerate.height() > 0.0);
+    }
+
+    /// Единая геометрия трёх кнопок заголовка: `_`, `□`, `×` справа, без
+    /// перекрытий и выхода за границу (версия 0.64).
+    #[test]
+    fn window_title_buttons_are_three_and_right_aligned() {
+        let area = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 22.0));
+        let (minimize, maximize, close) = window_title_buttons(area);
+        for rect in [minimize, maximize, close] {
+            assert_eq!(rect.size(), vec2(TITLE_BUTTON_SIZE, TITLE_BUTTON_SIZE));
+            assert!(area.contains_rect(rect), "кнопка вне заголовка: {rect:?}");
+        }
+        assert!(close.right() <= area.right());
+        assert!((close.right() - (area.right() - 3.0)).abs() < 1e-3);
+        assert!(minimize.right() < maximize.left());
+        assert!(maximize.right() < close.left());
     }
 
     #[test]

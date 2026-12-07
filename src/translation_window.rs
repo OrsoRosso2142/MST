@@ -21,13 +21,13 @@ const VIEWPORT_SALT: &str = "mst-translation-window";
 pub const DEFAULT_SIZE: (f32, f32) = (380.0, 240.0);
 /// Минимальный размер окна (точки).
 ///
-/// Окно компактное: синей шапки больше нет, сверху только полоска с двумя
-/// кнопками, снизу панель `Копировать | - 100% +`, между ними — поле перевода.
-pub const MIN_SIZE: (f32, f32) = (220.0, 110.0);
-/// Высота компактной верхней полоски с кнопками `_` и `×` (точки).
-pub const TOP_STRIP_HEIGHT: f32 = 20.0;
-/// Сторона кнопок «Свернуть» и «Закрыть» (точки).
-pub const WINDOW_BUTTON_SIZE: f32 = 16.0;
+/// В версии 0.64 сверху — синий заголовок Win2000 с тремя кнопками `_`, `□`,
+/// `×`, снизу панель `Копировать | - 100% +`, между ними — поле перевода.
+pub const MIN_SIZE: (f32, f32) = (240.0, 130.0);
+/// Высота синей верхней полоски с кнопками `_`, `□` и `×` (точки).
+pub const TOP_STRIP_HEIGHT: f32 = 22.0;
+/// Сторона кнопок заголовка (`_`, `□`, `×`), точки.
+pub const WINDOW_BUTTON_SIZE: f32 = theme::TITLE_BUTTON_SIZE;
 /// Шаг изменения прозрачности кнопками `-` / `+`.
 pub const OPACITY_STEP: f32 = 0.05;
 /// Допустимый диапазон прозрачности окна перевода.
@@ -45,24 +45,11 @@ pub fn viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of(VIEWPORT_SALT)
 }
 
-/// Прямоугольники кнопок «Свернуть» (`_`) и «Закрыть» (`×`).
-///
-/// Обе кнопки квадратные (`16×16`) и прижаты к правому верхнему углу полоски.
-/// Кнопки развёртывания нет — окно перевода всегда остаётся компактным.
-pub fn title_buttons(area: Rect) -> (Rect, Rect) {
-    let side = WINDOW_BUTTON_SIZE
-        .min(area.height().max(0.0))
-        .min((area.width() * 0.5).max(0.0));
-    let top = area.center().y - side * 0.5;
-    let close = Rect::from_min_size(
-        egui::pos2(area.right() - 2.0 - side, top),
-        vec2(side, side),
-    );
-    let minimize = Rect::from_min_size(
-        egui::pos2(close.left() - 4.0 - side, top),
-        vec2(side, side),
-    );
-    (minimize, close)
+/// Прямоугольники кнопок «Свернуть» (`_`), «На весь экран» (`□`) и «Закрыть»
+/// (`×`) в синем заголовке. Геометрия общая с главным окном
+/// ([`theme::window_title_buttons`], версия 0.64).
+pub fn title_buttons(area: Rect) -> (Rect, Rect, Rect) {
+    theme::window_title_buttons(area)
 }
 
 /// Показать окно перевода, если оно включено в настройках.
@@ -105,17 +92,11 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>) {
     let ctx = ui.ctx().clone();
     let cfg = store.snapshot();
     let opacity = clamp_opacity(cfg.ui.translation_window_opacity);
-    let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
     let close_requested = ctx.input(|i| i.viewport().close_requested());
+    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
     let released = ctx.input(|i| i.pointer.any_released());
     let text = shared.lock().translation.clone().unwrap_or_default();
     let font_size = cfg.ui.font_size.clamp(9.0, 32.0);
-    // Цвет компактной подписи в полоске: активное окно темнее неактивного.
-    let title_color = if focused {
-        theme::BEVEL_DARK
-    } else {
-        theme::BEVEL_SHADOW
-    };
     // Внешний прямоугольник вьюпорта: по нему рисуется тонкая рамка окна и
     // вычисляются экранные координаты окна для маскирования в OCR.
     let outer_rect = ui.max_rect();
@@ -141,42 +122,40 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>) {
         theme::with_alpha(theme::FACE, opacity),
     );
 
-    // Компактная верхняя полоска без синей шапки: только название и место для
-    // двух маленьких кнопок `_` и `×`. Интерактив кнопок создаётся позже, чтобы
-    // они были приоритетнее зон ресайза у самого края окна.
+    // Синий градиентный заголовок Windows 2000 (`#0A246A → #A6CAF0`) с белым
+    // жирным текстом — такой же, как в главном окне. Справа — три кнопки
+    // `_`, `□`, `×` (версия 0.64). Интерактив кнопок создаётся позже, чтобы они
+    // были приоритетнее зон ресайза у самого края окна.
     let strip_rect = egui::Panel::top("mst-translation-top")
         .frame(egui::Frame::NONE.inner_margin(egui::Margin {
-            left: 3,
-            right: 3,
-            top: 6,
+            left: 8,
+            right: 8,
+            top: 8,
             bottom: 0,
         }))
         .show(ui, |ui| {
+            let strip_height = TOP_STRIP_HEIGHT.max(WINDOW_BUTTON_SIZE + 6.0);
             let (strip_rect, strip) = ui.allocate_exact_size(
-                vec2(ui.available_width(), TOP_STRIP_HEIGHT),
+                vec2(ui.available_width(), strip_height),
                 egui::Sense::click_and_drag(),
             );
-            // Тонкая светлая линия отделяет полоску от поля перевода.
             let painter = ui.painter();
-            painter.rect_filled(
-                Rect::from_min_max(
-                    egui::pos2(strip_rect.left(), strip_rect.bottom() - 1.0),
-                    strip_rect.right_bottom(),
-                ),
-                egui::CornerRadius::ZERO,
-                theme::BEVEL_HILIGHT,
-            );
+            // Всегда синий градиент (без серой неактивной шапки), версия 0.64.
+            theme::title_bar_background(painter, strip_rect, true, 1.0);
             theme::text_bold(
                 painter,
-                egui::pos2(strip_rect.left() + 4.0, strip_rect.center().y),
+                egui::pos2(strip_rect.left() + 6.0, strip_rect.center().y),
                 egui::Align2::LEFT_CENTER,
                 TITLE,
                 egui::FontId::proportional(11.0),
-                title_color,
+                theme::TITLE_TEXT,
             );
-            // Заголовка больше нет — окно тащится за эту компактную полоску.
+            // Окно тащится за синий заголовок; двойной клик разворачивает.
             if strip.drag_started() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            if strip.double_clicked() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
             }
             if released {
                 persist_geometry(&ctx, store, &cfg);
@@ -190,10 +169,10 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>) {
     // зарезервировано место под ресайз-грип.
     egui::Panel::bottom("mst-translation-bottom")
         .frame(egui::Frame::NONE.inner_margin(egui::Margin {
-            left: 3,
-            right: 3 + theme::RESIZE_GRIP.round() as i8,
+            left: 8,
+            right: 8 + theme::RESIZE_GRIP.round() as i8,
             top: 2,
-            bottom: 3,
+            bottom: 8,
         }))
         .show(ui, |ui| {
             let width = ui.available_width().max(1.0);
@@ -224,10 +203,10 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>) {
     // Центральное белое вдавленное поле перевода со скроллом Win2000.
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.inner_margin(egui::Margin {
-            left: 3,
-            right: 3,
-            top: 2,
-            bottom: 3,
+            left: 8,
+            right: 8,
+            top: 4,
+            bottom: 4,
         }))
         .show(ui, |ui| {
             let body_height = ui.available_height().max(10.0);
@@ -274,12 +253,17 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>) {
     // Тонкая (2 px) рамка вместо толстой 6 px — окно остаётся компактным.
     theme::thin_window_border(ui.painter(), outer_rect);
 
-    // Кнопки `_` и `×` создаются последними: они приоритетнее зон ресайза даже
-    // у самого верхнего края окна.
-    let (minimize_rect, close_rect) = title_buttons(strip_rect);
+    // Кнопки `_`, `□`, `×` создаются последними: они приоритетнее зон ресайза
+    // даже у самого верхнего края окна.
+    let (minimize_rect, maximize_rect, close_rect) = title_buttons(strip_rect);
     let minimize = ui.interact(
         minimize_rect,
         ui.id().with("mst-translation-minimize"),
+        egui::Sense::click(),
+    );
+    let maximize = ui.interact(
+        maximize_rect,
+        ui.id().with("mst-translation-maximize"),
         egui::Sense::click(),
     );
     let close = ui.interact(
@@ -295,6 +279,17 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>) {
             minimize.is_pointer_button_down_on(),
             theme::WindowGlyph::Minimize,
         );
+        let glyph = if maximized {
+            theme::WindowGlyph::Restore
+        } else {
+            theme::WindowGlyph::Maximize
+        };
+        theme::window_button(
+            painter,
+            maximize_rect,
+            maximize.is_pointer_button_down_on(),
+            glyph,
+        );
         theme::window_button(
             painter,
             close_rect,
@@ -304,6 +299,9 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>) {
     }
     if minimize.clicked() {
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+    }
+    if maximize.clicked() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
     }
     // Крестик скрывает только окно перевода — программа продолжает работу.
     if close.clicked() || close_requested {
@@ -400,8 +398,8 @@ mod tests {
     /// кнопками, поле перевода и нижнюю панель (`Копировать | - 100% +`).
     #[test]
     fn minimum_size_fits_the_whole_layout() {
-        assert!(MIN_SIZE.0 >= 220.0, "мин. ширина {}", MIN_SIZE.0);
-        assert!(MIN_SIZE.1 >= 110.0, "мин. высота {}", MIN_SIZE.1);
+        assert!(MIN_SIZE.0 >= 240.0, "мин. ширина {}", MIN_SIZE.0);
+        assert!(MIN_SIZE.1 >= 130.0, "мин. высота {}", MIN_SIZE.1);
         // Полоска с кнопками + нижняя панель + хотя бы немного белого поля.
         assert!(
             MIN_SIZE.1 > TOP_STRIP_HEIGHT + 24.0 + 10.0,
@@ -410,23 +408,25 @@ mod tests {
         );
     }
 
-    /// Верхняя полоска содержит ровно две компактные кнопки `_` и `×` справа;
-    /// кнопки развёртывания нет.
+    /// Верхняя полоска содержит полный набор из трёх кнопок `_`, `□`, `×`
+    /// справа (версия 0.64).
     #[test]
     fn title_buttons_are_compact_and_right_aligned() {
         let area = Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(300.0, TOP_STRIP_HEIGHT));
-        let (minimize, close) = title_buttons(area);
-        assert_eq!(minimize.size(), vec2(WINDOW_BUTTON_SIZE, WINDOW_BUTTON_SIZE));
-        assert_eq!(close.size(), vec2(WINDOW_BUTTON_SIZE, WINDOW_BUTTON_SIZE));
-        assert!(area.contains_rect(minimize), "кнопка `_` вне полоски");
-        assert!(area.contains_rect(close), "кнопка `×` вне полоски");
+        let (minimize, maximize, close) = title_buttons(area);
+        for (rect, label) in [
+            (minimize, "`_`"),
+            (maximize, "`□`"),
+            (close, "`×`"),
+        ] {
+            assert_eq!(rect.size(), vec2(WINDOW_BUTTON_SIZE, WINDOW_BUTTON_SIZE));
+            assert!(area.contains_rect(rect), "кнопка {label} вне полоски");
+        }
         assert!(close.right() <= area.right(), "кнопка `×` выходит за край");
         assert!(
-            minimize.right() < close.left(),
-            "кнопки `_` и `×` перекрываются"
+            minimize.right() < maximize.left() && maximize.right() < close.left(),
+            "кнопки заголовка перекрываются"
         );
-        // Ровно две кнопки: между ними нет места для третьей (`□`).
-        assert!(minimize.width() >= 16.0);
     }
 
     /// Рамка окна перевода тонкая (не толще 2 px) — в отличие от 6 px главного.

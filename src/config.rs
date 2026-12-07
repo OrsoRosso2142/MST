@@ -26,7 +26,7 @@ pub struct Region {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TranslateConfig {
-    /// `google_free` | `google_cloud` | `yandex` | `openrouter`.
+    /// `google_free` | `yandex_free` | `google_cloud` | `yandex` | `openrouter`.
     pub engine: String,
     /// Source language code, `"auto"` for autodetection.
     pub source_lang: String,

@@ -64,14 +64,14 @@ impl GoogleCloud {
         Ok(Translation {
             text,
             detected,
-            engine: "Google Cloud API v2".to_string(),
+            engine: "Google Cloud v2".to_string(),
         })
     }
 }
 
 impl Translator for GoogleCloud {
     fn name(&self) -> &'static str {
-        "Google Cloud API v2"
+        "Google Cloud v2"
     }
 
     fn translate<'a>(

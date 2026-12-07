@@ -17,58 +17,55 @@ use eframe::egui::{self, vec2};
 use crate::config::{self, Config, Store};
 use crate::shared::Shared;
 use crate::theme;
+use crate::translate::EngineKind;
 use crate::translate::worker::{Job, JobSender};
 
 /// Стабильный идентификатор вьюпорта окна ручного перевода.
 const VIEWPORT_SALT: &str = "mst-manual-translate-window";
 /// Заголовок окна.
 pub const TITLE: &str = "MST — ручной перевод";
-/// Размер окна по умолчанию (точки).
-pub const DEFAULT_SIZE: (f32, f32) = (520.0, 430.0);
+/// Размер окна по умолчанию (точки). Увеличен в 0.65: строка выбора
+/// движка/провайдера, подсказка `Enter — перевести, Shift+Enter — новая строка`
+/// и кнопки помещаются целиком.
+pub const DEFAULT_SIZE: (f32, f32) = (600.0, 460.0);
 /// Минимальный размер окна (точки).
 ///
-/// Ширина 440 px гарантирует, что строка выбора языков и кнопка «Копировать»
-/// помещаются целиком без обрезания справа.
-pub const MIN_SIZE: (f32, f32) = (440.0, 300.0);
+/// Ширина 480 px гарантирует, что строка «Движок / провайдер» (подпись +
+/// выпадающий список), выбор языков, подсказка и кнопка «Копировать»
+/// помещаются без обрезания справа; высота 360 px оставляет место под нижнюю
+/// 3D-рамку поля перевода.
+pub const MIN_SIZE: (f32, f32) = (480.0, 360.0);
 /// Задержка автоперевода после последнего нажатия клавиши (debounce), мс.
 ///
-/// Увеличена с 300 до **800 мс** (версия 0.63.1): во время обычного набора
-/// слова промежуточные запросы к бесплатному Google больше не уходят, а перевод
-/// по клавише `Enter` по-прежнему запускается мгновенно.
-pub const AUTOTRANSLATE_DEBOUNCE_MS: u64 = 800;
+/// Увеличена до **1500 мс** (версия 0.64): во время обычного набора слова
+/// промежуточные запросы к бесплатному Google больше не уходят, а перевод по
+/// клавише `Enter` или кнопке «Перевести» запускается мгновенно.
+pub const AUTOTRANSLATE_DEBOUNCE_MS: u64 = 1_500;
 /// Минимальный интервал между автоматическими запросами ручного перевода, мс.
 ///
 /// Даже если пользователь печатает непрерывно, автоперевод отправляет не
-/// больше одного запроса за **1.3 с** — это заметно снижает риск `HTTP 429`
-/// у бесплатного endpoint Google (версия 0.63.1).
-pub const AUTO_REQUEST_MIN_INTERVAL_MS: u64 = 1_300;
-/// Высота компактной верхней полоски с кнопками `_` и `×` (точки).
-pub const TOP_STRIP_HEIGHT: f32 = 20.0;
-/// Сторона кнопок «Свернуть» и «Закрыть» (точки).
-pub const WINDOW_BUTTON_SIZE: f32 = 16.0;
+/// больше одного запроса за **1.5 с** — в паре с rate-limit воркера это
+/// исключает `HTTP 429` у бесплатного endpoint Google (версия 0.64).
+pub const AUTO_REQUEST_MIN_INTERVAL_MS: u64 = 1_500;
+/// Высота синей верхней полоски с кнопками `_`, `□` и `×` (точки).
+pub const TOP_STRIP_HEIGHT: f32 = 22.0;
+/// Сторона кнопок заголовка (`_`, `□`, `×`), точки.
+pub const WINDOW_BUTTON_SIZE: f32 = theme::TITLE_BUTTON_SIZE;
+/// Внутренний отступ содержимого окна от 3D-рамки (точки).
+pub const WINDOW_MARGIN: f32 = 10.0;
+/// Нижний отступ под полем перевода, чтобы вдавленная 3D-рамка не срезалась.
+pub const BOTTOM_MARGIN: f32 = 12.0;
 
 /// id вьюпорта окна ручного перевода.
 pub fn viewport_id() -> egui::ViewportId {
     egui::ViewportId::from_hash_of(VIEWPORT_SALT)
 }
 
-/// Прямоугольники кнопок «Свернуть» (`_`) и «Закрыть» (`×`) в верхней полоске.
-///
-/// Обе кнопки квадратные (`16×16`) и прижаты к правому верхнему углу.
-pub fn title_buttons(area: egui::Rect) -> (egui::Rect, egui::Rect) {
-    let side = WINDOW_BUTTON_SIZE
-        .min(area.height().max(0.0))
-        .min((area.width() * 0.5).max(0.0));
-    let top = area.center().y - side * 0.5;
-    let close = egui::Rect::from_min_size(
-        egui::pos2(area.right() - 2.0 - side, top),
-        vec2(side, side),
-    );
-    let minimize = egui::Rect::from_min_size(
-        egui::pos2(close.left() - 4.0 - side, top),
-        vec2(side, side),
-    );
-    (minimize, close)
+/// Прямоугольники кнопок «Свернуть» (`_`), «На весь экран» (`□`) и «Закрыть»
+/// (`×`) в синей верхней полоске. Геометрия общая с главным окном
+/// ([`theme::window_title_buttons`], версия 0.64).
+pub fn title_buttons(area: egui::Rect) -> (egui::Rect, egui::Rect, egui::Rect) {
+    theme::window_title_buttons(area)
 }
 
 /// Сколько ещё ждать перед следующим автоматическим запросом.
@@ -161,6 +158,7 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>, job_tx: &JobSend
     let cfg = store.snapshot();
     let focused = ctx.input(|i| i.viewport().focused.unwrap_or(true));
     let close_requested = ctx.input(|i| i.viewport().close_requested());
+    let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
     let released = ctx.input(|i| i.pointer.any_released());
     // Enter (без Shift) отправляет текст на перевод; Shift+Enter оставляет
     // перенос строки. Ctrl+Enter тоже работает.
@@ -193,6 +191,10 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>, job_tx: &JobSend
     };
     let outer_rect = ui.max_rect();
 
+    // Запрос перевода: Enter, кнопка «Перевести» или смена провайдера.
+    let mut request = submit_key;
+    let mut provider_changed = false;
+
     // Экранный прямоугольник окна — OCR-воркер закрашивает его, чтобы не
     // распознавать собственный перевод по кругу.
     let window_rect = ctx
@@ -211,24 +213,26 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>, job_tx: &JobSend
     ui.painter()
         .rect_filled(outer_rect, egui::CornerRadius::ZERO, theme::FACE);
 
-    // Компактная верхняя полоска: название и две маленькие кнопки `_` и `×`.
+    // Синяя полоска заголовка: название и три кнопки `_`, `□`, `×`.
     let strip_rect = egui::Panel::top("mst-manual-top")
         .frame(egui::Frame::NONE.inner_margin(egui::Margin {
-            left: 3,
-            right: 3,
-            top: 6,
+            left: WINDOW_MARGIN as i8,
+            right: WINDOW_MARGIN as i8,
+            top: 8,
             bottom: 0,
         }))
         .show(ui, |ui| {
+            let strip_height = TOP_STRIP_HEIGHT.max(WINDOW_BUTTON_SIZE + 6.0);
             let (strip_rect, strip) = ui.allocate_exact_size(
-                vec2(ui.available_width(), TOP_STRIP_HEIGHT),
+                vec2(ui.available_width(), strip_height),
                 egui::Sense::click_and_drag(),
             );
             let painter = ui.painter();
             // Контрастный тёмно-синий градиентный заголовок Win2000
             // (`#0A246A → #A6CAF0`) — такой же, как в главном окне, вместо
-            // прежней серой шапки (версия 0.63.1).
-            theme::title_bar_background(painter, strip_rect, focused, 1.0);
+            // прежней серой шапки (версия 0.64).
+            // Всегда синий градиент (без серой неактивной шапки), версия 0.64.
+            theme::title_bar_background(painter, strip_rect, true, 1.0);
             theme::text_bold(
                 painter,
                 egui::pos2(strip_rect.left() + 6.0, strip_rect.center().y),
@@ -239,6 +243,10 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>, job_tx: &JobSend
             );
             if strip.drag_started() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+            // Двойной клик по синему заголовку разворачивает/восстанавливает.
+            if strip.double_clicked() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
             }
             if released {
                 persist_geometry(&ctx, store, &cfg);
@@ -251,10 +259,12 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>, job_tx: &JobSend
     // Языки и поля — в центральной панели.
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.inner_margin(egui::Margin {
-            left: 3,
-            right: 3,
-            top: 4,
-            bottom: 3,
+            left: WINDOW_MARGIN as i8,
+            right: WINDOW_MARGIN as i8,
+            // Нижний отступ 12 px: вдавленная 3D-рамка поля перевода и
+            // ресайз-грип не срезаются нижним краем окна (версия 0.64).
+            top: 6,
+            bottom: BOTTOM_MARGIN as i8,
         }))
         .show(ui, |ui| {
             // Фон под перетаскивание окна за свободное место.
@@ -264,12 +274,40 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>, job_tx: &JobSend
                 egui::Sense::click_and_drag(),
             );
 
+            // ---- Движок / провайдер перевода (версия 0.65) ----
+            // Отдельная строка над языками: подпись и `ComboBox` не сжимаются и
+            // не обрезаются даже при минимальной ширине окна.
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Движок / провайдер:");
+                let engine_opts: Vec<(&str, &str)> = EngineKind::ALL
+                    .iter()
+                    .map(|kind| (kind.id(), kind.label()))
+                    .collect();
+                let current = EngineKind::parse(&cfg.translate.engine);
+                if let Some(id) = theme::combo(
+                    ui,
+                    "mst-manual-engine",
+                    190.0,
+                    current.label(),
+                    &engine_opts,
+                ) {
+                    // Выбор сохраняется в config.json и сразу применяется к
+                    // следующему переводу: непустой текст переводится заново
+                    // уже через выбранный провайдер.
+                    let id = id.to_string();
+                    save_translate(store, |c| c.engine = id);
+                    provider_changed = true;
+                }
+            });
+            ui.add_space(2.0);
+
             // ---- Верхняя панель выбора языков ----
             let mut source_opts: Vec<(&str, &str)> =
                 Vec::with_capacity(config::TRANSLATE_LANGS.len() + 1);
             source_opts.push(("auto", "Авто"));
             source_opts.extend(config::TRANSLATE_LANGS.iter().copied());
-            ui.horizontal(|ui| {
+            // При сужении окна языковая строка переносится, а не обрезается.
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Язык оригинала:");
                 if let Some(code) = theme::combo(
                     ui,
@@ -320,7 +358,7 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>, job_tx: &JobSend
                 }
             });
             if text_changed {
-                // Запоминаем время последнего редактирования для debounce (0.3 с).
+                // Запоминаем время последнего редактирования для debounce (1.5 с).
                 let edited_at = Instant::now();
                 let mut s = shared.lock();
                 s.manual_source = input.clone();
@@ -344,8 +382,10 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>, job_tx: &JobSend
             ui.add_space(2.0);
 
             // ---- Кнопки под полем ввода ----
-            let mut request = submit_key;
-            ui.horizontal(|ui| {
+            // Увеличенные отступы между кнопками (10 px) и перенос подсказки
+            // на новую строку, чтобы она не обрезалась справа (версия 0.64).
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
                 if theme::button_enabled(ui, "Перевести", !translating && !input.trim().is_empty())
                     .clicked()
                 {
@@ -366,10 +406,10 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>, job_tx: &JobSend
                 ui.label("Enter — перевести, Shift+Enter — новая строка");
             });
 
-            // Debounce: автоперевод через 0.8 с после последнего нажатия клавиши,
+            // Debounce: автоперевод через 1.5 с после последнего нажатия клавиши,
             // если текст не пустой и ещё не переводился. Дополнительно
             // выдерживаются минимальный интервал между автозапросами и пауза
-            // после HTTP 429 (версия 0.63.1).
+            // после HTTP 429 (версия 0.64).
             let now = Instant::now();
             let trimmed = input.trim().to_string();
             let auto_due = matches!(last_edit, Some(t) if now.duration_since(t) >= debounce);
@@ -394,7 +434,10 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>, job_tx: &JobSend
                 && last_request.as_deref() != Some(trimmed.as_str())
                 && !translating
                 && wait.is_zero();
-            if !translating && !trimmed.is_empty() && (request || need_auto) {
+            if !trimmed.is_empty()
+                && (request || need_auto)
+                && (!translating || provider_changed)
+            {
                 {
                     let mut s = shared.lock();
                     s.manual_source = input.clone();
@@ -412,8 +455,11 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>, job_tx: &JobSend
             ui.add_space(2.0);
 
             // ---- Строка статуса и кнопка «Копировать» ----
-            let out_height = (ui.available_height() - 26.0).max(40.0);
+            // Поле занимает всё оставшееся место; 12 px нижнего отступа панели
+            // отделяют его вдавленную рамку от края окна (версия 0.64).
+            let out_height = ui.available_height().max(40.0);
             ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
                 // Кнопка «Копировать» прижата к правому краю и всегда видна,
                 // а статус обрезается троеточием и не выталкивает её.
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -470,14 +516,20 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>, job_tx: &JobSend
         ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
     }
 
-    // Тонкая 2 px рамка окна.
-    theme::thin_window_border(ui.painter(), outer_rect);
+    // Замкнутая объёмная 3D-рамка по всему периметру, включая нижнюю грань
+    // (версия 0.64): поле перевода больше не срезается краем окна.
+    theme::window_border(ui.painter(), outer_rect);
 
-    // Кнопки `_` и `×` создаются последними — они приоритетнее зон ресайза.
-    let (minimize_rect, close_rect) = title_buttons(strip_rect);
+    // Кнопки `_`, `□`, `×` создаются последними — они приоритетнее зон ресайза.
+    let (minimize_rect, maximize_rect, close_rect) = title_buttons(strip_rect);
     let minimize = ui.interact(
         minimize_rect,
         ui.id().with("mst-manual-minimize"),
+        egui::Sense::click(),
+    );
+    let maximize = ui.interact(
+        maximize_rect,
+        ui.id().with("mst-manual-maximize"),
         egui::Sense::click(),
     );
     let close = ui.interact(
@@ -493,6 +545,17 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>, job_tx: &JobSend
             minimize.is_pointer_button_down_on(),
             theme::WindowGlyph::Minimize,
         );
+        let glyph = if maximized {
+            theme::WindowGlyph::Restore
+        } else {
+            theme::WindowGlyph::Maximize
+        };
+        theme::window_button(
+            painter,
+            maximize_rect,
+            maximize.is_pointer_button_down_on(),
+            glyph,
+        );
         theme::window_button(
             painter,
             close_rect,
@@ -502,6 +565,9 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>, job_tx: &JobSend
     }
     if minimize.clicked() {
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+    }
+    if maximize.clicked() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
     }
     // Крестик скрывает только окно ручного перевода — программа продолжает работу.
     if close.clicked() || close_requested {
@@ -571,32 +637,72 @@ mod tests {
     /// ширины достаточно, чтобы кнопка «Копировать» не обрезалась.
     #[test]
     fn minimum_size_fits_the_whole_layout() {
-        assert!(MIN_SIZE.0 >= 440.0, "мин. ширина {}", MIN_SIZE.0);
-        assert!(MIN_SIZE.1 >= 300.0, "мин. высота {}", MIN_SIZE.1);
-        assert!(DEFAULT_SIZE.0 >= 480.0, "стартовая ширина {}", DEFAULT_SIZE.0);
+        assert!(MIN_SIZE.0 >= 460.0, "мин. ширина {}", MIN_SIZE.0);
+        assert!(MIN_SIZE.1 >= 340.0, "мин. высота {}", MIN_SIZE.1);
+        assert!(DEFAULT_SIZE.0 >= 560.0, "стартовая ширина {}", DEFAULT_SIZE.0);
+        assert!(DEFAULT_SIZE.1 >= 440.0, "стартовая высота {}", DEFAULT_SIZE.1);
         assert!(MIN_SIZE.0 < DEFAULT_SIZE.0);
         assert!(MIN_SIZE.1 < DEFAULT_SIZE.1);
-        // Кнопка «Копировать» (~110 px) + отступы помещаются в минимальную ширину.
+        // Кнопка «Копировать» (~110 px) + подсказка помещаются в мин. ширину.
         assert!(MIN_SIZE.0 >= 110.0 + 40.0, "кнопке «Копировать» мало места");
-    }
-
-    /// Автоперевод запускается через 0.8 с после последнего нажатия клавиши
-    /// (увеличено с 0.3 с в версии 0.63.1, чтобы не упираться в HTTP 429).
-    #[test]
-    fn autotranslate_debounce_is_800ms() {
-        assert_eq!(AUTOTRANSLATE_DEBOUNCE_MS, 800);
-        assert_eq!(
-            Duration::from_millis(AUTOTRANSLATE_DEBOUNCE_MS),
-            Duration::from_millis(800)
+        // Нижний отступ 10–12 px, чтобы рамка поля перевода не срезалась.
+        assert!(
+            (10.0..=12.0).contains(&BOTTOM_MARGIN),
+            "нижний отступ {BOTTOM_MARGIN} px"
+        );
+        assert!(
+            (8.0..=12.0).contains(&WINDOW_MARGIN),
+            "боковой отступ {WINDOW_MARGIN} px"
         );
     }
 
-    /// Минимальный интервал между автозапросами — 1.2–1.5 с (здесь 1.3 с).
+    /// В окне ручного перевода доступны все пять провайдеров, включая новый
+    /// бесплатный Яндекс; строка селектора помещается в минимальную ширину
+    /// (версия 0.65).
     #[test]
-    fn auto_request_interval_is_between_1_2_and_1_5_seconds() {
+    fn provider_selector_lists_all_five_engines() {
+        let labels: Vec<&str> = EngineKind::ALL.iter().map(|kind| kind.label()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "Google (бесплатный)",
+                "Yandex (бесплатный)",
+                "Google Cloud v2",
+                "Yandex Cloud v2",
+                "OpenRouter",
+            ]
+        );
+        // Подпись «Движок / провайдер» (~120 px) + ComboBox 190 px + отступы.
         assert!(
-            (1_200..=1_500).contains(&AUTO_REQUEST_MIN_INTERVAL_MS),
-            "интервал {} мс вне диапазона 1.2–1.5 с",
+            MIN_SIZE.0 >= 120.0 + 190.0 + 2.0 * WINDOW_MARGIN,
+            "минимальная ширина {} px не вмещает селектор движка",
+            MIN_SIZE.0
+        );
+        // Выбор провайдера сохраняется в конфиг как строка движка.
+        for kind in EngineKind::ALL {
+            assert_eq!(EngineKind::parse(kind.id()), kind);
+            assert!(!kind.label().is_empty());
+        }
+        assert_eq!(EngineKind::parse("yandex_free"), EngineKind::YandexFree);
+    }
+
+    /// Автоперевод запускается через 1.5 с после последнего нажатия клавиши
+    /// (версия 0.64: защита от HTTP 429).
+    #[test]
+    fn autotranslate_debounce_is_1500ms() {
+        assert_eq!(AUTOTRANSLATE_DEBOUNCE_MS, 1_500);
+        assert_eq!(
+            Duration::from_millis(AUTOTRANSLATE_DEBOUNCE_MS),
+            Duration::from_millis(1_500)
+        );
+    }
+
+    /// Минимальный интервал между автозапросами — 1.5–2.0 с (здесь 1.5 с).
+    #[test]
+    fn auto_request_interval_is_between_1_5_and_2_seconds() {
+        assert!(
+            (1_500..=2_000).contains(&AUTO_REQUEST_MIN_INTERVAL_MS),
+            "интервал {} мс вне диапазона 1.5–2.0 с",
             AUTO_REQUEST_MIN_INTERVAL_MS
         );
     }
@@ -621,9 +727,9 @@ mod tests {
     #[test]
     fn auto_request_respects_the_http_429_cooldown() {
         let now = Instant::now();
-        let until = now + Duration::from_secs(8);
+        let until = now + Duration::from_secs(10);
         let wait = auto_request_wait(now, None, Some(until));
-        assert_eq!(wait, Duration::from_secs(8));
+        assert_eq!(wait, Duration::from_secs(10));
         // Истёкшая пауза больше не мешает.
         let past = now - Duration::from_secs(1);
         assert!(auto_request_wait(now, None, Some(past)).is_zero());
@@ -633,19 +739,23 @@ mod tests {
         assert_eq!(wait, Duration::from_secs(2));
     }
 
-    /// Верхняя полоска содержит ровно две компактные кнопки `_` и `×` справа.
+    /// Верхняя полоска содержит полный набор из трёх кнопок `_`, `□`, `×`.
     #[test]
     fn title_buttons_are_compact_and_right_aligned() {
         let area = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(400.0, TOP_STRIP_HEIGHT));
-        let (minimize, close) = title_buttons(area);
-        assert_eq!(minimize.size(), vec2(WINDOW_BUTTON_SIZE, WINDOW_BUTTON_SIZE));
-        assert_eq!(close.size(), vec2(WINDOW_BUTTON_SIZE, WINDOW_BUTTON_SIZE));
-        assert!(area.contains_rect(minimize), "кнопка `_` вне полоски");
-        assert!(area.contains_rect(close), "кнопка `×` вне полоски");
+        let (minimize, maximize, close) = title_buttons(area);
+        for (rect, label) in [
+            (minimize, "`_`"),
+            (maximize, "`□`"),
+            (close, "`×`"),
+        ] {
+            assert_eq!(rect.size(), vec2(WINDOW_BUTTON_SIZE, WINDOW_BUTTON_SIZE));
+            assert!(area.contains_rect(rect), "кнопка {label} вне полоски");
+        }
         assert!(close.right() <= area.right(), "кнопка `×` выходит за край");
         assert!(
-            minimize.right() < close.left(),
-            "кнопки `_` и `×` перекрываются"
+            minimize.right() < maximize.left() && maximize.right() < close.left(),
+            "кнопки заголовка перекрываются"
         );
     }
 
