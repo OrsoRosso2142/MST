@@ -1,6 +1,6 @@
 [package]
 name = "MST"
-version = "0.7.1"
+version = "0.7.2"
 edition = "2024"
 rust-version = "1.92"
 description = "MST — экранный переводчик (capture + OCR + translate + overlay)"
@@ -37,6 +37,21 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 
 # HTTP (model download now; translation engines at Stage 3)
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls", "socks", "cookies"] }
+
+# Browser TLS/JA3/JA4 + HTTP/2 fingerprint emulation (Chrome) for the free web
+# engines. Pinned to 0.15.3: it is the newest release whose MSRV (1.85) is met
+# by rustc 1.93.1; wreq 0.16+ requires rustc 1.98. wreq-util 0.1.x is the
+# companion line for wreq 0.15.x and provides Emulation::Chrome136.
+wreq = { version = "=0.15.3", default-features = false, features = [
+    "webpki-roots",
+    "charset",
+    "cookies",
+    "gzip",
+    "brotli",
+    "json",
+    "socks",
+] }
+wreq-util = "=0.1.0"
 
 # Integrity check (SHA-256) of downloaded OCR models
 sha2 = "0.11"

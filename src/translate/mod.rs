@@ -128,6 +128,7 @@ pub fn build_engine(
     cfg: &TranslateConfig,
     secrets: &crate::secrets::Secrets,
     client: reqwest::Client,
+    browser: wreq::Client,
 ) -> Arc<dyn Translator> {
     let key = |name: &str, fallback: &str| {
         secrets
@@ -136,8 +137,8 @@ pub fn build_engine(
             .unwrap_or_else(|| fallback.to_string())
     };
     match EngineKind::parse(&cfg.engine) {
-        EngineKind::GoogleFree => Arc::new(google_free::GoogleFree::new(client)),
-        EngineKind::YandexFree => Arc::new(yandex_free::YandexFreeTranslator::new(client)),
+        EngineKind::GoogleFree => Arc::new(google_free::GoogleFree::new(browser)),
+        EngineKind::YandexFree => Arc::new(yandex_free::YandexFreeTranslator::new(browser)),
         EngineKind::Lingva => Arc::new(lingva::LingvaTranslator::new(
             client,
             cfg.lingva_url.clone(),
@@ -218,6 +219,11 @@ pub fn is_rate_limit(message: &str) -> bool {
 /// Convert a reqwest error into an anyhow error with the URL stripped, so API
 /// keys embedded in query strings never reach the logs (SPEC §4.4).
 pub fn net_err(e: reqwest::Error) -> anyhow::Error {
+    anyhow!("сетевая ошибка: {}", e.without_url())
+}
+
+/// То же для браузерного клиента `wreq` (TLS-эмуляция Chrome).
+pub fn browser_net_err(e: wreq::Error) -> anyhow::Error {
     anyhow!("сетевая ошибка: {}", e.without_url())
 }
 

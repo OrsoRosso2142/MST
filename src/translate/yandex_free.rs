@@ -3,9 +3,10 @@
 //! Движок работает через веб-API Яндекс Переводчика (`tr.json`): API-ключ,
 //! `folder_id` и регистрация не нужны. При открытии страницы переводчика
 //! (`https://translate.yandex.ru/`) Яндекс выдаёт куки (`yandexuid`, `yuidss`)
-//! и кладёт реальный `SID` в HTML/скрипты страницы. Куки сохраняются общим
-//! `reqwest::Client` (`.cookie_store(true)`, см. `proxy::build_client`) и
-//! автоматически уходят в POST-запросах, а `SID` кэшируется в памяти на
+//! и кладёт реальный `SID` в HTML/скрипты страницы. Запросы идут через
+//! браузерный клиент `wreq` с TLS/HTTP2-отпечатком Chrome
+//! (`proxy::build_browser_client`): куки (`cookie_store(true)`) и редиректы
+//! браузера сохраняются, а `SID` кэшируется в памяти на
 //! [`SESSION_TTL`] (25 минут). При ответе «сессия истекла» (`HTTP 403` или
 //! `code: 403`) сессия сбрасывается и запрос повторяется один раз (версия
 //! 0.65.1).
@@ -29,7 +30,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::google_free::BROWSER_USER_AGENT;
 use super::{
-    cancelled, lang_code, looks_like_html, net_err, short, Request, Translation, Translator,
+    browser_net_err, cancelled, lang_code, looks_like_html, short, Request, Translation, Translator,
 };
 
 /// Веб-эндпоинт перевода Яндекса (`tr.json`).
@@ -106,11 +107,11 @@ pub fn response_code(body: &str) -> Option<i64> {
 /// `HTTP 429` и любая HTML-страница (в том числе капча) заменяются коротким
 /// понятным сообщением. `403`/`401` после обновления сессии означает, что
 /// Яндекс отклонил запрос (капча/блокировка) — выводится [`CAPTCHA_MESSAGE`].
-pub fn http_error_message(status: reqwest::StatusCode, body: &str) -> String {
-    if status == reqwest::StatusCode::TOO_MANY_REQUESTS || looks_like_html(body) {
+pub fn http_error_message(status: wreq::StatusCode, body: &str) -> String {
+    if status == wreq::StatusCode::TOO_MANY_REQUESTS || looks_like_html(body) {
         YANDEX_RATE_LIMIT_MESSAGE.to_string()
-    } else if status == reqwest::StatusCode::FORBIDDEN
-        || status == reqwest::StatusCode::UNAUTHORIZED
+    } else if status == wreq::StatusCode::FORBIDDEN
+        || status == wreq::StatusCode::UNAUTHORIZED
     {
         CAPTCHA_MESSAGE.to_string()
     } else {
@@ -307,14 +308,15 @@ struct CachedSession {
     obtained: Instant,
 }
 
-/// Движок «Yandex (бесплатный)»: кэшированный HTTP-клиент + кэш веб-сессии.
+/// Движок «Yandex (бесплатный)»: кэшированный браузерный HTTP-клиент с
+/// TLS-отпечатком Chrome + кэш веб-сессии.
 pub struct YandexFreeTranslator {
-    client: reqwest::Client,
+    client: wreq::Client,
     session: Mutex<Option<CachedSession>>,
 }
 
 impl YandexFreeTranslator {
-    pub fn new(client: reqwest::Client) -> Self {
+    pub fn new(client: wreq::Client) -> Self {
         Self {
             client,
             session: Mutex::new(None),
@@ -350,22 +352,22 @@ impl YandexFreeTranslator {
         let response = self
             .client
             .get(SESSION_PAGE)
-            .header(reqwest::header::USER_AGENT, BROWSER_USER_AGENT)
+            .header(wreq::header::USER_AGENT, BROWSER_USER_AGENT)
             .header(
-                reqwest::header::ACCEPT,
+                wreq::header::ACCEPT,
                 "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             )
-            .header(reqwest::header::ACCEPT_LANGUAGE, BROWSER_ACCEPT_LANGUAGE)
+            .header(wreq::header::ACCEPT_LANGUAGE, BROWSER_ACCEPT_LANGUAGE)
             .send()
             .await
-            .map_err(net_err)?;
+            .map_err(browser_net_err)?;
         let status = response.status();
         if !status.is_success() {
             return Err(anyhow!("{}", http_error_message(status, "")));
         }
         // Итоговый URL после редиректов: `showcaptchafast` — страница проверки.
         let captcha_redirect = response.url().as_str().contains("showcaptcha");
-        let body = response.text().await.map_err(net_err)?;
+        let body = response.text().await.map_err(browser_net_err)?;
         // Сначала ищем реальный SID: если страница переводчика его отдала,
         // капча-маркеры в её скриптах не мешают переводу.
         if let Some(sid) = extract_sid(&body) {
@@ -399,22 +401,22 @@ impl YandexFreeTranslator {
             let response = self
                 .client
                 .post(ENDPOINT)
-                .header(reqwest::header::USER_AGENT, BROWSER_USER_AGENT)
-                .header(reqwest::header::ACCEPT, "*/*")
-                .header(reqwest::header::ACCEPT_LANGUAGE, BROWSER_ACCEPT_LANGUAGE)
+                .header(wreq::header::USER_AGENT, BROWSER_USER_AGENT)
+                .header(wreq::header::ACCEPT, "*/*")
+                .header(wreq::header::ACCEPT_LANGUAGE, BROWSER_ACCEPT_LANGUAGE)
                 // Браузерные заголовки веб-клиента Яндекс Переводчика
                 // (версия 0.65.1): без Origin/Referer `tr.json` отклоняет сессию.
-                .header(reqwest::header::ORIGIN, YANDEX_ORIGIN)
-                .header(reqwest::header::REFERER, YANDEX_ORIGIN)
+                .header(wreq::header::ORIGIN, YANDEX_ORIGIN)
+                .header(wreq::header::REFERER, YANDEX_ORIGIN)
                 .header("X-Requested-With", "XMLHttpRequest")
                 .query(&params)
                 .form(&[("text", req.text)])
                 .send()
                 .await
-                .map_err(net_err)?;
+                .map_err(browser_net_err)?;
 
             let status = response.status();
-            let body = response.text().await.map_err(net_err)?;
+            let body = response.text().await.map_err(browser_net_err)?;
             if status.is_success() {
                 match parse_response(&body) {
                     Ok(tr) => return Ok(tr),
@@ -434,7 +436,7 @@ impl YandexFreeTranslator {
             // HTML (капча) сюда не относится — он сразу даёт короткое сообщение.
             let expired = matches!(
                 status,
-                reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::UNAUTHORIZED
+                wreq::StatusCode::FORBIDDEN | wreq::StatusCode::UNAUTHORIZED
             ) && !looks_like_html(&body);
             if !refreshed && expired {
                 self.invalidate_sid();
@@ -558,12 +560,12 @@ mod tests {
         assert!(msg.contains("429"));
         assert!(super::super::is_rate_limit(&msg));
 
-        let msg = http_error_message(reqwest::StatusCode::TOO_MANY_REQUESTS, HTML_BODY);
+        let msg = http_error_message(wreq::StatusCode::TOO_MANY_REQUESTS, HTML_BODY);
         assert_eq!(msg, YANDEX_RATE_LIMIT_MESSAGE);
         assert!(!msg.contains("<html"));
 
         // HTML с другим статусом тоже очищается.
-        let msg = http_error_message(reqwest::StatusCode::BAD_GATEWAY, HTML_BODY);
+        let msg = http_error_message(wreq::StatusCode::BAD_GATEWAY, HTML_BODY);
         assert_eq!(msg, YANDEX_RATE_LIMIT_MESSAGE);
         let msg = unexpected_response_message(HTML_BODY);
         assert_eq!(msg, YANDEX_RATE_LIMIT_MESSAGE);
@@ -582,14 +584,14 @@ mod tests {
             CAPTCHA_MESSAGE
         );
         assert_eq!(
-            http_error_message(reqwest::StatusCode::UNAUTHORIZED, ""),
+            http_error_message(wreq::StatusCode::UNAUTHORIZED, ""),
             CAPTCHA_MESSAGE
         );
         assert_eq!(response_code(r#"{"code":403}"#), Some(403));
         assert!(!CAPTCHA_MESSAGE.is_empty());
         assert!(!CAPTCHA_MESSAGE.contains('<'));
 
-        let msg = http_error_message(reqwest::StatusCode::BAD_REQUEST, "bad input");
+        let msg = http_error_message(wreq::StatusCode::BAD_REQUEST, "bad input");
         assert_eq!(msg, "HTTP 400 Bad Request: bad input");
     }
 

@@ -1,4 +1,4 @@
-# MST_0.7.1 (Mishenkin Screen Translator)
+# MST_0.7.2 (Mishenkin Screen Translator)
 
 **MST — Mishenkin Screen Translator** — лёгкий экранный переводчик на Rust для
 Linux (Wayland / X11) в стиле Windows 2000: захват области экрана, локальный
@@ -7,34 +7,37 @@ OCR (PP-OCR) и перевод через Google, Yandex, Lingva Translate, MyMe
 прозрачном оверлее поверх оригинала или в отдельном окне ручного перевода.
 
 Бесплатные движки без API-ключей и капчи: **Google (бесплатный)**,
-**Yandex (бесплатный)**, **Lingva Translate** и **MyMemory**. Приложение
-использует ровно выбранный провайдер — без скрытого авто-переключения на
-другой сервис.
+**Yandex (бесплатный)**, **Lingva Translate** и **MyMemory**. Google и Yandex
+работают через HTTP-клиент с имитацией **TLS/HTTP2-отпечатка браузера Chrome**
+(крейты `wreq` + `wreq-util`, профиль Chrome 136), поэтому запросы выглядят для
+сервера как обычный настольный браузер. Приложение использует ровно выбранный
+провайдер — без скрытого авто-переключения на другой сервис.
 
 ## Системные зависимости (Ubuntu 26.04 / Debian)
 
 ```bash
-sudo apt install -y build-essential pkg-config libgstreamer1.0-dev \
-  libgstreamer-plugins-base1.0-dev gstreamer1.0-plugins-base \
-  gstreamer1.0-plugins-good gstreamer1.0-tools gstreamer1.0-pipewire \
-  libdbus-1-dev libssl-dev rustc cargo xdg-desktop-portal \
-  xdg-desktop-portal-gnome gnome-keyring
+sudo apt install -y build-essential pkg-config cmake clang libclang-dev \
+  libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+  gstreamer1.0-plugins-base gstreamer1.0-plugins-good \
+  gstreamer1.0-tools gstreamer1.0-pipewire libdbus-1-dev libssl-dev \
+  rustc cargo xdg-desktop-portal xdg-desktop-portal-gnome gnome-keyring
 ```
 
-Нужен `rustc`/`cargo` **1.92+** (проверено на 1.93.1).
+`cmake` и `clang`/`libclang-dev` нужны для сборки BoringSSL (TLS-эмуляция
+Chrome). Нужен `rustc`/`cargo` **1.92+** (проверено на 1.93.1).
 
 ## Сборка и запуск
 
 ```bash
 cargo build --release
-cp -f target/release/MST MST_0.7.1
+cp -f target/release/MST MST_0.7.2
 
 # значок файла бинарника (необязательно, нужен gio):
-gio set "$(pwd)/MST_0.7.1" metadata::custom-icon "file://$(pwd)/assets/icon.png"
+gio set "$(pwd)/MST_0.7.2" metadata::custom-icon "file://$(pwd)/assets/icon.png"
 
-./MST_0.7.1
+./MST_0.7.2
 # точный оверлей на Wayland — через XWayland:
-WINIT_UNIX_BACKEND=x11 ./MST_0.7.1
+WINIT_UNIX_BACKEND=x11 ./MST_0.7.2
 ```
 
 При каждом запуске актуальный фирменный значок MST перезаписывается в
@@ -46,13 +49,13 @@ Nearest Neighbor, без размытия) вместе с минимальны�
 ### Основные CLI-флаги
 
 ```bash
-./MST_0.7.1 --toggle            # показать/скрыть окно (по умолчанию)
-./MST_0.7.1 --select-area       # выбрать область экрана
-./MST_0.7.1 --translate-now     # захват → OCR → перевод
-./MST_0.7.1 --overlay           # включить/выключить оверлей
-./MST_0.7.1 --pause             # пауза / старт
-./MST_0.7.1 --quit              # выход
-./MST_0.7.1 --install-autostart # автозапуск ~/.config/autostart/mst.desktop
+./MST_0.7.2 --toggle            # показать/скрыть окно (по умолчанию)
+./MST_0.7.2 --select-area       # выбрать область экрана
+./MST_0.7.2 --translate-now     # захват → OCR → перевод
+./MST_0.7.2 --overlay           # включить/выключить оверлей
+./MST_0.7.2 --pause             # пауза / старт
+./MST_0.7.2 --quit              # выход
+./MST_0.7.2 --install-autostart # автозапуск ~/.config/autostart/mst.desktop
 ```
 
 ## Первый запуск

@@ -7,7 +7,7 @@ use anyhow::{anyhow, Result};
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    RATE_LIMIT_MESSAGE, cancelled, lang_code, looks_like_html, net_err, short, Request,
+    RATE_LIMIT_MESSAGE, browser_net_err, cancelled, lang_code, looks_like_html, short, Request,
     Translation, Translator,
 };
 
@@ -27,7 +27,7 @@ pub const BROWSER_USER_AGENT: &str =
 /// `HTTP 429 Too Many Requests` и любой HTML-ответ сервера заменяются коротким
 /// понятным сообщением [`RATE_LIMIT_MESSAGE`]: сырой HTML (`<!DOCTYPE …`,
 /// `<html …`) в интерфейс и логи больше не попадает (версия 0.63.1).
-pub fn http_error_message(status: reqwest::StatusCode, body: &str) -> String {
+pub fn http_error_message(status: wreq::StatusCode, body: &str) -> String {
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS || looks_like_html(body) {
         RATE_LIMIT_MESSAGE.to_string()
     } else {
@@ -45,11 +45,12 @@ pub fn unexpected_response_message(body: &str) -> String {
 }
 
 pub struct GoogleFree {
-    client: reqwest::Client,
+    /// Кэшированный клиент с TLS/HTTP2-отпечатком браузера Chrome (wreq).
+    client: wreq::Client,
 }
 
 impl GoogleFree {
-    pub fn new(client: reqwest::Client) -> Self {
+    pub fn new(client: wreq::Client) -> Self {
         Self { client }
     }
 
@@ -62,17 +63,17 @@ impl GoogleFree {
             .client
             .post(ENDPOINT)
             // Браузерный User-Agent и `client=gtx`, как у обычного веб-клиента
-            // Google Translate: меньше шансов получить HTTP 429 (версия 0.64).
-            .header(reqwest::header::USER_AGENT, BROWSER_USER_AGENT)
-            .header(reqwest::header::ACCEPT, "*/*")
+            // Google Translate: меньше шансов получить HTTP 429.
+            .header(wreq::header::USER_AGENT, BROWSER_USER_AGENT)
+            .header(wreq::header::ACCEPT, "*/*")
             .query(&[("client", "gtx"), ("sl", sl), ("tl", tl), ("dt", "t")])
             .form(&[("q", req.text)])
             .send()
             .await
-            .map_err(net_err)?;
+            .map_err(browser_net_err)?;
 
         let status = response.status();
-        let body = response.text().await.map_err(net_err)?;
+        let body = response.text().await.map_err(browser_net_err)?;
         if !status.is_success() {
             return Err(anyhow!("{}", http_error_message(status, &body)));
         }

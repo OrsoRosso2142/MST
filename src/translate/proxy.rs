@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use wreq_util::{Emulation, EmulationOption};
 
 use super::EngineKind;
 use crate::config::ProxyConfig;
@@ -122,6 +123,67 @@ pub fn build_client(
     builder.build().context("build http client")
 }
 
+/// Профиль браузера для эмуляции TLS/JA3/JA4 и HTTP/2 (версия 0.7.2).
+///
+/// `Chrome136` из `wreq-util`: TLS-шифры, ALPN, кривые, порядок расширений и
+/// HTTP/2 SETTINGS/приоритеты совпадают с актуальным настольным Chrome.
+pub const BROWSER_EMULATION: &str = "Chrome136";
+
+/// Нужен ли прокси браузерному клиенту.
+///
+/// Один браузерный клиент обслуживает оба бесплатных веб-движка
+/// (`google_free`, `yandex_free`), поэтому прокси применяется, если в списке
+/// движков прокси выбран хотя бы один из них.
+fn browser_proxy_enabled(cfg: &ProxyConfig) -> bool {
+    cfg.enabled
+        && cfg
+            .engines
+            .iter()
+            .any(|engine| engine == "google_free" || engine == "yandex_free")
+}
+
+/// `wreq::Proxy` из настроек; в тексте ошибки — только маскированный адрес.
+fn browser_proxy_from(cfg: &ProxyConfig, password: &str) -> Result<wreq::Proxy> {
+    let url = build_socks_url(cfg, password)?;
+    let masked = mask_credentials(&url);
+    wreq::Proxy::all(url.as_str()).map_err(|e| {
+        anyhow::anyhow!(
+            "некорректный адрес прокси {masked}: {}",
+            sanitize(&e.to_string(), password)
+        )
+    })
+}
+
+/// HTTP-клиент с TLS/HTTP2-отпечатком браузера Chrome для бесплатных движков.
+///
+/// Использует `wreq` + `wreq-util` (`Emulation::Chrome136`): TLS-шифры, ALPN,
+/// JA3/JA4 и порядок HTTP/2-фреймов такие же, как у настольного Chrome, поэтому
+/// Google и Яндекс не принимают запрос за автоматический. Включены хранилище
+/// cookies (нужно для `yandexuid`/`yuidss`), gzip/brotli, редиректы (как у
+/// браузера) и SOCKS5-прокси. Пароль прокси в ошибках маскируется.
+pub fn build_browser_client(
+    cfg: &ProxyConfig,
+    password: Option<&str>,
+) -> Result<wreq::Client> {
+    let password = password.unwrap_or("");
+    let profile = EmulationOption::builder()
+        .emulation(Emulation::Chrome136)
+        .build();
+    let mut builder = wreq::Client::builder()
+        .emulation(profile)
+        .cookie_store(true)
+        // В отличие от reqwest, wreq по умолчанию не следует редиректам;
+        // браузер их выполняет (в том числе yandex.ru → переводчик).
+        .redirect(wreq::redirect::Policy::limited(10))
+        .timeout(Duration::from_secs(10));
+    if browser_proxy_enabled(cfg) {
+        builder = builder.proxy(browser_proxy_from(cfg, password)?);
+    }
+    builder
+        .build()
+        .context("build browser http client (Chrome emulation)")
+}
+
 /// Build a client that always uses the proxy (for "Проверить прокси").
 pub fn build_proxy_client(proxy: &ProxyConfig, password: &str) -> Result<reqwest::Client> {
     reqwest::Client::builder()
@@ -198,6 +260,43 @@ mod tests {
         assert!(build_client(&c, "p@ss:w/rd#1%", EngineKind::GoogleFree).is_ok());
         // Engine not in the list -> direct, also builds.
         assert!(build_client(&c, "p@ss:w/rd#1%", EngineKind::OpenRouter).is_ok());
+    }
+
+    /// Клиент с TLS-эмуляцией Chrome создаётся и маскирует пароль прокси в
+    /// ошибках (версия 0.7.2).
+    #[test]
+    fn browser_client_uses_chrome_emulation_and_masks_proxy_password() {
+        assert_eq!(BROWSER_EMULATION, "Chrome136");
+
+        // Без прокси клиент создаётся.
+        let mut c = ProxyConfig::default();
+        assert!(build_browser_client(&c, None).is_ok());
+        assert!(build_browser_client(&c, Some("p@ss:w/rd#1%")).is_ok());
+
+        // Прокси включён, но бесплатные движки в списке нет — прямой клиент.
+        c.enabled = true;
+        c.host = "127.0.0.1".to_string();
+        c.engines = vec!["openrouter".to_string()];
+        assert!(build_browser_client(&c, Some("p@ss:w/rd#1%")).is_ok());
+
+        // Некорректный адрес прокси для бесплатного движка: ошибка без пароля.
+        c.host = "bad host".to_string();
+        c.engines = vec!["google_free".to_string()];
+        let err = format!(
+            "{:#}",
+            build_browser_client(&c, Some("p@ss:w/rd#1%")).expect_err("некорректный прокси")
+        );
+        assert!(!err.contains("p@ss:w/rd#1%"), "пароль утёк в ошибку: {err}");
+        assert!(!err.contains("p%40ss"), "пароль утёк в ошибку: {err}");
+        assert!(err.contains("прокси") || err.contains("***"), "ошибка: {err}");
+
+        // Пустой хост — понятная ошибка, тоже без пароля.
+        c.host.clear();
+        let err = format!(
+            "{:#}",
+            build_browser_client(&c, Some("p@ss:w/rd#1%")).expect_err("нет хоста")
+        );
+        assert!(!err.contains("p@ss:w/rd#1%"), "пароль утёк в ошибку: {err}");
     }
 
     #[test]

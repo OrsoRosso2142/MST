@@ -71,31 +71,37 @@ impl ApiKeys {
     }
 }
 
-/// One HTTP client + one engine, reused for the whole worker session.
+/// One HTTP client pair + one engine, reused for the whole worker session.
 ///
-/// The client is built together with the session key and the engine is created
-/// lazily (exactly once) on top of that client, so the TLS session cache and the
-/// connection pool survive between jobs. Everything is thrown away when the
-/// settings key changes (engine, model/folder, API keys, proxy, proxy password).
+/// `client` — обычный `reqwest` для официальных REST API и загрузки моделей;
+/// `browser` — `wreq` с TLS/HTTP2-отпечатком Chrome для бесплатных веб-движков
+/// (версия 0.7.2). The engine is created lazily (exactly once) on top of these
+/// clients, so the TLS session cache and the connection pool survive between
+/// jobs. Everything is thrown away when the settings key changes (engine,
+/// model/folder, API keys, proxy, proxy password).
 struct Session {
     key: String,
     client: reqwest::Client,
+    browser: wreq::Client,
     engine: OnceLock<Arc<dyn Translator>>,
 }
 
 impl Session {
-    fn new(key: String, client: reqwest::Client) -> Self {
+    fn new(key: String, client: reqwest::Client, browser: wreq::Client) -> Self {
         Self {
             key,
             client,
+            browser,
             engine: OnceLock::new(),
         }
     }
 
-    /// The engine bound to the cached client (built at most once).
+    /// The engine bound to the cached clients (built at most once).
     fn engine(&self, cfg: &TranslateConfig, secrets: &Secrets) -> Arc<dyn Translator> {
         self.engine
-            .get_or_init(|| build_engine(cfg, secrets, self.client.clone()))
+            .get_or_init(|| {
+                build_engine(cfg, secrets, self.client.clone(), self.browser.clone())
+            })
             .clone()
     }
 }
@@ -139,8 +145,15 @@ fn ensure_session(
     let reusable = matches!(slot.as_ref(), Some(session) if session.key == key);
     if !reusable {
         let client = proxy::build_client(proxy, password, EngineKind::parse(&cfg.engine))?;
-        tracing::info!(engine = %cfg.engine, "translation session created");
-        *slot = Some(Session::new(key, client));
+        // Кэшированный клиент с TLS/HTTP2-отпечатком Chrome: нужен бесплатным
+        // Google/Yandex, остальные движки его просто не используют.
+        let browser = proxy::build_browser_client(proxy, Some(password))?;
+        tracing::info!(
+            engine = %cfg.engine,
+            emulation = proxy::BROWSER_EMULATION,
+            "translation session created"
+        );
+        *slot = Some(Session::new(key, client, browser));
     }
     Ok(slot.as_ref().expect("session").engine(cfg, secrets))
 }
