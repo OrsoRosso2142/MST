@@ -161,6 +161,12 @@ pub struct ModelPaths {
     pub det: PathBuf,
     pub rec: PathBuf,
     pub dict: PathBuf,
+    /// Причина отката на встроенную модель (`rec.onnx` + `dict.txt`).
+    ///
+    /// `Some(..)` — языковая пара (cyrillic / latin / japan) недоступна, и
+    /// используется встроенный PP-OCRv4; `None` — выбранный распознаватель
+    /// загружен (или это локальный профиль, где откат не применяется).
+    pub fallback_reason: Option<String>,
 }
 
 /// `~/.local/share/screen-translator/models/`.
@@ -237,6 +243,7 @@ pub fn profile_paths(profile: &str) -> ModelPaths {
         det: dir.join("det.onnx"),
         rec: dir.join("rec.onnx"),
         dict: dir.join("dict.txt"),
+        fallback_reason: None,
     }
 }
 
@@ -278,29 +285,76 @@ pub fn ensure_models_profile(
     };
     // Языковой распознаватель кладётся рядом, чтобы не затирать встроенный;
     // при выбранном языке используется всегда, а не «если найдётся».
-    let lang_paths = language_rec_paths(&dir, true, paths, lang);
-    download_if_missing(
+    let lang_paths = language_rec_paths(&dir, true, paths.clone(), lang);
+    let lang_ready = download_if_missing(
         &client,
         &lang_paths.rec,
         rec.rec_url,
         rec.rec_sha256,
         MODEL_MIN_BYTES,
-    )?;
-    download_if_missing(
-        &client,
-        &lang_paths.dict,
-        rec.dict_url,
-        rec.dict_sha256,
-        DICT_MIN_BYTES,
-    )?;
-    tracing::info!(
-        lang,
-        recognizer = rec.id,
-        rec = ?lang_paths.rec,
-        dict = ?lang_paths.dict,
-        "языковая модель OCR"
-    );
-    Ok(lang_paths)
+    )
+    .and_then(|()| {
+        download_if_missing(
+            &client,
+            &lang_paths.dict,
+            rec.dict_url,
+            rec.dict_sha256,
+            DICT_MIN_BYTES,
+        )
+    })
+    .map_err(|e| format!("{e:#}"));
+    match choose_recognizer(lang_ready) {
+        RecChoice::Language => {
+            tracing::info!(
+                lang,
+                recognizer = rec.id,
+                rec = ?lang_paths.rec,
+                dict = ?lang_paths.dict,
+                "языковая модель OCR"
+            );
+            Ok(lang_paths)
+        }
+        RecChoice::Builtin(reason) => {
+            // Языковая модель недоступна (нет сети, битая контрольная сумма):
+            // не срываем OCR, а один раз предупреждаем и используем встроенную
+            // пару. Недокачанные `.part` удаляем, чтобы следующий запуск (или
+            // кнопка «Повторить») начал загрузку заново.
+            tracing::warn!(
+                lang,
+                recognizer = rec.id,
+                reason = %reason,
+                "языковая модель OCR недоступна — используется встроенная (латиница и китайский)"
+            );
+            for path in [&lang_paths.rec, &lang_paths.dict] {
+                let _ = fs::remove_file(path.with_extension("part"));
+            }
+            download_if_missing(&client, &paths.rec, REC_URL, REC_SHA256, MODEL_MIN_BYTES)?;
+            download_if_missing(&client, &paths.dict, DICT_URL, DICT_SHA256, DICT_MIN_BYTES)?;
+            Ok(ModelPaths {
+                fallback_reason: Some(reason),
+                ..paths
+            })
+        }
+    }
+}
+
+/// Итог подготовки языкового распознавателя.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RecChoice {
+    /// Языковая пара (`rec` + `dict`) уже на диске или скачана — используется она.
+    Language,
+    /// Языковая пара недоступна — используется встроенная модель; причина отката.
+    Builtin(String),
+}
+
+/// Решение «языковая пара или откат на встроенную модель» по итогу загрузки.
+///
+/// Чистая функция без сети: оба исхода проверяются юнит-тестами.
+fn choose_recognizer(lang_ready: Result<(), String>) -> RecChoice {
+    match lang_ready {
+        Ok(()) => RecChoice::Language,
+        Err(reason) => RecChoice::Builtin(reason),
+    }
 }
 
 /// Минимальный размер «уже скачанной» модели (ONNX-файлы — мегабайты).
@@ -490,6 +544,7 @@ mod tests {
             det: dir.join("det.onnx"),
             rec: dir.join("rec.onnx"),
             dict: dir.join("dict.txt"),
+            fallback_reason: None,
         };
 
         let ru = language_rec_paths(dir, true, builtin.clone(), "ru");
@@ -507,6 +562,7 @@ mod tests {
             det: dir.join("custom/det.onnx"),
             rec: dir.join("custom/rec.onnx"),
             dict: dir.join("custom/dict.txt"),
+            fallback_reason: None,
         };
         let kept = language_rec_paths(dir, false, custom.clone(), "ru");
         assert_eq!(kept.rec, custom.rec);
@@ -530,6 +586,39 @@ mod tests {
         assert!(has(|c| c == 'Ё'), "нет Ё");
         assert!(has(|c| c == 'ё'), "нет ё");
         assert!(dict.last().is_some_and(|s| s == " "), "нет класса пробела");
+    }
+
+    /// Скачанный кириллический словарь (если он есть на диске) содержит и
+    /// латиницу `A`–`Z` / `a`–`z`: кириллическая модель иногда выдаёт латинские
+    /// «двойники» букв, и они должны декодироваться, а не теряться.
+    #[test]
+    fn downloaded_cyrillic_dict_contains_latin_letters() {
+        let path = models_dir().join("dict_cyrillic.txt");
+        let Ok(content) = fs::read_to_string(&path) else {
+            // Модели ещё не скачаны на этой машине — проверять нечего.
+            return;
+        };
+        let dict = crate::ocr::rec::parse_dict(&content);
+        let has = |pred: fn(char) -> bool| dict.iter().any(|s| s.chars().any(pred));
+        assert!(
+            has(|c: char| c.is_ascii_uppercase()),
+            "нет заглавных A–Z"
+        );
+        assert!(
+            has(|c: char| c.is_ascii_lowercase()),
+            "нет строчных a–z"
+        );
+    }
+
+    /// Решение «языковая пара или откат на встроенную модель»: успешная
+    /// загрузка оставляет языковую пару, ошибка включает откат с причиной.
+    #[test]
+    fn language_model_failure_switches_to_the_builtin_recognizer() {
+        assert_eq!(choose_recognizer(Ok(())), RecChoice::Language);
+        assert_eq!(
+            choose_recognizer(Err("нет сети".to_string())),
+            RecChoice::Builtin("нет сети".to_string())
+        );
     }
 
     /// Словарь кириллицы (~410 байт) не должен считаться «битым» файлом:

@@ -231,11 +231,21 @@ async fn translate_job(ctx: Ctx, payload: Payload, token: CancellationToken, tas
         ctx.shared.set_translation_status("строка в игнор-листе");
         return;
     }
+    // Язык оригинала совпадает с языком перевода: движку нечего переводить,
+    // в кэш ничего не пишем (иначе «ru → ru» навсегда занял бы ключ).
+    if crate::config::same_language(&source_lang, &cfg.target_lang) {
+        ctx.shared
+            .set_translation_status("язык оригинала совпадает с языком перевода");
+        return;
+    }
 
     let password = ctx.secrets.get("proxy_password").unwrap_or_default();
     let keys = ApiKeys::resolve(&cfg, &ctx.secrets);
     let engine = {
-        let mut slot = ctx.session.lock().expect("session");
+        let mut slot = ctx
+            .session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match ensure_session(
             &mut slot,
             &cfg,
@@ -260,7 +270,12 @@ async fn translate_job(ctx: Ctx, payload: Payload, token: CancellationToken, tas
         &text,
     );
 
-    if let Some(hit) = ctx.cache.lock().expect("cache").get(&key) {
+    if let Some(hit) = ctx
+        .cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&key)
+    {
         ctx.shared
             .set_translation_result(hit.clone(), engine.name().to_string(), true);
         ctx.shared
@@ -285,7 +300,7 @@ async fn translate_job(ctx: Ctx, payload: Payload, token: CancellationToken, tas
                 let final_text = glossary::apply(&tr.text, &cfg.glossary);
                 ctx.cache
                     .lock()
-                    .expect("cache")
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .put(key, final_text.clone());
                 ctx.shared.set_translation_result(
                     final_text.clone(),
@@ -382,7 +397,11 @@ async fn translate_blocks(ctx: &BlockCtx<'_>, blocks: &[OverlayItem], token: &Ca
             ctx.glossary_hash,
             src,
         );
-        let translated = ctx.cache.lock().expect("cache").get(&key);
+        let translated = ctx
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key);
         items.push(Block {
             rect: block.rect,
             source: block.source.clone(),
@@ -486,7 +505,7 @@ fn store_block(ctx: &BlockCtx<'_>, block: &mut Block, translated: String) {
     let final_text = glossary::apply(&translated, &ctx.cfg.glossary);
     ctx.cache
         .lock()
-        .expect("cache")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .put(block.key.clone(), final_text.clone());
     block.translated = Some(final_text);
 }
@@ -511,26 +530,37 @@ fn separated_list(blocks: &[&Block]) -> String {
 }
 
 /// Split a numbered-list reply back into `expected` translations.
+///
+/// Маркером нового элемента считается только номер, строго равный следующему
+/// ожидаемому по порядку (`1`, затем `2`, …). Любая другая строка с числом —
+/// повтор номера, номер из текста, пункт вне порядка — продолжение текущего
+/// элемента, поэтому подписи блоков никогда не «съезжают». Если найдены не все
+/// элементы или хотя бы один пуст, возвращается `None` (вызывающий переводит
+/// блоки по одному).
 fn parse_numbered(reply: &str, expected: usize) -> Option<Vec<String>> {
+    if expected == 0 {
+        return None;
+    }
     let mut out: Vec<String> = vec![String::new(); expected];
-    let mut seen = vec![false; expected];
+    let mut next = 1usize;
     let mut current: Option<usize> = None;
     for line in reply.lines() {
         let trimmed = line.trim();
         if let Some((number, rest)) = split_number(trimmed)
-            && (1..=expected).contains(&number)
+            && number == next
+            && next <= expected
         {
             let idx = number - 1;
             push_piece(&mut out[idx], rest);
-            seen[idx] = true;
             current = Some(idx);
+            next += 1;
             continue;
         }
         if let Some(idx) = current {
             push_piece(&mut out[idx], trimmed);
         }
     }
-    if seen.iter().all(|s| *s) && out.iter().all(|text| !text.is_empty()) {
+    if next > expected && out.iter().all(|text| !text.is_empty()) {
         Some(out)
     } else {
         None
@@ -583,7 +613,10 @@ async fn check_job(ctx: Ctx, token: CancellationToken, task: u64) {
     let password = ctx.secrets.get("proxy_password").unwrap_or_default();
     let keys = ApiKeys::resolve(&cfg, &ctx.secrets);
     let engine = {
-        let mut slot = ctx.session.lock().expect("session");
+        let mut slot = ctx
+            .session
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         match ensure_session(
             &mut slot,
             &cfg,
@@ -1077,6 +1110,129 @@ mod tests {
         let parts = parse_separated(&reply, 3).expect("ответ должен разобраться");
         assert_eq!(parts, ["один", "два", "три"]);
         assert!(parse_separated("один", 2).is_none());
+    }
+
+    /// Несовпадение числа разделителей (или пустая часть) — сигнал переводить
+    /// блоки по одному.
+    #[test]
+    fn separated_reply_with_a_wrong_part_count_is_rejected() {
+        let reply = format!("один{BLOCK_SEPARATOR}два{BLOCK_SEPARATOR}три");
+        assert!(parse_separated(&reply, 2).is_none(), "лишняя часть принята");
+        assert!(parse_separated(&reply, 4).is_none(), "недостача принята");
+        let empty_part = format!("один{BLOCK_SEPARATOR}   ");
+        assert!(parse_separated(&empty_part, 2).is_none(), "пустая часть принята");
+    }
+
+    /// Корректный список из трёх пунктов разбирается целиком.
+    #[test]
+    fn numbered_reply_with_three_items_is_parsed() {
+        let parts = parse_numbered("1. один\n2. два\n3. три", 3).expect("ответ должен разобраться");
+        assert_eq!(parts, ["один", "два", "три"]);
+    }
+
+    /// Многострочный пункт склеивается, а не превращается в новый элемент.
+    #[test]
+    fn numbered_reply_keeps_a_multiline_item() {
+        let reply = "1. первая строка\nвторая строка\n2. второй пункт";
+        let parts = parse_numbered(reply, 2).expect("ответ должен разобраться");
+        assert_eq!(parts, ["первая строка вторая строка", "второй пункт"]);
+    }
+
+    /// Строка «2. текст» внутри первого элемента — продолжение, а не маркер:
+    /// второго пункта не ожидается, поэтому нумерация не «съезжает».
+    #[test]
+    fn numbered_line_inside_an_item_is_a_continuation() {
+        let parts = parse_numbered("1. Первый\n2. текст внутри первого", 1)
+            .expect("ответ должен разобраться");
+        assert_eq!(parts, ["Первый 2. текст внутри первого"]);
+    }
+
+    /// Номер вне порядка (пропуск, повтор) не становится маркером; неполный
+    /// список отвергается целиком.
+    #[test]
+    fn out_of_order_number_is_not_a_marker() {
+        // «3.» раньше «2.» — продолжение первого элемента, пункт 2 потерян.
+        assert!(parse_numbered("1. один\n3. три\n2. два", 3).is_none());
+        // Повтор номера — продолжение второго элемента.
+        let parts = parse_numbered("1. один\n2. два\n2. ещё\n3. три", 3)
+            .expect("ответ должен разобраться");
+        assert_eq!(parts, ["один", "два 2. ещё", "три"]);
+    }
+
+    /// Неразборчивый пакетный ответ LLM → откат на поштучный перевод каждого
+    /// блока (с повторами), а не потеря перевода.
+    #[tokio::test]
+    async fn unparsable_numbered_reply_falls_back_to_single_blocks() {
+        let shared = Shared::new();
+        shared.set_overlay_enabled(true);
+        let lru = Arc::new(Mutex::new(LruCache::new(8)));
+        let engine = Fake::new(0);
+        let cfg = TranslateConfig::default();
+        let hash = cache::glossary_hash(&cfg.glossary);
+        let ctx = BlockCtx {
+            shared: &shared,
+            cache: &lru,
+            engine: &engine,
+            cfg: &cfg,
+            source_lang: "en",
+            glossary_hash: &hash,
+            numbered: true,
+        };
+        let token = CancellationToken::new();
+        let blocks = vec![overlay_block("hello", 0), overlay_block("world", 40)];
+        translate_blocks(&ctx, &blocks, &token).await;
+
+        // Один пакетный запрос («[1. hello / 2. world]» не разбирается) + два
+        // поштучных.
+        assert_eq!(engine.calls(), 3, "нет отката на поштучный перевод");
+        let items = shared.lock().overlay_items.clone();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].text, "[hello]");
+        assert_eq!(items[1].text, "[world]");
+    }
+
+    /// `ru → ru`: движок не вызывается, в кэш и историю ничего не пишется, а
+    /// статус — информационный, не ошибка.
+    #[tokio::test]
+    async fn translate_job_skips_identical_source_and_target() {
+        use crate::config::Config;
+
+        let mut cfg = Config::default();
+        cfg.translate.source_lang = "ru".to_string();
+        cfg.translate.target_lang = "ru".to_string();
+        let shared = Shared::new();
+        let lru = Arc::new(Mutex::new(LruCache::new(8)));
+        let ctx = Ctx {
+            shared: shared.clone(),
+            store: Arc::new(Store::ephemeral(cfg)),
+            cache: lru.clone(),
+            secrets: Arc::new(Secrets::empty()),
+            session: Arc::new(Mutex::new(None)),
+        };
+        let payload = Payload {
+            text: "Привет, мир".to_string(),
+            blocks: vec![overlay_block("Привет", 0)],
+        };
+        translate_job(ctx, payload, CancellationToken::new(), 1).await;
+
+        let state = shared.lock();
+        assert_eq!(
+            state.translation_status,
+            "язык оригинала совпадает с языком перевода"
+        );
+        assert!(state.translation.is_none(), "движок всё-таки вызван");
+        assert!(state.translation_error.is_none(), "статус выставлен как ошибка");
+        assert!(state.history.is_empty());
+        assert!(state.overlay_items.is_empty());
+        drop(state);
+        // Ни пакетный, ни основной перевод в кэш не попали.
+        assert_eq!(
+            lru.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            0,
+            "в кэш записан перевод «ru → ru»"
+        );
     }
 }
 

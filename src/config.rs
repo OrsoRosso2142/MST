@@ -245,14 +245,35 @@ pub const TRANSLATE_LANGS: [(&str, &str); 8] = [
 
 /// Язык оригинала для движка перевода.
 ///
-/// Если в переводе выбран «Авто», используется язык OCR (когда он задан
-/// явно) — распознавание и перевод остаются согласованными.
+/// Возвращается ровно `translate.source_lang`, без подстановки языка OCR:
+/// значение `auto` остаётся `auto`, и язык определяет сам движок перевода.
+/// `ocr.lang` влияет только на выбор модели распознавания
+/// ([`crate::ocr::models::lang_rec`]) — иначе английский текст на экране при
+/// `ocr.lang = "ru"` уходил бы в движок как `ru → ru` и оставался без перевода.
 pub fn effective_source(cfg: &Config) -> &str {
-    if cfg.translate.source_lang == "auto" && cfg.ocr.lang != "auto" {
-        &cfg.ocr.lang
-    } else {
-        &cfg.translate.source_lang
+    &cfg.translate.source_lang
+}
+
+/// Совпадают ли два кода языка.
+///
+/// Регистр, окружающие пробелы и региональный суффикс после первого `-`/`_`
+/// не учитываются: `ru`/`RU`/`ru-RU`/`ru_RU` — один и тот же язык, а `zh-CN`
+/// совпадает с `zh`. Значение `auto` не равно никакому языку (в том числе
+/// самому себе): при автоопределении решение оставляет движку перевода.
+pub fn same_language(a: &str, b: &str) -> bool {
+    /// Код без региона: `" zh-CN "` → `"zh"`.
+    fn base(code: &str) -> &str {
+        let code = code.trim();
+        let end = code.find(['-', '_']).unwrap_or(code.len());
+        code[..end].trim()
     }
+
+    let (a, b) = (base(a), base(b));
+    !a.is_empty()
+        && !b.is_empty()
+        && !a.eq_ignore_ascii_case("auto")
+        && !b.eq_ignore_ascii_case("auto")
+        && a.eq_ignore_ascii_case(b)
 }
 
 /// Serialized application configuration.
@@ -307,8 +328,9 @@ pub fn migrate(cfg: &mut Config) -> bool {
     }
     if matches!(cfg.ocr.lang.as_str(), "auto" | "en") {
         cfg.ocr.lang = "ru".to_string();
-        // Язык перевода «Авто» следует за языком OCR: иначе движку сообщался
-        // бы английский источник для русского текста.
+        // Явный «en» был привязан к старой латинской модели. Теперь «Авто»
+        // передаётся движку как auto, и язык определяет он сам, поэтому старый
+        // источник сбрасывается в «auto».
         if cfg.translate.source_lang == "en" {
             cfg.translate.source_lang = "auto".to_string();
         }
@@ -343,12 +365,18 @@ impl Store {
 
     /// Return a copy of the current configuration.
     pub fn snapshot(&self) -> Config {
-        self.inner.lock().expect("config mutex poisoned").clone()
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Mutate the configuration and persist it atomically.
     pub fn update(&self, f: impl FnOnce(&mut Config)) -> Result<()> {
-        let mut guard = self.inner.lock().expect("config mutex poisoned");
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         f(&mut guard);
         let data = serde_json::to_string_pretty(&*guard)?;
         if let Some(dir) = self.path.parent() {
@@ -367,6 +395,18 @@ impl Store {
     /// The absolute path of the config file (for logging / UI).
     pub fn path(&self) -> &std::path::Path {
         &self.path
+    }
+
+    /// Store с заданным конфигом и временным путём (только для тестов).
+    ///
+    /// Позволяет проверять воркеры на подготовленной конфигурации, не читая и
+    /// не перезаписывая настоящий `~/.config/screen-translator/config.json`.
+    #[cfg(test)]
+    pub fn ephemeral(config: Config) -> Self {
+        Self {
+            path: std::env::temp_dir().join(format!("mst-config-test-{}.json", std::process::id())),
+            inner: Mutex::new(config),
+        }
     }
 }
 
@@ -615,19 +655,41 @@ mod tests {
         assert_eq!(TranslationMode::parse("hotkey"), TranslationMode::Hotkey);
     }
 
+    /// «Авто» в переводе остаётся «авто» при любом языке OCR: язык определяет
+    /// сам движок, иначе `ru → ru` не переводил бы английский текст.
     #[test]
-    fn effective_source_uses_ocr_language_only_for_auto() {
+    fn effective_source_keeps_auto_regardless_of_ocr_language() {
         let mut cfg = Config::default();
         cfg.translate.source_lang = "auto".to_string();
         cfg.ocr.lang = "ja".to_string();
-        assert_eq!(effective_source(&cfg), "ja");
+        assert_eq!(effective_source(&cfg), "auto");
 
         cfg.ocr.lang = "auto".to_string();
         assert_eq!(effective_source(&cfg), "auto");
 
+        cfg.ocr.lang = "ru".to_string();
+        assert_eq!(effective_source(&cfg), "auto");
+
+        // Явно выбранный язык источника не подменяется языком OCR.
         cfg.translate.source_lang = "en".to_string();
         cfg.ocr.lang = "de".to_string();
         assert_eq!(effective_source(&cfg), "en");
+    }
+
+    /// Сравнение кодов языков: регистр, регион и `auto` учитываются так, чтобы
+    /// перевод `ru → ru` не отправлялся в движок.
+    #[test]
+    fn same_language_normalizes_codes_and_ignores_auto() {
+        assert!(same_language("ru", "ru"));
+        assert!(same_language("ru", "RU"));
+        assert!(same_language(" ru ", "RU"));
+        assert!(same_language("zh-CN", "zh"));
+        assert!(same_language("pt_BR", "pt"));
+        assert!(!same_language("en", "ru"));
+        assert!(!same_language("auto", "ru"));
+        assert!(!same_language("ru", "auto"));
+        assert!(!same_language("auto", "auto"));
+        assert!(!same_language("", "ru"));
     }
 
     /// Потоки ONNX настраиваются; по умолчанию — «авто» (по ядрам CPU).
@@ -669,10 +731,10 @@ mod tests {
             crate::ocr::models::lang_rec(&ocr.lang),
             Some(crate::ocr::models::CYRILLIC)
         );
-        // Язык перевода «Авто» подхватывает язык OCR — перевод остаётся
-        // согласованным с распознаванием.
+        // Язык перевода «Авто» остаётся «авто»: язык определяет движок,
+        // язык OCR влияет только на модель распознавания.
         let cfg = Config::default();
-        assert_eq!(effective_source(&cfg), "ru");
+        assert_eq!(effective_source(&cfg), "auto");
         // «Авто» и «Английский» по-прежнему используют встроенную модель.
         assert_eq!(crate::ocr::models::lang_rec("auto"), None);
         assert_eq!(crate::ocr::models::lang_rec("en"), None);
@@ -696,9 +758,10 @@ mod tests {
             crate::ocr::models::lang_rec(&cfg.ocr.lang),
             Some(crate::ocr::models::CYRILLIC)
         );
-        // Источник перевода больше не «английский»: он следует за OCR.
+        // Источник перевода больше не «английский»: он остаётся «авто», а
+        // язык определяет движок перевода.
         assert_eq!(cfg.translate.source_lang, "auto");
-        assert_eq!(effective_source(&cfg), "ru");
+        assert_eq!(effective_source(&cfg), "auto");
         assert_eq!(cfg.config_revision, CONFIG_REVISION);
         // Повторная миграция ничего не меняет.
         assert!(!migrate(&mut cfg));
@@ -735,7 +798,7 @@ mod tests {
         cfg.translate.source_lang = "auto".to_string();
         assert!(migrate(&mut cfg));
         assert_eq!(cfg.ocr.lang, "ru");
-        // «Авто» в переводе остаётся «Авто» — он и так следует за OCR.
+        // «Авто» в переводе остаётся «Авто»: язык определяет движок перевода.
         assert_eq!(cfg.translate.source_lang, "auto");
     }
 }

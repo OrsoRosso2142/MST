@@ -498,15 +498,12 @@ impl TranslatorApp {
             egui::Panel::bottom("mst-status-bar")
                 .frame(egui::Frame::NONE)
                 .show(ui, |ui| self.draw_status_bar(ui));
-            egui::ScrollArea::vertical()
-                .id_salt("mst-main-scroll")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    self.draw_capture_panel(ui, &cfg);
-                    self.draw_ocr_panel(ui);
-                    self.draw_translation_panel(ui, &cfg);
-                    self.draw_history_panel(ui);
-                });
+            theme::scroll_area(ui, "mst-main-scroll", None, true, |ui| {
+                self.draw_capture_panel(ui, &cfg);
+                self.draw_ocr_panel(ui);
+                self.draw_translation_panel(ui, &cfg);
+                self.draw_history_panel(ui);
+            });
         });
         // Классическая объёмная рамка окна по внешнему краю.
         theme::window_border(ui.painter(), ui.max_rect());
@@ -956,14 +953,12 @@ impl TranslatorApp {
                 if paragraphs.is_empty() {
                     ui.label("Текст пока не распознан.");
                 } else {
-                    egui::ScrollArea::vertical()
-                        .id_salt("mst-ocr-scroll")
-                        .max_height(theme::text_area_height(ui.ctx()))
-                        .show(ui, |ui| {
-                            for p in &paragraphs {
-                                ui.label(&p.text);
-                            }
-                        });
+                    let height = theme::text_area_height(ui.ctx());
+                    theme::scroll_area(ui, "mst-ocr-scroll", Some(height), false, |ui| {
+                        for p in &paragraphs {
+                            ui.label(&p.text);
+                        }
+                    });
                 }
             });
         });
@@ -1037,12 +1032,10 @@ impl TranslatorApp {
             // показывается в строке статуса выше, а не вместо пустого текста.
             theme::output_box(ui, |ui| match translation.as_deref().map(str::trim) {
                 Some(text) if !text.is_empty() => {
-                    egui::ScrollArea::vertical()
-                        .id_salt("mst-translation-scroll")
-                        .max_height(theme::text_area_height(ui.ctx()))
-                        .show(ui, |ui| {
-                            ui.label(egui::RichText::new(text).size(cfg.ui.font_size));
-                        });
+                    let height = theme::text_area_height(ui.ctx());
+                    theme::scroll_area(ui, "mst-translation-scroll", Some(height), false, |ui| {
+                        ui.label(egui::RichText::new(text).size(cfg.ui.font_size));
+                    });
                 }
                 _ => {
                     ui.label("Перевод ещё не готов.");
@@ -1062,11 +1055,9 @@ impl TranslatorApp {
             theme::output_box(ui, |ui| {
                 let query = self.history_query.to_lowercase();
                 let mut shown = 0usize;
-                egui::ScrollArea::vertical()
-                    .id_salt("mst-history-scroll")
-                    .max_height(theme::text_area_height(ui.ctx()))
-                    .show(ui, |ui| {
-                        for h in &history {
+                let height = theme::text_area_height(ui.ctx());
+                theme::scroll_area(ui, "mst-history-scroll", Some(height), false, |ui| {
+                    for h in &history {
                             if !query.is_empty()
                                 && !h.source.to_lowercase().contains(&query)
                                 && !h.translation.to_lowercase().contains(&query)
@@ -1177,16 +1168,15 @@ impl TranslatorApp {
                     }
                 });
                 theme::separator(ui);
-                egui::ScrollArea::vertical()
-                    .id_salt("mst-settings-scroll")
-                    .max_height(360.0)
-                    .show(ui, |ui| match tab {
+                theme::scroll_area(ui, "mst-settings-scroll", Some(360.0), false, |ui| {
+                    match tab {
                         SettingsTab::Languages => self.settings_languages(ui, cfg),
                         SettingsTab::OcrTranslate => self.settings_ocr_translate(ui, cfg),
                         SettingsTab::Capture => self.settings_capture(ui, ctx, cfg),
                         SettingsTab::Window => self.settings_appearance(ui, ctx, cfg),
                         SettingsTab::System => self.settings_system(ui, ctx),
-                    });
+                    }
+                });
             },
         );
         self.settings_pos = Some(pos);
@@ -1268,7 +1258,10 @@ impl TranslatorApp {
                     });
                 }
             });
-            ui.label("Язык OCR подставляется как язык оригинала, пока для перевода выбран «Авто».");
+            ui.label(
+                "«Авто» передаётся движку перевода как auto — язык определяет он сам; \
+                 язык OCR влияет только на модель распознавания.",
+            );
         });
     }
 /// Вкладка «OCR и перевод»: модель OCR, провайдер, ключ, глоссарий.
@@ -1693,6 +1686,8 @@ impl TranslatorApp {
                     font_path.as_deref().unwrap_or("встроенный (fallback)")
                 ));
                 ui.label(format!("Конфигурация: {config_path}"));
+                // Отступ между текстом и нижним рядом кнопок.
+                ui.add_space(10.0);
                 if theme::button(ui, "Закрыть").clicked() {
                     body_close = true;
                 }
@@ -1715,13 +1710,15 @@ impl TranslatorApp {
         }
         let frame = egui::Frame::NONE
             .fill(theme::FACE)
-            .inner_margin(egui::Margin::same(7));
+            .inner_margin(egui::Margin::same(13));
         let shutdown_id = self.icons.shutdown.id();
         let response = egui::Modal::new(egui::Id::new("mst-close-confirm"))
             .frame(frame)
             .backdrop_color(egui::Color32::from_black_alpha(90))
             .show(ctx, |ui| {
                 ui.set_min_width(340.0);
+                // Кнопки в ряду диалога отстоят друг от друга на 11 px.
+                ui.spacing_mut().item_spacing = egui::vec2(11.0, 8.0);
                 // Единый контрастный заголовок Win2000 с кнопкой `×`.
                 theme::modal_title_bar(ui, "MST", 20.0);
                 ui.add_space(8.0);

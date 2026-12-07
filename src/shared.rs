@@ -241,7 +241,9 @@ impl Shared {
 
     /// Lock and access the state.
     pub fn lock(&self) -> MutexGuard<'_, State> {
-        self.state.lock().expect("shared state mutex poisoned")
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Update the status line.

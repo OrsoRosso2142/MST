@@ -75,7 +75,11 @@ impl Secrets {
 
     /// Read a secret from the in-memory cache (no D-Bus round-trip).
     pub fn get(&self, key: &str) -> Option<String> {
-        self.cache.lock().expect("secrets").get(key).cloned()
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(key)
+            .cloned()
     }
 
     /// Store a secret (prefers the keyring; falls back to the 0600 file).
@@ -89,10 +93,13 @@ impl Secrets {
         }
         self.cache
             .lock()
-            .expect("secrets")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(key.to_string(), value.to_string());
         {
-            let mut kr = self.in_keyring.lock().expect("secrets");
+            let mut kr = self
+                .in_keyring
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if stored_in_keyring {
                 kr.insert(key.to_string());
             } else {
@@ -111,8 +118,14 @@ impl Secrets {
         if let Ok(entry) = keyring::Entry::new(SERVICE, key) {
             let _ = entry.delete_credential();
         }
-        self.cache.lock().expect("secrets").remove(key);
-        self.in_keyring.lock().expect("secrets").remove(key);
+        self.cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(key);
+        self.in_keyring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(key);
         self.write_file()
     }
 
@@ -122,8 +135,14 @@ impl Secrets {
     /// exists even for a moment with wider permissions; the data is flushed and
     /// the file is then renamed onto `secrets.json` atomically.
     fn write_file(&self) -> Result<()> {
-        let cache = self.cache.lock().expect("secrets");
-        let kr = self.in_keyring.lock().expect("secrets");
+        let cache = self
+            .cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let kr = self
+            .in_keyring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let fallback: HashMap<&String, &String> = cache
             .iter()
             .filter(|(k, _)| !kr.contains(*k))

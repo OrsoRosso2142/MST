@@ -117,6 +117,8 @@ pub struct OcrEngine {
     rec: Session,
     dict: Vec<String>,
     settings: Settings,
+    /// Причина отката на встроенную модель (языковая пара недоступна).
+    fallback_reason: Option<String>,
 }
 
 impl OcrEngine {
@@ -168,7 +170,13 @@ impl OcrEngine {
             rec,
             dict,
             settings,
+            fallback_reason: paths.fallback_reason,
         })
+    }
+
+    /// Причина отката на встроенную модель OCR (`None` — загружена выбранная).
+    pub fn fallback_reason(&self) -> Option<&str> {
+        self.fallback_reason.as_deref()
     }
 
     /// Recognise all text in a cropped region image.
@@ -273,22 +281,45 @@ impl OcrEngine {
             (0, 0, 0)
         };
 
-        let mut decoded = Vec::with_capacity(batch.len());
-        for slot in 0..batch.len().min(n) {
-            if t_steps == 0 || classes == 0 {
-                decoded.push((String::new(), 0.0));
-                continue;
-            }
-            let start = slot * t_steps * classes;
-            let end = start + t_steps * classes;
-            let Some(probs) = odata.get(start..end) else {
-                continue;
-            };
-            let (text, conf) = rec::ctc_decode(probs, t_steps, classes, &self.dict);
-            decoded.push((text.trim().to_string(), conf));
-        }
-        Ok(decoded)
+        Ok(decode_batch_output(
+            odata,
+            n,
+            t_steps,
+            classes,
+            batch.len(),
+            &self.dict,
+        ))
     }
+}
+
+/// Разобрать выход распознавателя в ровно `count` подписей.
+///
+/// Подписи всегда идут в порядке слотов батча: строка и её бокс никогда не
+/// смещаются. Отсутствующий слот, выход короче ожидаемого и нулевые размеры
+/// (`t_steps`/`classes`) дают `("", 0.0)` — такая строка просто отбрасывается
+/// фильтром уверенности, но не сдвигает остальные.
+fn decode_batch_output(
+    odata: &[f32],
+    n: usize,
+    t_steps: usize,
+    classes: usize,
+    count: usize,
+    dict: &[String],
+) -> Vec<(String, f32)> {
+    let mut out = vec![(String::new(), 0.0); count];
+    if t_steps == 0 || classes == 0 {
+        return out;
+    }
+    let stride = t_steps.saturating_mul(classes);
+    for (slot, entry) in out.iter_mut().enumerate().take(count.min(n)) {
+        let start = slot * stride;
+        let Some(probs) = odata.get(start..start + stride) else {
+            continue;
+        };
+        let (text, conf) = rec::ctc_decode(probs, t_steps, classes, dict);
+        *entry = (text.trim().to_string(), conf);
+    }
+    out
 }
 
 /// Maximum number of lines recognised in one ONNX run.
@@ -390,14 +421,34 @@ fn init_engine(
     };
     match OcrEngine::new(settings, profile, lang, &cfg.proxy, &password) {
         Ok(engine) => {
-            tracing::info!(profile, lang, "OCR engine ready");
-            shared.set_ocr_status(format!(
-                "модели загружены ({}) · ожидание стабильного кадра",
-                models::rec_label(lang)
-            ));
+            match engine.fallback_reason() {
+                // Языковая модель недоступна — работаем на встроенной и честно
+                // сообщаем об этом в статусе (кириллица при этом читается
+                // латинскими «двойниками» букв).
+                Some(reason) => {
+                    tracing::warn!(
+                        profile,
+                        lang,
+                        reason = %reason,
+                        "используется встроенная модель OCR"
+                    );
+                    shared.set_ocr_status(format!(
+                        "языковая модель недоступна, используется встроенная \
+                         (латиница и китайский): {reason}"
+                    ));
+                }
+                None => {
+                    tracing::info!(profile, lang, "OCR engine ready");
+                    shared.set_ocr_status(format!(
+                        "модели загружены ({}) · ожидание стабильного кадра",
+                        models::rec_label(lang)
+                    ));
+                }
+            }
             Some(engine)
         }
         Err(e) => {
+            // Упала и встроенная модель — прежний повтор по backoff.
             tracing::error!("OCR init failed: {e:#}");
             shared.set_ocr_status(format!("OCR недоступен: {e:#} · повтор автоматически"));
             None
@@ -959,6 +1010,66 @@ mod tests {
     #[test]
     fn rec_batches_of_nothing_is_empty() {
         assert!(rec_batches(&[], MAX_REC_BATCH).is_empty());
+    }
+
+    /// Словарь для тестов декодирования батча: blank + 'a' + 'b'.
+    fn batch_dict() -> Vec<String> {
+        ["a", "b"].iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Два слота с разными текстами декодируются строго в свои позиции.
+    #[test]
+    fn batch_output_keeps_slots_aligned() {
+        let dict = batch_dict();
+        let classes = 3; // blank, 'a', 'b'
+        let t_steps = 1;
+        let mut data = vec![0.0f32; 2 * classes];
+        data[1] = 0.9; // слот 0 → 'a'
+        data[classes + 2] = 0.9; // слот 1 → 'b'
+        let decoded = decode_batch_output(&data, 2, t_steps, classes, 2, &dict);
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].0, "a");
+        assert_eq!(decoded[1].0, "b");
+    }
+
+    /// Выход короче ожидаемого: недостающие слоты пустые, порядок сохранён.
+    #[test]
+    fn batch_output_pads_a_short_tensor() {
+        let dict = batch_dict();
+        let classes = 3;
+        let mut data = vec![0.0f32; classes];
+        data[2] = 0.9; // слот 0 → 'b'
+        let decoded = decode_batch_output(&data, 1, 1, classes, 3, &dict);
+        assert_eq!(decoded.len(), 3, "длина выхода должна равняться числу слотов");
+        assert_eq!(decoded[0].0, "b");
+        assert_eq!(decoded[1], (String::new(), 0.0));
+        assert_eq!(decoded[2], (String::new(), 0.0));
+    }
+
+    /// `n` меньше числа ожидаемых слотов — лишние слоты пустые.
+    #[test]
+    fn batch_output_with_fewer_tensor_slots_is_padded() {
+        let dict = batch_dict();
+        let classes = 3;
+        let mut data = vec![0.0f32; classes];
+        data[1] = 0.9; // слот 0 → 'a'
+        let decoded = decode_batch_output(&data, 1, 1, classes, 2, &dict);
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].0, "a");
+        assert_eq!(decoded[1], (String::new(), 0.0));
+    }
+
+    /// Нулевые `t_steps`/`classes` — все слоты пустые, паники нет.
+    #[test]
+    fn batch_output_with_zero_shape_is_empty() {
+        let dict = batch_dict();
+        let decoded = decode_batch_output(&[], 2, 0, 0, 2, &dict);
+        assert_eq!(decoded.len(), 2);
+        assert!(
+            decoded
+                .iter()
+                .all(|(text, conf)| text.is_empty() && *conf == 0.0)
+        );
     }
 
     /// Число потоков ONNX по умолчанию — по ядрам CPU, и его можно задать.
