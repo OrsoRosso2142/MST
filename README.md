@@ -1,4 +1,4 @@
-# MST_0.73 (Mishenkin Screen Translator)
+# MST_0.8 (Mishenkin Screen Translator)
 
 **MST — Mishenkin Screen Translator** — лёгкий экранный переводчик на Rust для
 Linux (Wayland / X11) в стиле Windows 2000: захват области экрана, локальный
@@ -34,14 +34,14 @@ Chrome). Нужен `rustc`/`cargo` **1.92+** (проверено на 1.93.1).
 
 ```bash
 cargo build --release
-cp -f target/release/MST MST_0.73
+cp -f target/release/MST MST_0.8
 
 # значок файла бинарника (необязательно, нужен gio):
-gio set "$(pwd)/MST_0.73" metadata::custom-icon "file://$(pwd)/assets/icon.png"
+gio set "$(pwd)/MST_0.8" metadata::custom-icon "file://$(pwd)/assets/icon.png"
 
-./MST_0.73
+./MST_0.8
 # точный оверлей на Wayland — через XWayland:
-WINIT_UNIX_BACKEND=x11 ./MST_0.73
+WINIT_UNIX_BACKEND=x11 ./MST_0.8
 ```
 
 При каждом запуске актуальный фирменный значок MST перезаписывается в
@@ -53,14 +53,19 @@ Nearest Neighbor, без размытия) вместе с минимальны�
 ### Основные CLI-флаги
 
 ```bash
-./MST_0.73 --toggle            # показать/скрыть окно (по умолчанию)
-./MST_0.73 --select-area       # выбрать область экрана
-./MST_0.73 --translate-now     # захват → OCR → перевод
-./MST_0.73 --overlay           # включить/выключить оверлей
-./MST_0.73 --pause             # пауза / старт
-./MST_0.73 --quit              # выход
-./MST_0.73 --install-autostart # автозапуск ~/.config/autostart/mst.desktop
+./MST_0.8 --toggle            # показать/скрыть окно (по умолчанию)
+./MST_0.8 --select-area       # выбрать область экрана
+./MST_0.8 --translate-now     # захват → OCR → перевод
+./MST_0.8 --overlay           # включить/выключить оверлей
+./MST_0.8 --pause             # пауза / старт
+./MST_0.8 --quit              # выход
+./MST_0.8 --install-autostart # автозапуск ~/.config/autostart/mst.desktop
 ```
+
+Все кнопки и переключатели снабжены классическими жёлтыми подсказками
+Windows 2000; у сквозного клика есть пометка, что отключить его можно
+клавишей **Пробел (Space)**. В окне **«О программе MST»** есть кнопки
+«Открыть папку» для шрифта и конфигурации.
 
 ## Первый запуск
 

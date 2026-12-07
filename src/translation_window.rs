@@ -181,17 +181,31 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>) {
                 .show(ui, |ui| {
                     ui.set_min_width((width - 8.0).max(1.0));
                     ui.horizontal(|ui| {
-                        if theme::button_enabled(ui, "Копировать", !text.trim().is_empty()).clicked()
+                        if theme::tooltip(
+                            theme::button_enabled(ui, "Копировать", !text.trim().is_empty()),
+                            "Скопировать готовый перевод в буфер обмена",
+                        )
+                        .clicked()
                         {
                             ui.ctx().copy_text(text.clone());
                         }
                         ui.add_space(8.0);
-                        if theme::button(ui, "-").clicked() {
+                        if theme::tooltip(
+                            theme::button(ui, "-"),
+                            "Уменьшить прозрачность окна перевода",
+                        )
+                        .clicked()
+                        {
                             set_opacity(store, opacity, -OPACITY_STEP);
                         }
                         let percent = (opacity * 100.0).round() as u32;
                         ui.label(format!("{percent}%"));
-                        if theme::button(ui, "+").clicked() {
+                        if theme::tooltip(
+                            theme::button(ui, "+"),
+                            "Увеличить прозрачность окна перевода",
+                        )
+                        .clicked()
+                        {
                             set_opacity(store, opacity, OPACITY_STEP);
                         }
                     });
@@ -271,6 +285,16 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>) {
         ui.id().with("mst-translation-close"),
         egui::Sense::click(),
     );
+    let minimize = theme::tooltip(minimize, "Свернуть окно перевода");
+    let maximize = theme::tooltip(
+        maximize,
+        if maximized {
+            "Восстановить размер окна перевода"
+        } else {
+            "Развернуть окно перевода на весь экран"
+        },
+    );
+    let close = theme::tooltip(close, "Скрыть окно перевода (программа продолжит работу)");
     {
         let painter = ui.painter();
         theme::window_button(

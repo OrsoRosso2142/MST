@@ -41,6 +41,10 @@ pub const WINDOW_EDGE_DARK: Color32 = Color32::BLACK;
 pub const FIELD_BG: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
 /// Основной цвет текста.
 pub const TEXT: Color32 = Color32::from_rgb(0x00, 0x00, 0x00);
+/// Светло-жёлтый фон всплывающей подсказки Windows 2000 (`#FFFFE1`).
+pub const TOOLTIP_BG: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xE1);
+/// Тонкая чёрная рамка всплывающей подсказки.
+pub const TOOLTIP_BORDER: Color32 = Color32::BLACK;
 /// Фон выделенного пункта меню.
 pub const MENU_HILIGHT: Color32 = TITLE_ACTIVE_LEFT;
 /// Классический тёмно-красный цвет сообщений об ошибках.
@@ -332,6 +336,38 @@ pub fn check_mark(painter: &egui::Painter, rect: Rect, color: Color32) {
 /// Квадратная кнопка с фаской и смещением текста при нажатии.
 pub fn button(ui: &mut egui::Ui, label: &str) -> egui::Response {
     button_enabled(ui, label, true)
+}
+
+/// Рамка всплывающей подсказки Windows 2000.
+///
+/// Светло-жёлтый фон `#FFFFE1`, тонкая чёрная рамка 1 px, чёрный текст Tahoma,
+/// нулевое скругление (версия 0.8).
+pub fn win2000_tooltip_frame() -> egui::Frame {
+    egui::Frame::NONE
+        .fill(TOOLTIP_BG)
+        .stroke(Stroke::new(1.0, TOOLTIP_BORDER))
+        .corner_radius(CornerRadius::ZERO)
+        .inner_margin(Margin::same(3))
+}
+
+/// Показать всплывающую подсказку в стиле Windows 2000.
+///
+/// egui использует один `window_fill` и для меню, и для подсказок, поэтому
+/// подсказка рисуется собственным popup-фреймом [`win2000_tooltip_frame`] —
+/// меню остаются серыми, а подсказка получает классический жёлтый фон.
+/// Возвращает исходный [`egui::Response`], поэтому вызов можно объединять в
+/// цепочку: `theme::tooltip(theme::button(ui, "…"), "…").clicked()`.
+pub fn tooltip(response: egui::Response, text: impl Into<String>) -> egui::Response {
+    let text = text.into();
+    let mut tooltip = egui::containers::Tooltip::for_widget(&response).at_pointer();
+    tooltip.popup = tooltip
+        .popup
+        .open(response.hovered())
+        .frame(win2000_tooltip_frame());
+    tooltip.show(|ui| {
+        ui.label(egui::RichText::new(text).color(TEXT));
+    });
+    response
 }
 
 /// Кнопка с поддержкой выключенного состояния.
@@ -1954,6 +1990,32 @@ mod tests {
                     ui.label(format!("строка {i}"));
                 }
             });
+        });
+    }
+
+    /// Подсказка Win2000: светло-жёлтый фон #FFFFE1, чёрная рамка 1 px,
+    /// нулевое скругление и чёрный текст (версия 0.8).
+    #[test]
+    fn tooltip_uses_classic_win2000_colors() {
+        assert_eq!(TOOLTIP_BG, Color32::from_rgb(255, 255, 225));
+        assert_eq!(TOOLTIP_BG, Color32::from_rgb(0xFF, 0xFF, 0xE1));
+        assert_eq!(TOOLTIP_BORDER, Color32::BLACK);
+        let frame = win2000_tooltip_frame();
+        assert_eq!(frame.fill, TOOLTIP_BG);
+        assert_eq!(frame.stroke.color, Color32::BLACK);
+        assert_eq!(frame.stroke.width, 1.0);
+        assert_eq!(frame.corner_radius, CornerRadius::ZERO);
+        assert_eq!(frame.inner_margin, Margin::same(3));
+    }
+
+
+    /// Подсказка рисуется без окна и не паникует.
+    #[test]
+    fn tooltip_renders_headless() {
+        egui::__run_test_ui(|ui| {
+            apply(ui.ctx(), 13.0);
+            let response = button(ui, "OK");
+            tooltip(response, "Подсказка Win2000");
         });
     }
 }

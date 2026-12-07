@@ -335,7 +335,12 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>, job_tx: &JobSend
                 // Обмен языков местами доступен только для конкретного языка
                 // (для «Авто» менять нечего).
                 let can_swap = cfg.translate.source_lang != "auto";
-                if theme::button_enabled(ui, "⇄", can_swap).clicked() {
+                if theme::tooltip(
+                    theme::button_enabled(ui, "⇄", can_swap),
+                    "Поменять языки оригинала и перевода местами",
+                )
+                .clicked()
+                {
                     let source = cfg.translate.source_lang.clone();
                     let target = cfg.translate.target_lang.clone();
                     save_translate(store, |c| {
@@ -399,12 +404,20 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>, job_tx: &JobSend
             // на новую строку, чтобы она не обрезалась справа (версия 0.64).
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 10.0;
-                if theme::button_enabled(ui, "Перевести", !translating && !input.trim().is_empty())
-                    .clicked()
+                if theme::tooltip(
+                    theme::button_enabled(ui, "Перевести", !translating && !input.trim().is_empty()),
+                    "Перевести введённый текст выбранным движком",
+                )
+                .clicked()
                 {
                     request = true;
                 }
-                if theme::button(ui, "Очистить").clicked() {
+                if theme::tooltip(
+                    theme::button(ui, "Очистить"),
+                    "Очистить поле ввода и результат перевода",
+                )
+                .clicked()
+                {
                     input.clear();
                     let mut s = shared.lock();
                     s.manual_source.clear();
@@ -480,7 +493,11 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>, job_tx: &JobSend
                         .as_deref()
                         .map(|t| !t.trim().is_empty())
                         .unwrap_or(false);
-                    if theme::button_enabled(ui, "Копировать", has_result).clicked()
+                    if theme::tooltip(
+                        theme::button_enabled(ui, "Копировать", has_result),
+                        "Скопировать перевод в буфер обмена",
+                    )
+                    .clicked()
                         && let Some(text) = &result
                     {
                         ui.ctx().copy_text(text.clone());
@@ -550,6 +567,16 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>, job_tx: &JobSend
         ui.id().with("mst-manual-close"),
         egui::Sense::click(),
     );
+    let minimize = theme::tooltip(minimize, "Свернуть окно ручного перевода");
+    let maximize = theme::tooltip(
+        maximize,
+        if maximized {
+            "Восстановить размер окна ручного перевода"
+        } else {
+            "Развернуть окно ручного перевода на весь экран"
+        },
+    );
+    let close = theme::tooltip(close, "Скрыть окно ручного перевода");
     {
         let painter = ui.painter();
         theme::window_button(

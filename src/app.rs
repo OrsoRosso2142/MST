@@ -45,13 +45,29 @@ pub const WINDOW_SIZE: (f32, f32) = (744.0, 520.0);
 pub const MIN_WINDOW_SIZE: (f32, f32) = (528.0, 400.0);
 
 /// Версия программы, отображаемая в заголовке окна и статус-баре.
-pub const VERSION_LABEL: &str = "0.73";
+pub const VERSION_LABEL: &str = "0.8";
 
 /// Отступ версии в статус-баре от треугольного ресайз-грипа (точки).
 ///
 /// Грип занимает правые [`theme::RESIZE_GRIP`] px, ещё 19 px — чёткий зазор,
-/// чтобы надпись `ver. 0.73` не упиралась в уголок окна (версия 0.73).
+/// чтобы надпись `ver. 0.8` не упиралась в уголок окна (версия 0.8).
 pub const STATUS_VERSION_GAP: f32 = 19.0;
+
+/// Родительская директория файла для кнопки «Открыть папку» в «О программе».
+///
+/// Возвращает `None` только для пути без родителя; для обычных файлов
+/// (`…/config.json`, `…/tahoma.ttf`) — каталог, который нужно открыть.
+pub fn parent_dir_for_open(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    path.parent().map(std::path::Path::to_path_buf)
+}
+
+/// Открыть директорию в системном файловом менеджере (`xdg-open`, best-effort).
+fn open_directory(path: &std::path::Path) {
+    match std::process::Command::new("xdg-open").arg(path).spawn() {
+        Ok(_) => tracing::info!(path = %path.display(), "директория открыта в файловом менеджере"),
+        Err(e) => tracing::warn!("не удалось открыть {}: {e}", path.display()),
+    }
+}
 
 /// Блоки главного окна, высота которых регулируется (сплиттеры).
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -706,6 +722,16 @@ impl TranslatorApp {
             ui.id().with("mst-title-close"),
             egui::Sense::click(),
         );
+        let minimize = theme::tooltip(minimize, "Свернуть окно MST");
+        let maximize = theme::tooltip(
+            maximize,
+            if maximized {
+                "Восстановить размер окна"
+            } else {
+                "Развернуть окно на весь экран"
+            },
+        );
+        let close = theme::tooltip(close, "Закрыть окно MST (свернуть в трей или выйти)");
         {
             let painter = ui.painter();
             theme::window_button(
@@ -1015,38 +1041,81 @@ impl TranslatorApp {
         // (`horizontal_wrapped`), поэтому правый край ничего не обрезает.
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 9.0;
-            if theme::button(ui, "Выбрать область").clicked() {
+            if theme::tooltip(
+                theme::button(ui, "Выбрать область"),
+                "Выделить прямоугольную область экрана для распознавания и перевода текста",
+            )
+            .clicked()
+            {
                 self.enter_selector(ui.ctx());
             }
-            if theme::button(ui, "Перевести сейчас").clicked() {
+            if theme::tooltip(
+                theme::button(ui, "Перевести сейчас"),
+                "Немедленно захватить выбранную область, распознать текст и перевести",
+            )
+            .clicked()
+            {
                 self.translate_now();
             }
             // По умолчанию перевод стоит на паузе: кнопка «Старт» запускает
             // автозахват, а в активном режиме превращается в «Пауза».
             let paused = self.shared.is_paused();
             let start_label = if paused { "Старт" } else { "Пауза" };
-            if theme::button(ui, start_label).clicked() {
+            if theme::tooltip(
+                theme::button(ui, start_label),
+                "Запустить или приостановить автоматический перевод выбранной области экрана",
+            )
+            .clicked()
+            {
                 self.shared.set_paused(!paused);
             }
             let mut overlay = self.shared.lock().overlay_enabled;
-            if theme::checkbox(ui, &mut overlay, "Наложение").changed() {
+            if theme::tooltip(
+                theme::checkbox(ui, &mut overlay, "Наложение"),
+                "Показывать прозрачный слой (оверлей) с переводом прямо поверх \
+                 оригинального текста на экране",
+            )
+            .changed()
+            {
                 self.shared.set_overlay_enabled(overlay);
             }
             let mut translation_window = cfg.ui.translation_window;
-            if theme::checkbox(ui, &mut translation_window, "Окно перевода").changed() {
+            if theme::tooltip(
+                theme::checkbox(ui, &mut translation_window, "Окно перевода"),
+                "Открыть или скрыть отдельное компактное окно с готовым переводом",
+            )
+            .changed()
+            {
                 self.save_ui(|c| c.translation_window = translation_window);
             }
             let mut manual_window = cfg.ui.manual_translate_window;
-            if theme::checkbox(ui, &mut manual_window, "Ручной перевод").changed() {
+            if theme::tooltip(
+                theme::checkbox(ui, &mut manual_window, "Ручной перевод"),
+                "Открыть отдельное окно для ручного ввода и перевода любого текста \
+                 (как в Google Translate)",
+            )
+            .changed()
+            {
                 self.save_ui(|c| c.manual_translate_window = manual_window);
             }
             let mut pt = passthrough;
-            if theme::checkbox(ui, &mut pt, "Сквозной клик").changed() {
+            if theme::tooltip(
+                theme::checkbox(ui, &mut pt, "Сквозной клик (Space — отключить)"),
+                "Пропускать клики мыши сквозь оверлей к окнам под ним. Чтобы отключить \
+                 сквозной клик, нажмите клавишу Пробел (Spacebar)",
+            )
+            .changed()
+            {
                 self.set_passthrough(ui.ctx(), pt);
             }
             // Тумблер предпросмотра области
             let mut show_preview = cfg.ui.show_preview;
-            if theme::checkbox(ui, &mut show_preview, "Превью").changed() {
+            if theme::tooltip(
+                theme::checkbox(ui, &mut show_preview, "Превью"),
+                "Показывать превью выбранной области захвата в главном окне",
+            )
+            .changed()
+            {
                 self.save_ui(|c| c.show_preview = show_preview);
             }
         });
@@ -1056,15 +1125,30 @@ impl TranslatorApp {
             ui.spacing_mut().item_spacing.x = 9.0;
             ui.label("Блоки:");
             let mut show_translation = cfg.ui.show_translation_panel;
-            if theme::checkbox(ui, &mut show_translation, "Перевод").changed() {
+            if theme::tooltip(
+                theme::checkbox(ui, &mut show_translation, "Перевод"),
+                "Показать или скрыть панель «Перевод» в главном окне",
+            )
+            .changed()
+            {
                 self.save_ui(|c| c.show_translation_panel = show_translation);
             }
             let mut show_ocr = cfg.ui.show_ocr_panel;
-            if theme::checkbox(ui, &mut show_ocr, "OCR").changed() {
+            if theme::tooltip(
+                theme::checkbox(ui, &mut show_ocr, "OCR"),
+                "Показать или скрыть панель «Распознанный текст (OCR)» в главном окне",
+            )
+            .changed()
+            {
                 self.save_ui(|c| c.show_ocr_panel = show_ocr);
             }
             let mut show_history = cfg.ui.show_history_panel;
-            if theme::checkbox(ui, &mut show_history, "История").changed() {
+            if theme::tooltip(
+                theme::checkbox(ui, &mut show_history, "История"),
+                "Показать или скрыть панель «История» в главном окне",
+            )
+            .changed()
+            {
                 self.save_ui(|c| c.show_history_panel = show_history);
             }
         });
@@ -1079,7 +1163,12 @@ impl TranslatorApp {
         // Смена источника в два клика: кнопка рядом с текущим разрешением.
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 9.0;
-            if theme::button(ui, "Сменить монитор / окно…").clicked() {
+            if theme::tooltip(
+                theme::button(ui, "Сменить монитор / окно…"),
+                "Заново открыть системный диалог выбора монитора или окна для захвата",
+            )
+            .clicked()
+            {
                 self.request_reselect_source();
             }
             ui.label(format!("Разрешение захвата: {stream_txt}"));
@@ -1171,7 +1260,12 @@ impl TranslatorApp {
         theme::group_box(ui, "Распознанный текст (OCR)", |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!("{ocr_status} · прогонов: {ocr_runs}"));
-                if theme::button(ui, "Повторить загрузку моделей").clicked() {
+                if theme::tooltip(
+                    theme::button(ui, "Повторить загрузку моделей"),
+                    "Повторить скачивание моделей OCR, если первая загрузка не удалась",
+                )
+                .clicked()
+                {
                     self.shared.request_ocr_retry();
                 }
             });
@@ -1234,10 +1328,20 @@ impl TranslatorApp {
             ui.horizontal_wrapped(|ui| {
                 // Полный цикл: захват → OCR → перевод (даже если текст не
                 // менялся), поэтому кнопка не зависит от готового OCR.
-                if theme::button(ui, "Перевести сейчас").clicked() {
+                if theme::tooltip(
+                    theme::button(ui, "Перевести сейчас"),
+                    "Немедленно захватить выбранную область, распознать текст и перевести",
+                )
+                .clicked()
+                {
                     self.translate_now();
                 }
-                if theme::button_enabled(ui, "Проверить подключение", !translating).clicked() {
+                if theme::tooltip(
+                    theme::button_enabled(ui, "Проверить подключение", !translating),
+                    "Проверить доступность выбранного движка перевода",
+                )
+                .clicked()
+                {
                     let _ = self.job_tx.send(Job::Check);
                 }
                 let status_line = if engine_name.is_empty() {
@@ -1361,8 +1465,8 @@ impl TranslatorApp {
         // Правый нижний угол: круглый индикатор состояния программы + версия,
         // слева от треугольного ресайз-грипа (вместо счётчика FPS).
         let program_active = !paused && !has_error;
-        // Чёткий отступ 19 px от ресайз-грипа: надпись `ver. 0.73` не
-        // упирается в уголок окна (версия 0.73).
+        // Чёткий отступ 19 px от ресайз-грипа: надпись `ver. 0.8` не
+        // упирается в уголок окна (версия 0.8).
         let right_x = rect.right() - theme::RESIZE_GRIP - STATUS_VERSION_GAP;
         let version_text = format!("ver. {VERSION_LABEL}");
         let galley = painter.layout_no_wrap(
@@ -1490,7 +1594,12 @@ impl TranslatorApp {
                 ) {
                     self.save_translate(|c| c.target_lang = code.to_string());
                 }
-                if theme::button(ui, "⇄ Поменять").clicked() {
+                if theme::tooltip(
+                    theme::button(ui, "⇄ Поменять"),
+                    "Поменять языки оригинала и перевода местами",
+                )
+                .clicked()
+                {
                     let source = cfg.translate.source_lang.clone();
                     let target = cfg.translate.target_lang.clone();
                     self.save_translate(|c| {
@@ -1715,7 +1824,11 @@ impl TranslatorApp {
             if theme::text_edit(ui, &mut value, 260.0, true, hint).changed() {
                 self.save_secret(key_name, &value);
             }
-            if theme::button_enabled(ui, "Удалить", !value.is_empty()).clicked()
+            if theme::tooltip(
+                theme::button_enabled(ui, "Удалить", !value.is_empty()),
+                "Удалить сохранённый API-ключ из связки ключей",
+            )
+            .clicked()
                 && let Err(e) = self.secrets.delete(key_name)
             {
                 tracing::warn!("не удалось удалить секрет {key_name}: {e:#}");
@@ -1727,7 +1840,12 @@ impl TranslatorApp {
         let proxy = &cfg.proxy;
         theme::group_box(ui, "Прокси (SOCKS5)", |ui| {
             let mut enabled = proxy.enabled;
-            if theme::checkbox(ui, &mut enabled, "Использовать SOCKS5-прокси").changed() {
+            if theme::tooltip(
+                theme::checkbox(ui, &mut enabled, "Использовать SOCKS5-прокси"),
+                "Направлять запросы выбранных движков через SOCKS5-прокси",
+            )
+            .changed()
+            {
                 self.save_proxy(|c| c.enabled = enabled);
             }
             ui.horizontal(|ui| {
@@ -1760,7 +1878,12 @@ impl TranslatorApp {
             ui.horizontal(|ui| {
                 for kind in EngineKind::ALL {
                     let mut on = proxy.engines.iter().any(|id| id == kind.id());
-                    if theme::checkbox(ui, &mut on, kind.label()).changed() {
+                    if theme::tooltip(
+                        theme::checkbox(ui, &mut on, kind.label()),
+                        format!("Пускать движок «{}» через прокси", kind.label()),
+                    )
+                    .changed()
+                    {
                         let id = kind.id().to_string();
                         self.save_proxy(|c| {
                             if on {
@@ -1774,7 +1897,12 @@ impl TranslatorApp {
                     }
                 }
             });
-            if theme::button(ui, "Проверить прокси").clicked() {
+            if theme::tooltip(
+                theme::button(ui, "Проверить прокси"),
+                "Проверить подключение через настроенный SOCKS5-прокси",
+            )
+            .clicked()
+            {
                 let _ = self.job_tx.send(Job::CheckProxy);
             }
         });
@@ -1819,17 +1947,32 @@ impl TranslatorApp {
                 .map(|(w, h)| format!("{w}×{h} px"))
                 .unwrap_or_else(|| "—".to_owned());
             ui.horizontal(|ui| {
-                if theme::button(ui, "Сменить монитор / окно…").clicked() {
+                if theme::tooltip(
+                    theme::button(ui, "Сменить монитор / окно…"),
+                    "Заново открыть системный диалог выбора монитора или окна для захвата",
+                )
+                .clicked()
+                {
                     self.request_reselect_source();
                 }
                 ui.label(format!("Разрешение активного захвата: {stream}"));
             });
             ui.label(format!("Текущая область: {region}"));
             ui.horizontal(|ui| {
-                if theme::button(ui, "Выбрать область заново").clicked() {
+                if theme::tooltip(
+                    theme::button(ui, "Выбрать область заново"),
+                    "Выделить прямоугольную область экрана заново",
+                )
+                .clicked()
+                {
                     self.enter_selector(ctx);
                 }
-                if theme::button(ui, "Сбросить регион / токен").clicked() {
+                if theme::tooltip(
+                    theme::button(ui, "Сбросить регион / токен"),
+                    "Забыть сохранённую область и токен доступа к экрану",
+                )
+                .clicked()
+                {
                     self.reset_region(ctx);
                 }
             });
@@ -1845,20 +1988,38 @@ impl TranslatorApp {
     fn settings_appearance(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, cfg: &Config) {
         theme::group_box(ui, "Панели главного окна", |ui| {
             let mut show_translation = cfg.ui.show_translation_panel;
-            if theme::checkbox(ui, &mut show_translation, "Блок «Перевод»").changed() {
+            if theme::tooltip(
+                theme::checkbox(ui, &mut show_translation, "Блок «Перевод»"),
+                "Показать или скрыть панель «Перевод» в главном окне",
+            )
+            .changed()
+            {
                 self.save_ui(|c| c.show_translation_panel = show_translation);
             }
             let mut show_ocr = cfg.ui.show_ocr_panel;
-            if theme::checkbox(ui, &mut show_ocr, "Блок «Распознанный текст (OCR)»").changed() {
+            if theme::tooltip(
+                theme::checkbox(ui, &mut show_ocr, "Блок «Распознанный текст (OCR)»"),
+                "Показать или скрыть панель «Распознанный текст (OCR)» в главном окне",
+            )
+            .changed()
+            {
                 self.save_ui(|c| c.show_ocr_panel = show_ocr);
             }
             let mut show_history = cfg.ui.show_history_panel;
-            if theme::checkbox(ui, &mut show_history, "Блок «История»").changed() {
+            if theme::tooltip(
+                theme::checkbox(ui, &mut show_history, "Блок «История»"),
+                "Показать или скрыть панель «История» в главном окне",
+            )
+            .changed()
+            {
                 self.save_ui(|c| c.show_history_panel = show_history);
             }
             let mut manual_window = cfg.ui.manual_translate_window;
-            if theme::checkbox(ui, &mut manual_window, "Окно «Ручной перевод»")
-                .changed()
+            if theme::tooltip(
+                theme::checkbox(ui, &mut manual_window, "Окно «Ручной перевод»"),
+                "Открыть отдельное окно для ручного ввода и перевода любого текста",
+            )
+            .changed()
             {
                 self.save_ui(|c| c.manual_translate_window = manual_window);
             }
@@ -1870,12 +2031,27 @@ impl TranslatorApp {
 
         theme::group_box(ui, "Окно", |ui| {
             let mut on_top = cfg.ui.always_on_top;
-            if theme::checkbox(ui, &mut on_top, "Поверх всех окон (Always on Top)").changed() {
+            if theme::tooltip(
+                theme::checkbox(ui, &mut on_top, "Поверх всех окон (Always on Top)"),
+                "Держать главное окно MST поверх остальных окон",
+            )
+            .changed()
+            {
                 self.save_ui(|c| c.always_on_top = on_top);
                 self.set_always_on_top(ctx, on_top);
             }
             let mut passthrough = self.shared.lock().passthrough;
-            if theme::checkbox(ui, &mut passthrough, "Сквозной клик мышью (пробел)").changed() {
+            if theme::tooltip(
+                theme::checkbox(
+                    ui,
+                    &mut passthrough,
+                    "Сквозной клик мышью (Space — отключить)",
+                ),
+                "Пропускать клики мыши сквозь оверлей к окнам под ним. Чтобы отключить \
+                 сквозной клик, нажмите клавишу Пробел (Spacebar)",
+            )
+            .changed()
+            {
                 self.set_passthrough(ctx, passthrough);
             }
             ui.horizontal(|ui| {
@@ -1892,11 +2068,21 @@ impl TranslatorApp {
 
         theme::group_box(ui, "Окно перевода", |ui| {
             let mut shown = cfg.ui.translation_window;
-            if theme::checkbox(ui, &mut shown, "Показывать отдельное окно перевода").changed() {
+            if theme::tooltip(
+                theme::checkbox(ui, &mut shown, "Показывать отдельное окно перевода"),
+                "Открыть или скрыть отдельное компактное окно с готовым переводом",
+            )
+            .changed()
+            {
                 self.save_ui(|c| c.translation_window = shown);
             }
             let mut on_top = cfg.ui.translation_window_on_top;
-            if theme::checkbox(ui, &mut on_top, "Окно перевода поверх всех окон").changed() {
+            if theme::tooltip(
+                theme::checkbox(ui, &mut on_top, "Окно перевода поверх всех окон"),
+                "Держать окно перевода поверх остальных окон",
+            )
+            .changed()
+            {
                 self.save_ui(|c| c.translation_window_on_top = on_top);
             }
             ui.horizontal(|ui| {
@@ -1943,10 +2129,13 @@ impl TranslatorApp {
                 }
             });
             let mut show_source = cfg.ui.show_source;
-            if theme::checkbox(
-                ui,
-                &mut show_source,
-                "Показывать исходный текст (OCR + перевод)",
+            if theme::tooltip(
+                theme::checkbox(
+                    ui,
+                    &mut show_source,
+                    "Показывать исходный текст (OCR + перевод)",
+                ),
+                "Показывать распознанный исходный текст рядом с переводом",
             )
             .changed()
             {
@@ -1960,7 +2149,12 @@ impl TranslatorApp {
     fn settings_system(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         theme::group_box(ui, "Автозапуск", |ui| {
             let mut installed = crate::autostart::is_installed();
-            if theme::checkbox(ui, &mut installed, "Запускать вместе с системой").changed() {
+            if theme::tooltip(
+                theme::checkbox(ui, &mut installed, "Запускать вместе с системой"),
+                "Добавить MST в автозапуск пользовательской сессии",
+            )
+            .changed()
+            {
                 let result = if installed {
                     crate::autostart::install().map(|_| ())
                 } else {
@@ -1987,7 +2181,12 @@ impl TranslatorApp {
 
         theme::group_box(ui, "Прочее", |ui| {
             ui.label(format!("Конфигурация: {}", self.store.path().display()));
-            if theme::button(ui, "Выход").clicked() {
+            if theme::tooltip(
+                theme::button(ui, "Выход"),
+                "Завершить работу программы MST",
+            )
+            .clicked()
+            {
                 self.quit_now(ctx);
             }
         });
@@ -2001,7 +2200,11 @@ impl TranslatorApp {
         let mut pos = self.about_pos.unwrap_or(egui::pos2(120.0, 120.0));
         let mut body_close = false;
         let font_path = self.font_path.clone();
+        let font_parent = font_path
+            .as_deref()
+            .and_then(|path| parent_dir_for_open(std::path::Path::new(path)));
         let config_path = self.store.path().display().to_string();
+        let config_dir = parent_dir_for_open(std::path::Path::new(&config_path));
         let app_id = self.icons.app.id();
         let close = theme::modal_window(
             ctx,
@@ -2011,8 +2214,7 @@ impl TranslatorApp {
             380.0,
             |ui| {
                 ui.horizontal(|ui| {
-                    // Новый фирменный значок MST 48×48 рядом с описанием
-                    // (версия 0.66).
+                    // Фирменный значок MST 48×48 рядом с описанием.
                     ui.add(egui::Image::new(egui::load::SizedTexture::new(
                         app_id,
                         vec2(48.0, 48.0),
@@ -2024,20 +2226,54 @@ impl TranslatorApp {
                             egui::RichText::new("Mishenkin Screen Translator").size(12.0),
                         );
                         ui.label(
-                            "Экранный переводчик: захват области → OCR (PP-OCRv4) → \
-                             перевод → оверлей.",
+                            "MST — Mishenkin Screen Translator — лёгкий экранный \
+                             переводчик на Rust для Linux (Wayland / X11) в стиле \
+                             Windows 2000",
                         );
                     });
                 });
                 theme::separator(ui);
-                ui.label(format!(
-                    "Шрифт интерфейса: {}",
-                    font_path.as_deref().unwrap_or("встроенный (fallback)")
-                ));
-                ui.label(format!("Конфигурация: {config_path}"));
+                ui.horizontal(|ui| {
+                    ui.label(format!(
+                        "Шрифт интерфейса: {}",
+                        font_path.as_deref().unwrap_or("встроенный (fallback)")
+                    ));
+                    if theme::tooltip(
+                        theme::button_enabled(ui, "Открыть папку", font_parent.is_some()),
+                        "Открыть директорию со шрифтом в файловом менеджере",
+                    )
+                    .clicked()
+                        && let Some(dir) = &font_parent
+                    {
+                        open_directory(dir);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label(format!("Конфигурация: {config_path}"));
+                    if theme::tooltip(
+                        theme::button_enabled(ui, "Открыть папку", config_dir.is_some()),
+                        "Открыть директорию конфигурации в файловом менеджере",
+                    )
+                    .clicked()
+                        && let Some(dir) = &config_dir
+                    {
+                        open_directory(dir);
+                    }
+                });
+                theme::separator(ui);
+                ui.label("Создано с помощью:");
+                ui.label("Claude — Архитектор");
+                ui.label("Google Gemini (Gemini 3 Flash) — Прораб");
+                ui.label("DeepSeek-flash-latest — рабочий");
+                ui.label("Mishenka — Спонсор и продюсер");
                 // Отступ между текстом и нижним рядом кнопок.
                 ui.add_space(10.0);
-                if theme::button(ui, "Закрыть").clicked() {
+                if theme::tooltip(
+                    theme::button(ui, "Закрыть"),
+                    "Закрыть окно «О программе»",
+                )
+                .clicked()
+                {
                     body_close = true;
                 }
             },
@@ -2084,9 +2320,21 @@ impl TranslatorApp {
                 });
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    let minimize = theme::button(ui, "Свернуть в трей").clicked();
-                    let close = theme::button(ui, "Закрыть полностью").clicked();
-                    let cancel = theme::button(ui, "Отмена").clicked();
+                    let minimize = theme::tooltip(
+                        theme::button(ui, "Свернуть в трей"),
+                        "Скрыть окно MST в системный трей, не завершая программу",
+                    )
+                    .clicked();
+                    let close = theme::tooltip(
+                        theme::button(ui, "Закрыть полностью"),
+                        "Полностью завершить работу MST",
+                    )
+                    .clicked();
+                    let cancel = theme::tooltip(
+                        theme::button(ui, "Отмена"),
+                        "Отменить закрытие и вернуться в программу",
+                    )
+                    .clicked();
                     (minimize, close, cancel)
                 })
                 .inner
@@ -2377,11 +2625,11 @@ mod tests {
         assert!((w / 620.0 - 1.2).abs() < 1e-3, "прирост {}", w / 620.0);
     }
 
-    /// Версия `0.73` отображается в заголовке и статус-баре, а отступ надписи
-    /// `ver. 0.73` от ресайз-грипа — 18–20 px.
+    /// Версия `0.8` отображается в заголовке и статус-баре, а отступ надписи
+    /// `ver. 0.8` от ресайз-грипа — 18–20 px.
     #[test]
-    fn version_and_status_bar_spacing_match_0_73() {
-        assert_eq!(VERSION_LABEL, "0.73");
+    fn version_and_status_bar_spacing_match_0_8() {
+        assert_eq!(VERSION_LABEL, "0.8");
         assert!(
             (18.0..=20.0).contains(&STATUS_VERSION_GAP),
             "отступ {} px вне диапазона 18–20",
@@ -2467,6 +2715,25 @@ mod tests {
         assert_eq!(
             status_icon_kind("готово · Google", false, false, false, Mode::Running),
             IconKind::Translate
+        );
+    }
+
+    /// Кнопки «Открыть папку» в «О программе» открывают родительскую
+    /// директорию файла шрифта и config.json (версия 0.8).
+    #[test]
+    fn about_open_folder_buttons_use_parent_directories() {
+        use std::path::{Path, PathBuf};
+        assert_eq!(
+            parent_dir_for_open(Path::new("/home/mine/.config/screen-translator/config.json")),
+            Some(PathBuf::from("/home/mine/.config/screen-translator"))
+        );
+        assert_eq!(
+            parent_dir_for_open(Path::new("/usr/share/fonts/truetype/tahoma.ttf")),
+            Some(PathBuf::from("/usr/share/fonts/truetype"))
+        );
+        assert_eq!(
+            parent_dir_for_open(Path::new("/config.json")),
+            Some(PathBuf::from("/"))
         );
     }
 }
