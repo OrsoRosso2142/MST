@@ -45,12 +45,12 @@ pub const WINDOW_SIZE: (f32, f32) = (744.0, 520.0);
 pub const MIN_WINDOW_SIZE: (f32, f32) = (528.0, 400.0);
 
 /// Версия программы, отображаемая в заголовке окна и статус-баре.
-pub const VERSION_LABEL: &str = "0.65.1";
+pub const VERSION_LABEL: &str = "0.66";
 
 /// Отступ версии в статус-баре от треугольного ресайз-грипа (точки).
 ///
 /// Грип занимает правые [`theme::RESIZE_GRIP`] px, ещё 19 px — чёткий зазор,
-/// чтобы надпись `ver. 0.65.1` не упиралась в уголок окна (версия 0.65.1).
+/// чтобы надпись `ver. 0.66` не упиралась в уголок окна (версия 0.66).
 pub const STATUS_VERSION_GAP: f32 = 19.0;
 
 /// Блоки главного окна, высота которых регулируется (сплиттеры).
@@ -1361,8 +1361,8 @@ impl TranslatorApp {
         // Правый нижний угол: круглый индикатор состояния программы + версия,
         // слева от треугольного ресайз-грипа (вместо счётчика FPS).
         let program_active = !paused && !has_error;
-        // Чёткий отступ 19 px от ресайз-грипа: надпись `ver. 0.65.1` не
-        // упирается в уголок окна (версия 0.65.1).
+        // Чёткий отступ 19 px от ресайз-грипа: надпись `ver. 0.66` не
+        // упирается в уголок окна (версия 0.66).
         let right_x = rect.right() - theme::RESIZE_GRIP - STATUS_VERSION_GAP;
         let version_text = format!("ver. {VERSION_LABEL}");
         let galley = painter.layout_no_wrap(
@@ -1954,7 +1954,7 @@ impl TranslatorApp {
         let mut body_close = false;
         let font_path = self.font_path.clone();
         let config_path = self.store.path().display().to_string();
-        let help_id = self.icons.help.id();
+        let app_id = self.icons.app.id();
         let close = theme::modal_window(
             ctx,
             "mst-about-window",
@@ -1963,13 +1963,18 @@ impl TranslatorApp {
             380.0,
             |ui| {
                 ui.horizontal(|ui| {
+                    // Новый фирменный значок MST 48×48 рядом с описанием
+                    // (версия 0.66).
                     ui.add(egui::Image::new(egui::load::SizedTexture::new(
-                        help_id,
+                        app_id,
                         vec2(48.0, 48.0),
                     )));
                     ui.add_space(4.0);
                     ui.vertical(|ui| {
                         ui.label(egui::RichText::new("MST").size(18.0));
+                        ui.label(
+                            egui::RichText::new("Mishenkin Screen Translator").size(12.0),
+                        );
                         ui.label(
                             "Экранный переводчик: захват области → OCR (PP-OCRv4) → \
                              перевод → оверлей.",
@@ -2324,11 +2329,11 @@ mod tests {
         assert!((w / 620.0 - 1.2).abs() < 1e-3, "прирост {}", w / 620.0);
     }
 
-    /// Версия `0.65.1` отображается в заголовке и статус-баре, а отступ надписи
-    /// `ver. 0.65.1` от ресайз-грипа — 18–20 px.
+    /// Версия `0.66` отображается в заголовке и статус-баре, а отступ надписи
+    /// `ver. 0.66` от ресайз-грипа — 18–20 px.
     #[test]
-    fn version_and_status_bar_spacing_match_0_65_1() {
-        assert_eq!(VERSION_LABEL, "0.65.1");
+    fn version_and_status_bar_spacing_match_0_66() {
+        assert_eq!(VERSION_LABEL, "0.66");
         assert!(
             (18.0..=20.0).contains(&STATUS_VERSION_GAP),
             "отступ {} px вне диапазона 18–20",

@@ -325,8 +325,21 @@ fn load_texture(ctx: &egui::Context, kind: IconKind) -> egui::TextureHandle {
     ctx.load_texture(kind.texture_name(), image, egui::TextureOptions::NEAREST)
 }
 
+/// Загрузить текстуру основного значка приложения (`assets/icon.png`, 48×48).
+///
+/// Используется в окне «О программе MST» рядом с описанием программы
+/// (версия 0.66).
+fn load_app_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    let image = decode_color_image(EMBEDDED_PNG).unwrap_or_else(|| {
+        egui::ColorImage::from_rgba_unmultiplied([1, 1], &[0, 0, 0, 0])
+    });
+    ctx.load_texture("mst-icon-app", image, egui::TextureOptions::NEAREST)
+}
+
 /// Набор классических значков Windows 2000, загруженный один раз на контекст.
 pub struct UiIcons {
+    /// Основной фирменный значок MST (`assets/icon.png`) для окна «О программе».
+    pub app: egui::TextureHandle,
     pub warning: egui::TextureHandle,
     pub help: egui::TextureHandle,
     pub shutdown: egui::TextureHandle,
@@ -337,9 +350,10 @@ pub struct UiIcons {
 }
 
 impl UiIcons {
-    /// Загрузить все 7 значков интерфейса (кэшируются как текстуры egui).
+    /// Загрузить все 7 значков интерфейса + фирменный значок MST (0.66).
     pub fn load(ctx: &egui::Context) -> Self {
         Self {
+            app: load_app_texture(ctx),
             warning: load_texture(ctx, IconKind::Warning),
             help: load_texture(ctx, IconKind::Help),
             shutdown: load_texture(ctx, IconKind::Shutdown),
@@ -370,10 +384,19 @@ mod tests {
 
     #[test]
     fn embedded_icon_decodes_to_48x48_rgba() {
-        // Основной значок приложения — оригинальный значок «Компьютер» Windows 2000.
+        // Основной значок приложения — новый фирменный значок MST (версия 0.66).
         let icon = decode_png(EMBEDDED_PNG).expect("встроенный значок декодируется");
         assert_eq!((icon.width, icon.height), (48, 48));
         assert_eq!(icon.rgba.len(), 48 * 48 * 4);
+
+        // Все четыре угла полностью прозрачны: в трее, доке и на серой панели
+        // Windows 2000 нет белого квадрата вокруг значка.
+        let w = icon.width as usize;
+        let h = icon.height as usize;
+        for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+            let alpha = icon.rgba[(y * w + x) * 4 + 3];
+            assert_eq!(alpha, 0, "угол ({x},{y}) не прозрачен: alpha={alpha}");
+        }
     }
 
     /// Все 7 классических значков интерфейса декодируются в валидные RGBA-картинки
@@ -479,10 +502,10 @@ mod tests {
     /// `.desktop`-файл содержит `Icon=mst` и `StartupWMClass=mst`.
     #[test]
     fn desktop_entry_uses_mst_icon_and_wm_class() {
-        let entry = desktop_entry("/home/mine/MST_0.65.1");
+        let entry = desktop_entry("/home/mine/MST_0.66");
         assert!(entry.starts_with("[Desktop Entry]"));
         assert!(entry.contains("Name=MST"));
-        assert!(entry.contains("Exec=/home/mine/MST_0.65.1"));
+        assert!(entry.contains("Exec=/home/mine/MST_0.66"));
         assert!(entry.contains(&format!("Icon={APP_ID}")));
         assert!(entry.contains(&format!("StartupWMClass={APP_ID}")));
         assert!(entry.contains("Icon=mst"));
@@ -506,6 +529,32 @@ mod tests {
             .expect("mst.desktop создан");
         assert!(desktop.contains("Icon=mst"));
         assert!(desktop.contains("StartupWMClass=mst"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// При каждом запуске `mst.png` в теме hicolor перезаписывается актуальным
+    /// значком из `assets/icon.png` (версия 0.66): устаревшая картинка не
+    /// остаётся на панели задач и в меню приложений.
+    #[test]
+    fn hicolor_icon_is_always_rewritten_with_the_current_icon() {
+        let base = std::env::temp_dir().join(format!(
+            "mst-data-rewrite-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let icon_path = hicolor_icon_path(&base);
+        std::fs::create_dir_all(icon_path.parent().unwrap()).unwrap();
+        std::fs::write(&icon_path, b"stale-old-icon").unwrap();
+
+        install_desktop_icon_in(&base).expect("установка значка");
+
+        let bytes = std::fs::read(&icon_path).expect("чтение значка");
+        assert_ne!(bytes, b"stale-old-icon", "устаревший значок не перезаписан");
+        let decoded = decode_png(&bytes).expect("актуальный значок декодируется");
+        assert_eq!((decoded.width, decoded.height), (48, 48));
         let _ = std::fs::remove_dir_all(&base);
     }
 
