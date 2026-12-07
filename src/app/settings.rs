@@ -3,6 +3,7 @@
 use eframe::egui;
 
 use crate::config::{self, Config};
+use crate::hotkeys::{self, ShortcutAction};
 use crate::theme;
 use crate::translate::worker::Job;
 use crate::translate::EngineKind;
@@ -710,44 +711,90 @@ impl TranslatorApp {
             ));
         });
 
-        theme::group_box(ui, "Горячие клавиши", |ui| {
+        theme::group_box(ui, "Горячие клавиши (системные)", |ui| {
             ui.label(
-                "Комбинации назначаются в системном диалоге портала (XDG Global Shortcuts). \
-                 В окне MST они дополнительно перехватываются локально:",
+                "Приоритет — «Перевод области по запросу»: разовое выделение с лёгким \
+                 затемнением, сразу перевод и отдельное окно результата. Комбинации \
+                 работают глобально, даже когда окно MST скрыто в трее:",
             );
-            self.hotkey_row(
-                ui,
-                "Показать/скрыть окно:",
-                &cfg.hotkeys.show_hide,
-                "Ctrl+Alt+M",
-                |c, v| c.show_hide = v,
-            );
-            self.hotkey_row(
-                ui,
-                "Выбрать область:",
-                &cfg.hotkeys.select_area,
-                "Ctrl+Alt+S",
-                |c, v| c.select_area = v,
-            );
-            self.hotkey_row(
-                ui,
-                "Перевести сейчас:",
-                &cfg.hotkeys.translate_now,
-                "Ctrl+Alt+T",
-                |c, v| c.translate_now = v,
-            );
-            self.hotkey_row(
-                ui,
-                "Перевести область по запросу:",
-                &cfg.hotkeys.snip_translate,
-                "Alt+Q",
-                |c, v| c.snip_translate = v,
-            );
+            for action in ShortcutAction::ALL {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(action.label());
+                    let mut value = action.binding(&cfg.hotkeys).to_string();
+                    let valid = config::parse_hotkey(&value).is_some();
+                    if theme::text_edit(ui, &mut value, 130.0, false, "Alt+Q").changed()
+                        && config::parse_hotkey(&value).is_some()
+                    {
+                        self.set_hotkey(action, value.clone());
+                    }
+                    if !valid {
+                        ui.colored_label(theme::ERROR_TEXT, "не распознано");
+                    }
+                    if theme::tooltip(
+                        theme::button(ui, "Скопировать команду"),
+                        "Скопировать команду запуска текущего бинарника MST — вставьте её \
+                         в настройки клавиатуры KDE, XFCE, Hyprland или Sway",
+                    )
+                    .clicked()
+                    {
+                        ui.ctx().copy_text(action.current_command());
+                    }
+                });
+            }
+            ui.horizontal_wrapped(|ui| {
+                if theme::tooltip(
+                    theme::button(ui, "Установить в систему"),
+                    "Зарегистрировать все пять сочетаний в GNOME (gsettings) и обновить \
+                     путь Exec на текущий бинарник MST",
+                )
+                .clicked()
+                {
+                    match hotkeys::install_gnome_shortcuts(&cfg.hotkeys) {
+                        Ok(paths) => self.shared.set_status(format!(
+                            "Горячие клавиши MST установлены в GNOME ({} действий)",
+                            paths.len()
+                        )),
+                        Err(e) => {
+                            tracing::warn!("не удалось установить горячие клавиши GNOME: {e:#}");
+                            self.shared
+                                .set_status(format!("Горячие клавиши GNOME: {e}"));
+                        }
+                    }
+                }
+                if theme::tooltip(
+                    theme::button(ui, "Открыть диалог портала"),
+                    "Открыть системный диалог назначения сочетаний XDG Global Shortcuts \
+                     (Wayland / GNOME / KDE)",
+                )
+                .clicked()
+                {
+                    self.shared.request_configure_shortcuts();
+                    self.shared.set_status(
+                        "Открытие диалога настройки сочетаний XDG Global Shortcuts…",
+                    );
+                }
+                if theme::tooltip(
+                    theme::button(ui, "Удалить из системы"),
+                    "Удалить только записи MST из GNOME gsettings, не трогая чужие сочетания",
+                )
+                .clicked()
+                {
+                    match hotkeys::remove_gnome_shortcuts() {
+                        Ok(()) => self
+                            .shared
+                            .set_status("Горячие клавиши MST удалены из GNOME"),
+                        Err(e) => {
+                            tracing::warn!("не удалось удалить горячие клавиши GNOME: {e:#}");
+                            self.shared
+                                .set_status(format!("Удаление горячих клавиш GNOME: {e}"));
+                        }
+                    }
+                }
+            });
             ui.label(
-                "«Перевести область по запросу» (по умолчанию Alt+Q) открывает выделение \
-                 с лёгким затемнением экрана и сразу переводит выбранный фрагмент, не \
-                 включая постоянный мониторинг. Эту же команду можно повесить на любую \
-                 системную комбинацию: ./MST_0.84 --snip-translate (GNOME / KDE / Wayland).",
+                "GNOME — кнопка «Установить в систему»; Wayland/KDE — диалог портала. \
+                 Для XFCE, Hyprland и Sway скопируйте команду и вставьте её в настройках \
+                 клавиатуры. Команда всегда указывает на текущий бинарник MST_0.85.",
             );
             ui.label("• Esc или правая кнопка мыши — отмена выделения области.");
         });
@@ -765,4 +812,14 @@ impl TranslatorApp {
         });
     }
 
+    /// Сохранить комбинацию одного системного действия.
+    fn set_hotkey(&self, action: ShortcutAction, value: String) {
+        self.save_hotkeys(|c| match action {
+            ShortcutAction::SnipTranslate => c.snip_translate = value,
+            ShortcutAction::TranslateNow => c.translate_now = value,
+            ShortcutAction::ToggleWindow => c.show_hide = value,
+            ShortcutAction::Overlay => c.overlay = value,
+            ShortcutAction::Pause => c.pause = value,
+        });
+    }
 }

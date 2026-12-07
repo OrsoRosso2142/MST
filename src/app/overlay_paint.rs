@@ -16,6 +16,53 @@ impl TranslatorApp {
         let one_shot = self.shared.is_one_shot_select();
         let painter = ui.painter().clone();
 
+        // Выделение, начатое на дополнительном мониторе (Wayland).
+        let multi = self.shared.lock().multi_select;
+        if multi.cancelled {
+            self.shared.lock().multi_select = crate::shared::MultiSelectState::default();
+            self.cancel_selector(ctx);
+            return;
+        }
+        if multi.released {
+            self.shared.lock().multi_select = crate::shared::MultiSelectState::default();
+            let cfg = self.store.snapshot();
+            if let (
+                Some(a),
+                Some(b),
+                Some((sw, sh)),
+                Some((ox, oy)),
+            ) = (multi.start, multi.current, cfg.stream_size, cfg.stream_position)
+            {
+                let x0 = a.0.min(b.0).clamp(ox, ox + sw);
+                let y0 = a.1.min(b.1).clamp(oy, oy + sh);
+                let x1 = a.0.max(b.0).clamp(ox, ox + sw);
+                let y1 = a.1.max(b.1).clamp(oy, oy + sh);
+                if x1 - x0 >= 8 && y1 - y0 >= 8 {
+                    let region = crate::config::Region {
+                        x: x0 - ox,
+                        y: y0 - oy,
+                        w: x1 - x0,
+                        h: y1 - y0,
+                    };
+                    if one_shot {
+                        self.shared.request_one_shot_region(region);
+                        self.shared.set_status("Разовый перевод области: распознавание…");
+                        self.shared.clear_one_shot_select();
+                        self.reveal_translation_window(ctx);
+                    } else {
+                        self.commit_region(
+                            ctx,
+                            region,
+                            (sw, sh),
+                            ctx.pixels_per_point() as f64,
+                        );
+                    }
+                    self.enter_running(ctx);
+                    return;
+                }
+            }
+        }
+
         let (pressed, down, released) = ctx.input(|i| {
             (
                 i.pointer.primary_pressed(),
@@ -161,22 +208,101 @@ impl TranslatorApp {
                     self.enter_running(ctx);
                     return;
                 }
-                if let Err(e) = self.store.update(|c| {
-                    c.region = Some(region);
-                    c.stream_size = Some(stream);
-                    c.scale = Some(ratio as f64);
-                }) {
-                    tracing::warn!("не удалось сохранить регион: {e:#}");
-                }
-                tracing::info!(?region, "region selected");
-                self.enter_running(ctx);
+                self.commit_region(ctx, region, stream, ratio as f64);
+                self.drag_start = None;
+                self.drag_end = None;
+                return;
             }
             self.drag_start = None;
             self.drag_end = None;
         }
+
+        // Дополнительные мониторы на Wayland: каждый получает свой
+        // полноэкранный вьюпорт, но результаты читаются раз в кадр.
+        let cfg = self.store.snapshot();
+        if cfg.stream_size.is_some() {
+            self.draw_extra_monitor_selectors(ctx, &cfg);
+        }
     }
 
-    /// Отменить выделение области и вернуться в обычное окно.
+    /// Применить выбранный регион (обычный выбор или одноразовый перевод).
+    fn commit_region(
+        &mut self,
+        ctx: &egui::Context,
+        region: crate::config::Region,
+        stream: (i32, i32),
+        ratio: f64,
+    ) {
+        if let Err(e) = self.store.update(|c| {
+            c.region = Some(region);
+            c.stream_size = Some(stream);
+            c.scale = Some(ratio);
+        }) {
+            tracing::warn!("не удалось сохранить регион: {e:#}");
+        }
+        tracing::info!(?region, "region selected");
+        self.enter_running(ctx);
+    }
+
+    /// Дополнительные полноэкранные селекторы на каждый монитор (Wayland).
+    fn draw_extra_monitor_selectors(
+        &self,
+        ctx: &egui::Context,
+        cfg: &crate::config::Config,
+    ) {
+        if !wayland_session() {
+            return;
+        }
+        let monitors = self.shared.monitors();
+        if monitors.len() < 2 {
+            return;
+        }
+        let (Some((ox, oy)), Some((sw, sh))) = (cfg.stream_position, cfg.stream_size) else {
+            return;
+        };
+        let scale = cfg.scale.unwrap_or(1.0) as f32;
+        if scale <= 0.0 {
+            return;
+        }
+        let _ = (sw, sh);
+        // Пропускаем монитор, на котором уже открыт основной fullscreen-селектор.
+        let main_center = ctx
+            .input(|i| i.viewport().outer_rect)
+            .map(|r| crate::shared::physical_rect(r, ctx.pixels_per_point()))
+            .map(|r| (r[0] + r[2] / 2, r[1] + r[3] / 2));
+        let primary = main_center
+            .and_then(|(x, y)| {
+                monitors.iter().position(|m| {
+                    x >= m[0] && x < m[0] + m[2] && y >= m[1] && y < m[1] + m[3]
+                })
+            })
+            .unwrap_or(0);
+        for (index, monitor) in monitors.iter().enumerate() {
+            if index == primary {
+                continue;
+            }
+            let pos = egui::pos2(
+                (monitor[0] - ox) as f32 / scale,
+                (monitor[1] - oy) as f32 / scale,
+            );
+            let size = egui::vec2(monitor[2] as f32 / scale, monitor[3] as f32 / scale);
+            let builder = egui::ViewportBuilder::default()
+                .with_title("MST — выбор области")
+                .with_app_id(crate::icon::APP_ID)
+                .with_decorations(false)
+                .with_transparent(true)
+                .with_window_level(egui::WindowLevel::AlwaysOnTop)
+                .with_position(pos)
+                .with_inner_size(size);
+            let shared = self.shared.clone();
+            let monitor = *monitor;
+            let id = egui::ViewportId::from_hash_of(("mst-extra-selector", index));
+            ctx.show_viewport_immediate(id, builder, move |vctx, _class| {
+                draw_extra_monitor(vctx, &shared, monitor, scale);
+            });
+        }
+    }
+
     fn cancel_selector(&mut self, ctx: &egui::Context) {
         let was_one_shot = self.shared.is_one_shot_select();
         self.shared.clear_one_shot_select();
@@ -279,4 +405,110 @@ impl TranslatorApp {
             }
         });
     }
+}
+
+/// Нативная Wayland-сессия (композитор ограничивает fullscreen одним экраном).
+pub(super) fn wayland_session() -> bool {
+    std::env::var("XDG_SESSION_TYPE")
+        .map(|value| value.eq_ignore_ascii_case("wayland"))
+        .unwrap_or(false)
+        || std::env::var_os("WAYLAND_DISPLAY").is_some()
+}
+
+/// Отрисовать и обработать выделение на дополнительном мониторе.
+fn draw_extra_monitor(
+    ctx: &egui::Context,
+    shared: &crate::shared::Shared,
+    monitor: [i32; 4],
+    scale: f32,
+) {
+    let screen = ctx.content_rect();
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::new(("mst-extra-selector", monitor[0], monitor[1])),
+    ));
+    painter.rect_filled(
+        screen,
+        egui::CornerRadius::ZERO,
+        egui::Color32::from_black_alpha(95),
+    );
+
+    let (pressed, down, released, pos, escape, secondary) = ctx.input(|i| {
+        (
+            i.pointer.primary_pressed(),
+            i.pointer.primary_down(),
+            i.pointer.primary_released(),
+            i.pointer.interact_pos(),
+            i.key_pressed(egui::Key::Escape),
+            i.pointer.secondary_pressed(),
+        )
+    });
+    let to_global = |p: egui::Pos2| {
+        (
+            monitor[0] + (p.x * scale).round() as i32,
+            monitor[1] + (p.y * scale).round() as i32,
+        )
+    };
+    {
+        let mut state = shared.lock();
+        if pressed
+            && let Some(p) = pos
+        {
+            let global = to_global(p);
+            state.multi_select.start = Some(global);
+            state.multi_select.current = Some(global);
+            state.multi_select.released = false;
+            state.multi_select.cancelled = false;
+        }
+        if down
+            && state.multi_select.start.is_some()
+            && let Some(p) = pos
+        {
+            state.multi_select.current = Some(to_global(p));
+        }
+        if released {
+            state.multi_select.released = true;
+        }
+        if escape || secondary {
+            state.multi_select.cancelled = true;
+        }
+    }
+
+    let selection = {
+        let state = shared.lock();
+        match (state.multi_select.start, state.multi_select.current) {
+            (Some(a), Some(b)) => Some((a, b)),
+            _ => None,
+        }
+    };
+    if let Some((a, b)) = selection {
+        let to_local = |g: (i32, i32)| {
+            egui::pos2(
+                (g.0 - monitor[0]) as f32 / scale,
+                (g.1 - monitor[1]) as f32 / scale,
+            )
+        };
+        let rect = egui::Rect::from_two_pos(to_local(a), to_local(b));
+        painter.rect_stroke(
+            rect,
+            egui::CornerRadius::ZERO,
+            egui::Stroke::new(2.0, egui::Color32::from_rgb(90, 220, 130)),
+            egui::StrokeKind::Inside,
+        );
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            format!("{}×{}", rect.width().round() as i32, rect.height().round() as i32),
+            egui::FontId::proportional(16.0),
+            egui::Color32::WHITE,
+        );
+    }
+    painter.text(
+        egui::pos2(screen.center().x, screen.top() + 40.0),
+        egui::Align2::CENTER_CENTER,
+        "Выделите область для перевода (Esc — отмена)",
+        egui::FontId::proportional(18.0),
+        egui::Color32::from_rgb(235, 235, 235),
+    );
+    ctx.request_repaint_after(std::time::Duration::from_millis(50));
 }

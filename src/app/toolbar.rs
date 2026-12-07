@@ -635,8 +635,8 @@ impl TranslatorApp {
         // Правый нижний угол: круглый индикатор состояния программы + версия,
         // слева от треугольного ресайз-грипа (вместо счётчика FPS).
         let program_active = !paused && !has_error;
-        // Чёткий отступ 19 px от ресайз-грипа: надпись `ver. 0.84` не
-        // упирается в уголок окна (версия 0.84).
+        // Чёткий отступ 19 px от ресайз-грипа: надпись `ver. 0.85` не
+        // упирается в уголок окна (версия 0.85).
         let right_x = rect.right() - theme::RESIZE_GRIP - STATUS_VERSION_GAP;
         let version_text = format!("ver. {VERSION_LABEL}");
         let galley = painter.layout_no_wrap(

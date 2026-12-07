@@ -95,7 +95,7 @@ pub fn start(
                     // window, so the portal picker must be shown again.
                     let force_reselect = shared.take_reselect_source();
                     match setup(shared.clone(), store.clone(), force_reselect).await {
-                        Ok((pipeline, appsink, fd, region_reset)) => {
+                        Ok((pipeline, appsink, fds, region_reset)) => {
                             // The previous attempt's error is stale now.
                             shared.lock().error = None;
                             if region_reset {
@@ -117,13 +117,13 @@ pub fn start(
                                 &frame_tx,
                                 &one_shot_tx,
                             );
-                            // Tear the pipeline and the PipeWire fd down before
+                            // Tear the pipeline and the PipeWire fd(s) down before
                             // re-running the portal handshake. Dropping the fd
                             // also closes the current portal session.
                             let _ = pipeline.set_state(gst::State::Null);
                             drop(bus);
                             drop(appsink);
-                            drop(fd);
+                            drop(fds);
 
                             let message = match outcome {
                                 // Switching the source is not a failure: the
@@ -221,7 +221,7 @@ async fn setup(
     shared: Shared,
     store: Arc<Store>,
     force_reselect: bool,
-) -> Result<(gst::Pipeline, AppSink, OwnedFd, bool)> {
+) -> Result<(gst::Pipeline, AppSink, Vec<OwnedFd>, bool)> {
     gst::init().map_err(|e| anyhow!("gst::init failed: {e}"))?;
     shared.set_status(if force_reselect {
         "Смена монитора / окна: ожидание выбора источника в диалоге системы…"
@@ -254,7 +254,7 @@ async fn setup(
             SelectSourcesOptions::default()
                 .set_sources(SourceType::MONITOR | SourceType::WINDOW)
                 .set_cursor_mode(CursorMode::EMBEDDED)
-                .set_multiple(false)
+                .set_multiple(true)
                 .set_persist_mode(PersistMode::ExplicitlyRevoked)
                 .set_restore_token(saved_token.as_deref()),
         )
@@ -269,24 +269,55 @@ async fn setup(
         .response()
         .context("start response")?;
 
-    let stream = response
-        .streams()
-        .first()
-        .ok_or_else(|| anyhow!("портал не вернул ни одного потока"))?;
-    let node_id = stream.pipe_wire_node_id();
-    let size = stream.size();
-    let position = stream.position();
+    let streams = response.streams();
+    let raw_streams: Vec<StreamGeometry> = streams
+        .iter()
+        .map(|stream| (stream.position(), stream.size()))
+        .collect();
+    let rects_layout = stream_desktop_rects(&raw_streams);
+    let nodes: Vec<u32> = streams
+        .iter()
+        .filter(|stream| stream.size().is_some_and(|(w, h)| w > 0 && h > 0))
+        .map(|stream| stream.pipe_wire_node_id())
+        .collect();
+    let mut desktop_streams: Vec<(u32, [i32; 4])> =
+        nodes.into_iter().zip(rects_layout).collect();
+    if desktop_streams.is_empty() {
+        return Err(anyhow!("портал не вернул ни одного потока"));
+    }
+    // Несколько мониторов объединяются в один композитный кадр через
+    // GStreamer compositor. Если элемент недоступен, работаем с первым
+    // потоком (прежнее поведение), но не падаем.
+    let composite = desktop_streams.len() > 1
+        && gst::ElementFactory::make("compositor").build().is_ok();
+    if desktop_streams.len() > 1 && !composite {
+        tracing::warn!("GStreamer compositor недоступен — используется первый монитор");
+        desktop_streams.truncate(1);
+    }
+    let mut rects: Vec<[i32; 4]> = desktop_streams.iter().map(|(_, r)| *r).collect();
+    let Some(mut bounds) = desktop_bounds(&rects) else {
+        return Err(anyhow!("не удалось вычислить общий прямоугольник мониторов"));
+    };
+    if bounds[2] <= 0 || bounds[3] <= 0 {
+        return Err(anyhow!("портал вернул пустой рабочий стол"));
+    }
+    if !composite {
+        // Один поток: его собственные координаты и размер.
+        rects = vec![desktop_streams[0].1];
+        bounds = rects[0];
+    }
+    let size = (bounds[2], bounds[3]);
+    let position = (bounds[0], bounds[1]);
     let token = response.restore_token().map(ToOwned::to_owned);
     let has_token = token.is_some();
 
-    if let Some(sz) = size {
-        shared.set_stream_size(sz);
-    }
+    shared.set_monitors(rects.clone());
+    shared.set_stream_size(size);
     // A monitor / window switch can change the stream resolution: a region
     // saved for the old source may then fall outside the new frame. Rather than
     // cropping an unrelated part of the screen, the region is reset so the user
     // is asked to pick the area again.
-    let region_reset = match (store.snapshot().region, size) {
+    let region_reset = match (store.snapshot().region, Some(size)) {
         (Some(region), Some(sz)) => !region_fits(region, sz),
         _ => false,
     };
@@ -294,12 +325,8 @@ async fn setup(
         if let Some(t) = token {
             c.restore_token = Some(t);
         }
-        if let Some(sz) = size {
-            c.stream_size = Some(sz);
-        }
-        if let Some(p) = position {
-            c.stream_position = Some(p);
-        }
+        c.stream_size = Some(size);
+        c.stream_position = Some(position);
         if region_reset {
             c.region = None;
             c.scale = None;
@@ -311,7 +338,8 @@ async fn setup(
         tracing::info!("сохранённая область не помещается в новый видеопоток — сброшена");
     }
     tracing::info!(
-        node_id,
+        streams = desktop_streams.len(),
+        composite,
         ?size,
         ?position,
         has_token,
@@ -324,18 +352,13 @@ async fn setup(
         .open_pipe_wire_remote(&session, Default::default())
         .await
         .context("open_pipe_wire_remote")?;
-    let raw_fd = fd.as_raw_fd();
+    let mut fds = Vec::with_capacity(desktop_streams.len());
+    fds.push(fd);
+    for _ in 1..desktop_streams.len() {
+        let clone = fds[0].try_clone().context("clone pipewire fd")?;
+        fds.push(clone);
+    }
 
-    // Per the ashpd reference example (examples/screen_cast_gstreamer.rs), the
-    // portal node id is passed through `path` (as a string), while the PipeWire
-    // remote fd goes into `fd`.
-    let pipewire = gst::ElementFactory::make("pipewiresrc")
-        .property("fd", raw_fd)
-        .property("path", node_id.to_string())
-        .property("client-name", "mst")
-        .property("do-timestamp", true)
-        .build()
-        .context("make pipewiresrc")?;
     // Drop frames early (before the expensive colour conversion) so idle CPU
     // stays low (the spec suggests a ~200 ms baseline).
     let rate = gst::ElementFactory::make("videorate")
@@ -353,14 +376,57 @@ async fn setup(
         .context("make appsink")?;
 
     let pipeline = gst::Pipeline::new();
-    pipeline.add(&pipewire).context("add pipewiresrc")?;
     pipeline.add(&rate).context("add videorate")?;
     pipeline.add(&convert).context("add videoconvert")?;
     pipeline.add(&sink).context("add appsink")?;
 
-    pipewire
-        .link(&rate)
-        .context("link pipewiresrc -> videorate")?;
+    if composite {
+        let compositor = gst::ElementFactory::make("compositor")
+            .build()
+            .context("make compositor")?;
+        pipeline.add(&compositor).context("add compositor")?;
+        for (index, (node, rect)) in desktop_streams.iter().enumerate() {
+            let raw_fd = fds[index].as_raw_fd();
+            let src = gst::ElementFactory::make("pipewiresrc")
+                .property("fd", raw_fd)
+                .property("path", node.to_string())
+                .property("client-name", "mst")
+                .property("do-timestamp", true)
+                .build()
+                .with_context(|| format!("make pipewiresrc #{index}"))?;
+            pipeline.add(&src).context("add pipewiresrc")?;
+            let sink_pad = compositor
+                .request_pad_simple(&format!("sink_{index}"))
+                .ok_or_else(|| anyhow!("compositor: нет свободного sink-пада #{index}"))?;
+            sink_pad.set_property("xpos", rect[0].saturating_sub(bounds[0]));
+            sink_pad.set_property("ypos", rect[1].saturating_sub(bounds[1]));
+            sink_pad.set_property("width", rect[2]);
+            sink_pad.set_property("height", rect[3]);
+            let src_pad = src
+                .static_pad("src")
+                .ok_or_else(|| anyhow!("pipewiresrc: нет src-пада"))?;
+            src_pad
+                .link(&sink_pad)
+                .context("link pipewiresrc -> compositor")?;
+        }
+        compositor
+            .link(&rate)
+            .context("link compositor -> videorate")?;
+    } else {
+        let (node, _) = desktop_streams[0];
+        let raw_fd = fds[0].as_raw_fd();
+        let pipewire = gst::ElementFactory::make("pipewiresrc")
+            .property("fd", raw_fd)
+            .property("path", node.to_string())
+            .property("client-name", "mst")
+            .property("do-timestamp", true)
+            .build()
+            .context("make pipewiresrc")?;
+        pipeline.add(&pipewire).context("add pipewiresrc")?;
+        pipewire
+            .link(&rate)
+            .context("link pipewiresrc -> videorate")?;
+    }
     let rate_caps = gst::Caps::builder("video/x-raw")
         .field("framerate", gst::Fraction::new(CAPTURE_FPS, 1))
         .build();
@@ -400,7 +466,7 @@ async fn setup(
         ));
     }
 
-    Ok((pipeline, appsink, fd, region_reset))
+    Ok((pipeline, appsink, fds, region_reset))
 }
 
 /// Whether a saved [`Region`] still fits a stream of `stream` size.
@@ -417,7 +483,51 @@ fn region_fits(region: Region, stream: (i32, i32)) -> bool {
     w > 0 && h > 0 && x >= 0 && y >= 0 && x + w <= sw && y + h <= sh
 }
 
-/// True when the portal error means «the user closed / cancelled the dialog».
+/// Общий прямоугольник нескольких мониторов в глобальных физических пикселях.
+///
+/// Возвращает `[x, y, w, h]` — bounding box виртуального рабочего стола.
+/// Например, монитор 1 `0,0 1920x1080` и монитор 2 `1920,0 1920x1080`
+/// дают `[0, 0, 3840, 1080]`.
+pub fn desktop_bounds(rects: &[[i32; 4]]) -> Option<[i32; 4]> {
+    if !rects.iter().any(|r| r[2] > 0 && r[3] > 0) {
+        return None;
+    }
+    let min_x = rects.iter().map(|r| r[0]).min()?;
+    let min_y = rects.iter().map(|r| r[1]).min()?;
+    let max_x = rects
+        .iter()
+        .filter(|r| r[2] > 0 && r[3] > 0)
+        .map(|r| r[0].saturating_add(r[2]))
+        .max()?;
+    let max_y = rects
+        .iter()
+        .filter(|r| r[2] > 0 && r[3] > 0)
+        .map(|r| r[1].saturating_add(r[3]))
+        .max()?;
+    Some([min_x, min_y, (max_x - min_x).max(0), (max_y - min_y).max(0)])
+}
+
+/// Геометрия потока портала: позиция и размер в глобальных физических px.
+type StreamGeometry = (Option<(i32, i32)>, Option<(i32, i32)>);
+
+/// Разложить потоки портала в прямоугольники мониторов.
+///
+/// Если позиция потока неизвестна, мониторы выстраиваются слева направо.
+fn stream_desktop_rects(streams: &[StreamGeometry]) -> Vec<[i32; 4]> {
+    let mut rects = Vec::with_capacity(streams.len());
+    let mut next_x = 0;
+    for (position, size) in streams {
+        let (w, h) = size.unwrap_or((0, 0));
+        if w <= 0 || h <= 0 {
+            continue;
+        }
+        let (x, y) = position.unwrap_or((next_x, 0));
+        rects.push([x, y, w, h]);
+        next_x = x.saturating_add(w);
+    }
+    rects
+}
+
 ///
 /// A cancelled picker is not a capture failure: it must not burn the restart
 /// budget nor loop forever, it only shows a status and waits for a new request.
@@ -622,6 +732,33 @@ fn region_bounds(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Два монитора слева направо образуют общий холст 3840×1080; выделение
+    /// на втором мониторе смещается ровно на ширину первого.
+    #[test]
+    fn multiple_monitors_form_one_desktop_canvas() {
+        let rects = [[0, 0, 1920, 1080], [1920, 0, 1920, 1080]];
+        assert_eq!(desktop_bounds(&rects), Some([0, 0, 3840, 1080]));
+        // Выделение (2000,100,400,300) на втором мониторе в глобальных px
+        // относительно общего холста остаётся x=2000, y=100.
+        let origin = desktop_bounds(&rects).map(|b| (b[0], b[1])).unwrap();
+        assert_eq!((2000 - origin.0, 100 - origin.1), (2000, 100));
+
+        // Позиции потоков без координат выстраиваются слева направо.
+        let streams = vec![
+            (None, Some((1920, 1080))),
+            (None, Some((2560, 1440))),
+        ];
+        assert_eq!(
+            stream_desktop_rects(&streams),
+            vec![[0, 0, 1920, 1080], [1920, 0, 2560, 1440]]
+        );
+        let bounds = desktop_bounds(&stream_desktop_rects(&streams)).unwrap();
+        assert_eq!(bounds, [0, 0, 4480, 1440]);
+        // Пустой/невалидный список не паникует.
+        assert_eq!(desktop_bounds(&[]), None);
+        assert_eq!(desktop_bounds(&[[0, 0, 0, 0]]), None);
+    }
 
     #[test]
     fn no_region_means_the_whole_frame() {

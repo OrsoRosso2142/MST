@@ -44,12 +44,12 @@ pub const WINDOW_SIZE: (f32, f32) = (744.0, 520.0);
 pub const MIN_WINDOW_SIZE: (f32, f32) = (528.0, 400.0);
 
 /// Версия программы, отображаемая в заголовке окна и статус-баре.
-pub const VERSION_LABEL: &str = "0.84";
+pub const VERSION_LABEL: &str = "0.85";
 
 /// Отступ версии в статус-баре от треугольного ресайз-грипа (точки).
 ///
 /// Грип занимает правые [`theme::RESIZE_GRIP`] px, ещё 19 px — чёткий зазор,
-/// чтобы надпись `ver. 0.84` не упиралась в уголок окна (версия 0.84).
+/// чтобы надпись `ver. 0.85` не упиралась в уголок окна (версия 0.85).
 pub const STATUS_VERSION_GAP: f32 = 19.0;
 
 /// Родительская директория файла для кнопки «Открыть папку» в «О программе».
@@ -293,30 +293,6 @@ impl TranslatorApp {
         }
     }
 
-    /// Строка редактирования одной горячей клавиши.
-    fn hotkey_row(
-        &self,
-        ui: &mut egui::Ui,
-        label: &str,
-        value: &str,
-        hint: &str,
-        set: impl FnOnce(&mut config::HotkeysConfig, String),
-    ) {
-        ui.horizontal(|ui| {
-            ui.label(label);
-            let mut combo = value.to_string();
-            let response = theme::text_edit(ui, &mut combo, 130.0, false, hint);
-            let valid_now = config::parse_hotkey(&combo).is_some();
-            if response.changed() && valid_now {
-                let new_value = combo.clone();
-                self.save_hotkeys(|c| set(c, new_value));
-            }
-            if !valid_now {
-                ui.colored_label(theme::ERROR_TEXT, "не распознано");
-            }
-        });
-    }
-
     fn save_translate(&self, f: impl FnOnce(&mut TranslateConfig)) {
         if let Err(e) = self.store.update(|c| f(&mut c.translate)) {
             tracing::warn!("не удалось сохранить настройки перевода: {e:#}");
@@ -420,9 +396,33 @@ impl TranslatorApp {
             s.one_shot_translate = one_shot;
         }
         self.shared.set_mode(Mode::Selecting);
-        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Transparent(true));
+        let cfg = self.store.snapshot();
+        // X11/XWayland: растягиваем селектор на весь виртуальный рабочий стол
+        // (все мониторы). На Wayland композитор ограничивает fullscreen одним
+        // экраном, поэтому основной вьюпорт полноэкранный, а остальные
+        // мониторы получают дополнительные вьюпорты в overlay_paint.
+        if !overlay_paint::wayland_session()
+            && let (Some((px, py)), Some((sw, sh)), Some(scale)) =
+                (cfg.stream_position, cfg.stream_size, cfg.scale)
+            && scale > 0.0
+        {
+            let ppp = scale as f32;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Transparent(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+                px as f32 / ppp,
+                py as f32 / ppp,
+            )));
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                sw as f32 / ppp,
+                sh as f32 / ppp,
+            )));
+        } else {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Transparent(true));
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
             egui::WindowLevel::AlwaysOnTop,
@@ -942,14 +942,23 @@ impl eframe::App for TranslatorApp {
         );
         self.draw_close_confirm(&ctx);
 
-        // Локальный перехват горячей клавиши разового перевода области
-        // (версия 0.83): работает и без XDG-портала. В системных настройках
-        // GNOME / KDE ту же команду можно назначить на
-        // `./MST_0.84 --snip-translate`.
+        // Локальный перехват горячих клавиш MST (работает и без XDG-портала;
+        // при скрытом окне глобальные сочетания регистрируются через портал
+        // или GNOME gsettings). Порядок важен: сначала разовый перевод области.
         if mode == Mode::Running && !ctx.egui_wants_keyboard_input() {
-            let combo = self.store.snapshot().hotkeys.snip_translate;
-            if hotkey_pressed(&ctx, &combo) {
+            let keys = self.store.snapshot().hotkeys;
+            if hotkey_pressed(&ctx, &keys.snip_translate) {
                 self.start_snip_translate(&ctx);
+            } else if hotkey_pressed(&ctx, &keys.translate_now) {
+                self.translate_now();
+            } else if hotkey_pressed(&ctx, &keys.show_hide) {
+                self.handle_command(Command::ShowHide, &ctx);
+            } else if hotkey_pressed(&ctx, &keys.overlay) {
+                self.handle_command(Command::ToggleOverlay, &ctx);
+            } else if hotkey_pressed(&ctx, &keys.pause) {
+                self.handle_command(Command::PauseResume, &ctx);
+            } else if hotkey_pressed(&ctx, &keys.select_area) {
+                self.handle_command(Command::SelectArea, &ctx);
             }
         }
 
@@ -1013,11 +1022,11 @@ mod tests {
         assert!((w / 620.0 - 1.2).abs() < 1e-3, "прирост {}", w / 620.0);
     }
 
-    /// Версия `0.84` отображается в заголовке и статус-баре, а отступ надписи
-    /// `ver. 0.84` от ресайз-грипа — 18–20 px.
+    /// Версия `0.85` отображается в заголовке и статус-баре, а отступ надписи
+    /// `ver. 0.85` от ресайз-грипа — 18–20 px.
     #[test]
-    fn version_and_status_bar_spacing_match_0_84() {
-        assert_eq!(VERSION_LABEL, "0.84");
+    fn version_and_status_bar_spacing_match_0_85() {
+        assert_eq!(VERSION_LABEL, "0.85");
         assert!(
             (18.0..=20.0).contains(&STATUS_VERSION_GAP),
             "отступ {} px вне диапазона 18–20",

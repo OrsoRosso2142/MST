@@ -166,14 +166,31 @@ fn main() -> anyhow::Result<()> {
     let window_icon = icon::shared();
 
     let viewport = if need_selection {
-        egui::ViewportBuilder::default()
+        let mut builder = egui::ViewportBuilder::default()
             .with_title("MST — выбор области")
             .with_app_id(icon::APP_ID)
-            .with_fullscreen(true)
             .with_transparent(true)
             .with_decorations(false)
             .with_window_level(egui::WindowLevel::AlwaysOnTop)
-            .with_icon(window_icon.clone())
+            .with_icon(window_icon.clone());
+        let wayland = std::env::var("XDG_SESSION_TYPE")
+            .map(|v| v.eq_ignore_ascii_case("wayland"))
+            .unwrap_or(false)
+            || std::env::var_os("WAYLAND_DISPLAY").is_some();
+        if !wayland
+            && let (Some((px, py)), Some((sw, sh)), Some(scale)) =
+                (cfg.stream_position, cfg.stream_size, cfg.scale)
+            && scale > 0.0
+        {
+            let ppp = scale as f32;
+            builder = builder
+                .with_fullscreen(false)
+                .with_position(egui::pos2(px as f32 / ppp, py as f32 / ppp))
+                .with_inner_size([sw as f32 / ppp, sh as f32 / ppp]);
+        } else {
+            builder = builder.with_fullscreen(true);
+        }
+        builder
     } else {
         let mut viewport = egui::ViewportBuilder::default()
             .with_title("MST")

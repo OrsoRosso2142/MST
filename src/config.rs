@@ -331,6 +331,10 @@ pub struct HotkeysConfig {
     pub translate_now: String,
     /// Одноразовый перевод произвольной области экрана (версия 0.83).
     pub snip_translate: String,
+    /// Включить / выключить оверлей перевода.
+    pub overlay: String,
+    /// Пауза / старт автоперевода.
+    pub pause: String,
 }
 
 impl Default for HotkeysConfig {
@@ -342,6 +346,8 @@ impl Default for HotkeysConfig {
             // Свободная комбинация, не совпадающая с остальными действиями
             // MST и с системным переключением раскладки.
             snip_translate: "Alt+Q".to_string(),
+            overlay: "Ctrl+Alt+O".to_string(),
+            pause: "Ctrl+Alt+P".to_string(),
         }
     }
 }
@@ -1090,9 +1096,13 @@ mod tests {
             &cfg.hotkeys.show_hide,
             &cfg.hotkeys.select_area,
             &cfg.hotkeys.translate_now,
+            &cfg.hotkeys.overlay,
+            &cfg.hotkeys.pause,
         ] {
             assert_ne!(parse_hotkey(combo), Some(snip.clone()));
         }
+        assert_eq!(cfg.hotkeys.overlay, "Ctrl+Alt+O");
+        assert_eq!(cfg.hotkeys.pause, "Ctrl+Alt+P");
     }
 
     /// Блок горячих клавиш сохраняется и читается без потерь (версия 0.83).

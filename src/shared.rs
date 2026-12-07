@@ -24,6 +24,9 @@ pub struct Shared {
     /// Будит capture-поток, который ждёт запрос смены источника после отмены
     /// диалога портала (без опроса и без цикла перезапусков).
     reselect: Arc<tokio::sync::Notify>,
+    /// Будит поток глобальных шорткатов для открытия системного диалога
+    /// настройки сочетаний (`ConfigureShortcuts`).
+    configure_shortcuts: Arc<tokio::sync::Notify>,
     /// Lock-free зеркало [`State::paused`] (обновляется в [`Shared::set_paused`]).
     paused: Arc<AtomicBool>,
     /// Монотонное поколение последней задачи основного перевода. Новая задача
@@ -144,6 +147,19 @@ pub struct OverlayItem {
     pub source: String,
 }
 
+/// Состояние выделения на дополнительных мониторах (нативное Wayland, где
+/// один fullscreen-вьюпорт не может покрыть все экраны).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MultiSelectState {
+    /// Начало и текущая точка в глобальных физических пикселях.
+    pub start: Option<(i32, i32)>,
+    pub current: Option<(i32, i32)>,
+    /// Пользователь отпустил кнопку мыши — прямоугольник готов.
+    pub released: bool,
+    /// Выделение отменено (Esc / правая кнопка).
+    pub cancelled: bool,
+}
+
 /// The actual state guarded by [`Shared`].
 pub struct State {
     /// Human-readable status line shown in the GUI.
@@ -217,6 +233,9 @@ pub struct State {
     pub paused: bool,
     /// Одноразовый запрос на повторный выбор монитора / окна в портале.
     pub reselect_source: bool,
+    /// Одноразовый запрос открыть системный диалог настройки глобальных
+    /// сочетаний клавиш XDG-портала.
+    pub configure_shortcuts: bool,
     /// Режим одноразового выделения области для перевода (лёгкое затемнение
     /// экрана, версия 0.83). В отличие от обычного выбора, область не
     /// сохраняется в [`Config::region`] и не включает постоянный мониторинг.
@@ -226,6 +245,11 @@ pub struct State {
     pub one_shot_region: Option<Region>,
     /// Одноразовый запрос вывода окна перевода на передний план.
     pub translation_focus: bool,
+    /// Прямоугольники всех мониторов (физические пиксели общего рабочего
+    /// стола). Селектор области рисует затемнение на каждом из них.
+    pub monitors: Vec<[i32; 4]>,
+    /// Выделение на дополнительных мониторах (Wayland, несколько экранов).
+    pub multi_select: MultiSelectState,
     /// Актуальный экранный прямоугольник главного окна MST (физические
     /// пиксели рабочего стола, `[x, y, w, h]`), пока оно видимо. OCR-воркер
     /// закрашивает его в кадре, чтобы не распознавать собственный интерфейс.
@@ -299,9 +323,12 @@ impl Default for State {
             // и окно ручного перевода работают и в этом режиме.
             paused: true,
             reselect_source: false,
+            configure_shortcuts: false,
             one_shot_translate: false,
             one_shot_region: None,
             translation_focus: false,
+            monitors: Vec::new(),
+            multi_select: MultiSelectState::default(),
             main_window_rect: None,
             translation_window_rect: None,
             manual_window_rect: None,
@@ -325,6 +352,7 @@ impl Shared {
         let shared = Self {
             state: Arc::new(Mutex::new(State::default())),
             reselect: Arc::new(tokio::sync::Notify::new()),
+            configure_shortcuts: Arc::new(tokio::sync::Notify::new()),
             // `State::default()` стартует на паузе.
             paused: Arc::new(AtomicBool::new(true)),
             translation_task: Arc::new(AtomicU64::new(0)),
@@ -481,6 +509,16 @@ impl Shared {
         std::mem::take(&mut self.lock().translation_focus)
     }
 
+    /// Сообщить прямоугольники всех мониторов виртуального рабочего стола.
+    pub fn set_monitors(&self, monitors: Vec<[i32; 4]>) {
+        self.lock().monitors = monitors;
+    }
+
+    /// Прямоугольники мониторов (копия, без удержания мьютекса).
+    pub fn monitors(&self) -> Vec<[i32; 4]> {
+        self.lock().monitors.clone()
+    }
+
     /// Publish a finished OCR result.
     pub fn set_ocr_result(&self, lines: Vec<TextLine>, paragraphs: Vec<Paragraph>) {
         let mut s = self.lock();
@@ -502,6 +540,27 @@ impl Shared {
     /// Забрать запрос повтора (одноразовый флаг).
     pub fn take_ocr_retry(&self) -> bool {
         std::mem::take(&mut self.lock().ocr_retry)
+    }
+
+    /// Попросить открыть системный диалог настройки глобальных шорткатов.
+    pub fn request_configure_shortcuts(&self) {
+        self.lock().configure_shortcuts = true;
+        self.configure_shortcuts.notify_one();
+    }
+
+    /// Забрать запрос настройки шорткатов (одноразовый флаг).
+    pub fn take_configure_shortcuts(&self) -> bool {
+        std::mem::take(&mut self.lock().configure_shortcuts)
+    }
+
+    /// Дождаться запроса настройки шорткатов портала.
+    pub async fn wait_configure_shortcuts(&self) {
+        loop {
+            if self.take_configure_shortcuts() {
+                return;
+            }
+            self.configure_shortcuts.notified().await;
+        }
     }
 
     /// Попросить OCR-воркер выполнить полный цикл распознавания → перевод даже
