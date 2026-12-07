@@ -270,17 +270,29 @@ pub fn ensure_models_profile(
     // с явным таймаутом.
     let client =
         crate::translate::proxy::build_download_client(proxy, password, DOWNLOAD_TIMEOUT)?;
-    download_if_missing(&client, &paths.det, DET_URL, DET_SHA256)?;
+    download_if_missing(&client, &paths.det, DET_URL, DET_SHA256, MODEL_MIN_BYTES)?;
     let Some(rec) = lang_rec(lang) else {
-        download_if_missing(&client, &paths.rec, REC_URL, REC_SHA256)?;
-        download_if_missing(&client, &paths.dict, DICT_URL, DICT_SHA256)?;
+        download_if_missing(&client, &paths.rec, REC_URL, REC_SHA256, MODEL_MIN_BYTES)?;
+        download_if_missing(&client, &paths.dict, DICT_URL, DICT_SHA256, DICT_MIN_BYTES)?;
         return Ok(paths);
     };
     // Языковой распознаватель кладётся рядом, чтобы не затирать встроенный;
     // при выбранном языке используется всегда, а не «если найдётся».
     let lang_paths = language_rec_paths(&dir, true, paths, lang);
-    download_if_missing(&client, &lang_paths.rec, rec.rec_url, rec.rec_sha256)?;
-    download_if_missing(&client, &lang_paths.dict, rec.dict_url, rec.dict_sha256)?;
+    download_if_missing(
+        &client,
+        &lang_paths.rec,
+        rec.rec_url,
+        rec.rec_sha256,
+        MODEL_MIN_BYTES,
+    )?;
+    download_if_missing(
+        &client,
+        &lang_paths.dict,
+        rec.dict_url,
+        rec.dict_sha256,
+        DICT_MIN_BYTES,
+    )?;
     tracing::info!(
         lang,
         recognizer = rec.id,
@@ -291,18 +303,24 @@ pub fn ensure_models_profile(
     Ok(lang_paths)
 }
 
+/// Минимальный размер «уже скачанной» модели (ONNX-файлы — мегабайты).
+const MODEL_MIN_BYTES: u64 = 1024 * 1024;
+/// Минимальный размер «уже скачанного» словаря: `dict_cyrillic.txt` занимает
+/// всего ~410 байт, поэтому общий порог в 1 КБ здесь недопустим — иначе словарь
+/// скачивался бы заново при каждом запуске OCR (и падал бы без сети).
+const DICT_MIN_BYTES: u64 = 64;
+
 /// Скачать файл, если его нет: потоково в `.part`, сверка SHA-256 и атомарный
 /// `rename`. Файл с несовпавшей контрольной суммой удаляется и считается
-/// ошибкой.
+/// ошибкой. Уже существующий файл принимается, если он не меньше `min_bytes`.
 fn download_if_missing(
     client: &reqwest::blocking::Client,
     path: &Path,
     url: &str,
     sha256: &str,
+    min_bytes: u64,
 ) -> Result<()> {
-    if let Ok(meta) = fs::metadata(path)
-        && meta.len() > 1024
-    {
+    if !needs_download(path, min_bytes) {
         return Ok(());
     }
     tracing::info!(%url, dest = ?path, "downloading OCR model");
@@ -343,6 +361,14 @@ fn download_if_missing(
     fs::rename(&tmp, path).with_context(|| format!("rename into {path:?}"))?;
     tracing::info!(dest = ?path, bytes = written, "model downloaded");
     Ok(())
+}
+
+/// Нужно ли скачивать файл: его нет или он подозрительно мал (обрыв загрузки).
+fn needs_download(path: &Path, min_bytes: u64) -> bool {
+    match fs::metadata(path) {
+        Ok(meta) => meta.len() < min_bytes,
+        Err(_) => true,
+    }
 }
 
 /// SHA-256 в нижнем hex-регистре.
@@ -504,6 +530,26 @@ mod tests {
         assert!(has(|c| c == 'Ё'), "нет Ё");
         assert!(has(|c| c == 'ё'), "нет ё");
         assert!(dict.last().is_some_and(|s| s == " "), "нет класса пробела");
+    }
+
+    /// Словарь кириллицы (~410 байт) не должен считаться «битым» файлом:
+    /// иначе он скачивался бы заново при каждом запуске OCR.
+    #[test]
+    fn small_dictionaries_are_not_re_downloaded() {
+        let dir = std::env::temp_dir().join("mst-download-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let dict = dir.join("dict_cyrillic.txt");
+        std::fs::write(&dict, [b'x'; 410]).unwrap();
+
+        assert!(!needs_download(&dict, DICT_MIN_BYTES));
+        // Модель такого размера — явно обрыв загрузки.
+        assert!(needs_download(&dict, MODEL_MIN_BYTES));
+        // Отсутствующий файл скачивается всегда.
+        assert!(needs_download(&dir.join("missing.onnx"), DICT_MIN_BYTES));
+        // Пустой/огрызок словаря — тоже.
+        std::fs::write(&dict, b"").unwrap();
+        assert!(needs_download(&dict, DICT_MIN_BYTES));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

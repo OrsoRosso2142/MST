@@ -155,8 +155,8 @@ fn main() -> anyhow::Result<()> {
     } else {
         let mut viewport = egui::ViewportBuilder::default()
             .with_title("MST")
-            .with_inner_size([620.0, 520.0])
-            .with_min_inner_size([440.0, 400.0])
+            .with_inner_size([app::WINDOW_SIZE.0, app::WINDOW_SIZE.1])
+            .with_min_inner_size([app::MIN_WINDOW_SIZE.0, app::MIN_WINDOW_SIZE.1])
             .with_resizable(true)
             .with_transparent(true)
             .with_decorations(false)

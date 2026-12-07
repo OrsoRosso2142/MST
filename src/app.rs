@@ -33,6 +33,17 @@ enum SettingsTab {
     System,
 }
 
+/// Стартовый размер главного окна (точки).
+///
+/// Ширина — прежние 620 px, увеличенные на 20 % (620 · 1.2 = 744 px): строка
+/// кнопок и чекбоксов тулбара (`Выбрать область` … `Сквозной клик`, `Превью`)
+/// помещается целиком, правый край окна больше не обрезает последний чекбокс.
+pub const WINDOW_SIZE: (f32, f32) = (744.0, 520.0);
+
+/// Минимальный размер главного окна (точки): ширина тоже +20 %
+/// (440 · 1.2 = 528 px), чтобы при сжатии элементы не вылезали за границу.
+pub const MIN_WINDOW_SIZE: (f32, f32) = (528.0, 400.0);
+
 impl SettingsTab {
     /// Подписи вкладок в порядке отображения.
     const ALL: [(SettingsTab, &'static str); 5] = [
@@ -288,7 +299,10 @@ impl TranslatorApp {
         self.shared.set_mode(Mode::Running);
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(620.0, 520.0)));
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+            WINDOW_SIZE.0,
+            WINDOW_SIZE.1,
+        )));
         ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(
             self.shared.lock().passthrough,
         ));
@@ -762,7 +776,7 @@ impl TranslatorApp {
             }
         }
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(format!("FPS: {fps:.1}"));
             ui.label(format!("кадров: {total}"));
             theme::separator_vertical(ui);
@@ -772,7 +786,9 @@ impl TranslatorApp {
             ui.colored_label(theme::ERROR_TEXT, format!("Ошибка: {err}"));
         }
 
-        ui.horizontal(|ui| {
+        // Кнопки и чекбоксы переносятся на следующую строку при сужении окна
+        // (`horizontal_wrapped`), поэтому правый край ничего не обрезает.
+        ui.horizontal_wrapped(|ui| {
             if theme::button(ui, "Выбрать область").clicked() {
                 self.enter_selector(ui.ctx());
             }
@@ -811,7 +827,7 @@ impl TranslatorApp {
             .map(|r| format!("x={} y={} {}×{} px", r.x, r.y, r.w, r.h))
             .unwrap_or_else(|| "не задана".to_owned());
         // Смена источника в два клика: кнопка рядом с текущим разрешением.
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             if theme::button(ui, "Сменить монитор / окно…").clicked() {
                 self.request_reselect_source();
             }
@@ -900,7 +916,7 @@ impl TranslatorApp {
             )
         };
         theme::group_box(ui, "Распознанный текст (OCR)", |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(format!("{ocr_status} · прогонов: {ocr_runs}"));
                 if theme::button(ui, "Повторить загрузку моделей").clicked() {
                     self.shared.request_ocr_retry();
@@ -964,7 +980,7 @@ impl TranslatorApp {
                     self.save_translate(|c| c.target_lang = code.to_string());
                 }
             });
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if theme::button_enabled(ui, "Перевести сейчас", has_ocr).clicked() {
                     self.translate_now();
                 }
@@ -1823,5 +1839,22 @@ mod tests {
                 ["dog".to_string(), "пёс".to_string()],
             ]
         );
+    }
+
+    /// Главное окно стало на 20 % шире: 620 → 744 px, минимальное 440 → 528 px.
+    #[test]
+    fn window_is_twenty_percent_wider() {
+        let (w, h) = WINDOW_SIZE;
+        let (min_w, min_h) = MIN_WINDOW_SIZE;
+
+        assert!((w - 620.0 * 1.2).abs() < 1e-3, "ширина {w}");
+        assert!((h - 520.0).abs() < 1e-3, "высота {h}");
+        assert!((min_w - 440.0 * 1.2).abs() < 1e-3, "мин. ширина {min_w}");
+        assert!((min_h - 400.0).abs() < 1e-3, "мин. высота {min_h}");
+        assert!(min_w < w && min_h < h);
+
+        // Запас справа: тулбар с кнопками и чекбоксами шире прежних 620 px.
+        assert!(w >= 744.0, "ширина {w} не покрывает тулбар");
+        assert!((w / 620.0 - 1.2).abs() < 1e-3, "прирост {}", w / 620.0);
     }
 }
