@@ -1,0 +1,517 @@
+//! Shared state between the capture worker thread(s) and the egui GUI thread.
+//!
+//! Stage 0 only needs a tiny piece of state: FPS, frame counter, last captured
+//! frame and a couple of flags driving the eframe viewport commands.
+
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// Cloneable handle to the shared state (a reference-counted mutex).
+#[derive(Clone)]
+pub struct Shared {
+    state: Arc<Mutex<State>>,
+    /// Будит capture-поток, который ждёт запрос смены источника после отмены
+    /// диалога портала (без опроса и без цикла перезапусков).
+    reselect: Arc<tokio::sync::Notify>,
+}
+
+/// What the UI is currently doing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Mode {
+    /// Full-screen overlay is up so the user can drag a capture region.
+    Selecting,
+    /// Normal window showing capture stats and the cropped preview.
+    Running,
+}
+
+/// Commands issued by the tray, global shortcuts or the CLI socket.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Command {
+    ShowHide,
+    SelectArea,
+    TranslateNow,
+    ToggleOverlay,
+    PauseResume,
+    Quit,
+}
+
+impl Command {
+    /// Parse the wire/CLI name of a command.
+    pub fn parse(s: &str) -> Option<Command> {
+        match s.trim() {
+            "toggle" | "show-hide" => Some(Command::ShowHide),
+            "select-area" => Some(Command::SelectArea),
+            "translate-now" => Some(Command::TranslateNow),
+            "overlay" => Some(Command::ToggleOverlay),
+            "pause" => Some(Command::PauseResume),
+            "quit" => Some(Command::Quit),
+            _ => None,
+        }
+    }
+
+    /// The wire/CLI name of this command.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Command::ShowHide => "toggle",
+            Command::SelectArea => "select-area",
+            Command::TranslateNow => "translate-now",
+            Command::ToggleOverlay => "overlay",
+            Command::PauseResume => "pause",
+            Command::Quit => "quit",
+        }
+    }
+}
+
+/// A recognised text line with its bounding box (region-local physical px).
+#[derive(Clone, Debug)]
+pub struct TextLine {
+    pub text: String,
+    pub conf: f32,
+    pub rect: [i32; 4],
+}
+
+/// Several lines merged into a paragraph.
+#[derive(Clone, Debug)]
+pub struct Paragraph {
+    pub text: String,
+    pub rect: [i32; 4],
+}
+
+/// One completed translation (newest entries are at the front of the list).
+#[derive(Clone, Debug)]
+pub struct HistoryEntry {
+    pub source: String,
+    pub translation: String,
+    pub engine: String,
+    pub cached: bool,
+}
+
+/// A translated block to paint in the overlay, positioned by its source box
+/// (region-local physical pixels).
+#[derive(Clone, Debug)]
+pub struct OverlayItem {
+    pub rect: [i32; 4],
+    /// Translated text.
+    pub text: String,
+    /// Original OCR text (shown when «Показывать исходный текст» is on).
+    pub source: String,
+}
+
+/// The actual state guarded by [`Shared`].
+pub struct State {
+    /// Human-readable status line shown in the GUI.
+    pub status: String,
+    /// Fatal error, if the screencast/capture pipeline failed.
+    pub error: Option<String>,
+    /// Frames per second (rolling 1 second window).
+    pub fps: f32,
+    /// Total number of captured frames.
+    pub frames_total: u64,
+    /// Width of the last captured frame (physical pixels).
+    pub width: usize,
+    /// Height of the last captured frame (physical pixels).
+    pub height: usize,
+    /// Last captured frame as an RGBA image, ready for an egui texture.
+    pub last_frame: Option<egui::ColorImage>,
+    /// Whether mouse passthrough (click-through) is currently enabled.
+    pub passthrough: bool,
+    /// Whether the window is currently pinned on top of other windows.
+    pub always_on_top: bool,
+    /// What the UI is doing (selecting a region vs. running).
+    pub mode: Mode,
+    /// Physical size (px) of the captured PipeWire stream, once known.
+    pub stream_size: Option<(i32, i32)>,
+    /// Latest OCR result (garbage-filtered, reading order).
+    pub ocr_lines: Vec<TextLine>,
+    /// Merged paragraphs from the latest OCR run.
+    pub ocr_paragraphs: Vec<Paragraph>,
+    /// Number of completed OCR runs.
+    pub ocr_runs: u64,
+    /// OCR subsystem status line.
+    pub ocr_status: String,
+    /// Запрос на повторную инициализацию OCR (кнопка «Повторить»).
+    pub ocr_retry: bool,
+    /// Latest translation text.
+    pub translation: Option<String>,
+    /// Engine that produced the latest translation.
+    pub translation_engine: String,
+    /// Translation subsystem status line.
+    pub translation_status: String,
+    /// Translation error, if any.
+    pub translation_error: Option<String>,
+    /// Whether a translation request is currently in flight.
+    pub translating: bool,
+    /// Token of the task that owns [`State::translating`].
+    ///
+    /// A cancelled/stale task must not clear the flag of a newer one, so the
+    /// worker stores its task id here and only the owner may reset the flag.
+    pub translating_task: Option<u64>,
+    /// Translation history, newest first.
+    pub history: Vec<HistoryEntry>,
+    /// Translated blocks to paint in the overlay.
+    pub overlay_items: Vec<OverlayItem>,
+    /// Whether the overlay window is shown.
+    pub overlay_enabled: bool,
+    /// When set, the overlay renders fully transparent until this instant
+    /// (fallback anti-self-recognition: capture a clean frame).
+    pub overlay_blank_until: Option<Instant>,
+    /// Pending control commands (tray / global shortcuts / CLI socket).
+    pub commands: Vec<Command>,
+    /// Whether capture → OCR is paused.
+    pub paused: bool,
+    /// Одноразовый запрос на повторный выбор монитора / окна в портале.
+    pub reselect_source: bool,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            status: "инициализация…".to_owned(),
+            error: None,
+            fps: 0.0,
+            frames_total: 0,
+            width: 0,
+            height: 0,
+            last_frame: None,
+            passthrough: false,
+            always_on_top: true,
+            mode: Mode::Running,
+            stream_size: None,
+            ocr_lines: Vec::new(),
+            ocr_paragraphs: Vec::new(),
+            ocr_runs: 0,
+            ocr_status: "ожидание".to_owned(),
+            ocr_retry: false,
+            translation: None,
+            translation_engine: String::new(),
+            translation_status: "ожидание".to_owned(),
+            translation_error: None,
+            translating: false,
+            translating_task: None,
+            history: Vec::new(),
+            overlay_items: Vec::new(),
+            overlay_enabled: false,
+            overlay_blank_until: None,
+            commands: Vec::new(),
+            paused: false,
+            reselect_source: false,
+        }
+    }
+}
+
+impl Shared {
+    /// Create a fresh shared state handle.
+    pub fn new() -> Self {
+        Self {
+            state: Arc::new(Mutex::new(State::default())),
+            reselect: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    /// Lock and access the state.
+    pub fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().expect("shared state mutex poisoned")
+    }
+
+    /// Update the status line.
+    pub fn set_status(&self, msg: impl Into<String>) {
+        self.lock().status = msg.into();
+    }
+
+    /// Record a fatal error and log it.
+    pub fn set_error(&self, msg: impl Into<String>) {
+        let msg = msg.into();
+        tracing::error!("{msg}");
+        let mut s = self.lock();
+        s.error = Some(msg);
+        s.status = "остановлено (stopped)".to_owned();
+    }
+
+    /// Switch the UI mode.
+    pub fn set_mode(&self, mode: Mode) {
+        self.lock().mode = mode;
+    }
+
+    /// Record the physical size of the captured PipeWire stream.
+    pub fn set_stream_size(&self, size: (i32, i32)) {
+        self.lock().stream_size = Some(size);
+    }
+
+    /// Попросить capture-поток заново открыть диалог выбора монитора / окна.
+    ///
+    /// Флаг одноразовый: его забирает [`Shared::take_reselect_source`], поэтому
+    /// одно нажатие кнопки даёт ровно один повторный выбор источника.
+    pub fn request_reselect_source(&self) {
+        self.lock().reselect_source = true;
+        // Будим capture-поток, если он ждёт запроса после отмены диалога.
+        self.reselect.notify_one();
+    }
+
+    /// Забрать запрос смены источника (одноразовый флаг).
+    pub fn take_reselect_source(&self) -> bool {
+        std::mem::take(&mut self.lock().reselect_source)
+    }
+
+    /// Есть ли необработанный запрос смены источника (флаг не сбрасывается).
+    pub fn reselect_requested(&self) -> bool {
+        self.lock().reselect_source
+    }
+
+    /// Дождаться запроса смены источника.
+    ///
+    /// Используется capture-потоком после отмены диалога портала: вместо
+    /// бесконечного цикла перезапусков поток спокойно ждёт, пока пользователь
+    /// нажмёт «Сменить монитор / окно…» ещё раз.
+    pub async fn wait_reselect_source(&self) {
+        loop {
+            if self.reselect_requested() {
+                return;
+            }
+            self.reselect.notified().await;
+        }
+    }
+
+    /// Publish a finished OCR result.
+    pub fn set_ocr_result(&self, lines: Vec<TextLine>, paragraphs: Vec<Paragraph>) {
+        let mut s = self.lock();
+        s.ocr_lines = lines;
+        s.ocr_paragraphs = paragraphs;
+        s.ocr_runs += 1;
+    }
+
+    /// Update the OCR status line.
+    pub fn set_ocr_status(&self, msg: impl Into<String>) {
+        self.lock().ocr_status = msg.into();
+    }
+
+    /// Попросить OCR-воркер повторить инициализацию (кнопка «Повторить»).
+    pub fn request_ocr_retry(&self) {
+        self.lock().ocr_retry = true;
+    }
+
+    /// Забрать запрос повтора (одноразовый флаг).
+    pub fn take_ocr_retry(&self) -> bool {
+        std::mem::take(&mut self.lock().ocr_retry)
+    }
+
+    /// Update the translation status line (clears any previous error).
+    pub fn set_translation_status(&self, msg: impl Into<String>) {
+        let mut s = self.lock();
+        s.translation_status = msg.into();
+        s.translation_error = None;
+    }
+
+    /// Publish a completed translation.
+    pub fn set_translation_result(&self, text: String, engine: String, cached: bool) {
+        let mut s = self.lock();
+        s.translation = Some(text);
+        s.translation_engine = engine;
+        s.translation_status = if cached { "из кэша".to_owned() } else { "готово".to_owned() };
+        s.translation_error = None;
+    }
+
+    /// Record a translation error.
+    pub fn set_translation_error(&self, msg: impl Into<String>) {
+        let msg = msg.into();
+        tracing::warn!("translation error: {msg}");
+        let mut s = self.lock();
+        s.translation_error = Some(msg);
+        s.translation_status = "ошибка".to_owned();
+    }
+
+    /// Push an entry onto the translation history (bounded to 200).
+    pub fn push_history(&self, source: String, translation: String, engine: String, cached: bool) {
+        let mut s = self.lock();
+        s.history.insert(0, HistoryEntry {
+            source,
+            translation,
+            engine,
+            cached,
+        });
+        s.history.truncate(200);
+    }
+
+    /// Publish overlay blocks.
+    pub fn set_overlay(&self, items: Vec<OverlayItem>) {
+        self.lock().overlay_items = items;
+    }
+
+    /// Enable/disable the overlay window.
+    pub fn set_overlay_enabled(&self, value: bool) {
+        self.lock().overlay_enabled = value;
+    }
+
+    /// Hide the overlay for `dur` (fallback anti-self-recognition).
+    pub fn blank_overlay_for(&self, dur: std::time::Duration) {
+        self.lock().overlay_blank_until = Some(Instant::now() + dur);
+    }
+
+    /// True while the overlay must render fully transparent.
+    pub fn overlay_blanked(&self) -> bool {
+        matches!(self.lock().overlay_blank_until, Some(until) if Instant::now() < until)
+    }
+
+    /// Queue a control command.
+    pub fn push_command(&self, cmd: Command) {
+        self.lock().commands.push(cmd);
+    }
+
+    /// Take all queued control commands.
+    pub fn drain_commands(&self) -> Vec<Command> {
+        std::mem::take(&mut self.lock().commands)
+    }
+
+    /// Whether capture → OCR is paused.
+    pub fn is_paused(&self) -> bool {
+        self.lock().paused
+    }
+
+    /// Pause/resume capture → OCR.
+    pub fn set_paused(&self, value: bool) {
+        self.lock().paused = value;
+    }
+}
+
+impl Default for Shared {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Simple rolling-window FPS meter.
+///
+/// `tick()` is called once per captured frame; `rate()` returns the average
+/// frame rate over the last completed ~1 second window.
+pub struct FpsMeter {
+    window_start: Instant,
+    count: u32,
+    fps: f32,
+    window: Duration,
+}
+
+impl FpsMeter {
+    /// Create a meter starting now.
+    pub fn new() -> Self {
+        Self::start_at(Instant::now())
+    }
+
+    /// Create a meter with an explicit start instant (used by tests).
+    pub fn start_at(window_start: Instant) -> Self {
+        Self {
+            window_start,
+            count: 0,
+            fps: 0.0,
+            window: Duration::from_secs(1),
+        }
+    }
+
+    /// Register one frame at the current instant.
+    pub fn tick(&mut self) {
+        self.tick_at(Instant::now());
+    }
+
+    /// Register one frame at a given instant (deterministic, used by tests).
+    pub fn tick_at(&mut self, now: Instant) {
+        self.count += 1;
+        let elapsed = now.duration_since(self.window_start);
+        if elapsed >= self.window {
+            self.fps = self.count as f32 / elapsed.as_secs_f32();
+            self.count = 0;
+            self.window_start = now;
+        }
+    }
+
+    /// The most recently computed frame rate.
+    pub fn rate(&self) -> f32 {
+        self.fps
+    }
+}
+
+impl Default for FpsMeter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fps_meter_computes_expected_rate() {
+        let t0 = Instant::now();
+        let mut meter = FpsMeter::start_at(t0);
+        let mut t = t0;
+        // 10 frames, 100 ms apart => 10 frames in exactly 1.0 s => 10 FPS.
+        for _ in 0..10 {
+            t += Duration::from_millis(100);
+            meter.tick_at(t);
+        }
+        assert!((meter.rate() - 10.0).abs() < 1e-3, "rate={}", meter.rate());
+    }
+
+    #[test]
+    fn fps_meter_is_zero_before_window_elapses() {
+        let t0 = Instant::now();
+        let mut meter = FpsMeter::start_at(t0);
+        // 5 frames within half a second must not produce a rate yet.
+        for i in 0..5 {
+            meter.tick_at(t0 + Duration::from_millis(50 * i));
+        }
+        assert_eq!(meter.rate(), 0.0);
+    }
+
+    #[test]
+    fn command_roundtrips() {
+        for cmd in [
+            Command::ShowHide,
+            Command::SelectArea,
+            Command::TranslateNow,
+            Command::ToggleOverlay,
+            Command::PauseResume,
+            Command::Quit,
+        ] {
+            assert_eq!(Command::parse(cmd.as_str()), Some(cmd));
+        }
+        assert_eq!(Command::parse("nonsense"), None);
+    }
+
+    /// Кнопка «Повторить» ставит одноразовый флаг для OCR-воркера.
+    #[test]
+    fn ocr_retry_request_is_one_shot() {
+        let shared = Shared::new();
+        assert!(!shared.take_ocr_retry());
+        shared.request_ocr_retry();
+        assert!(shared.take_ocr_retry());
+        assert!(!shared.take_ocr_retry());
+    }
+
+    /// «Сменить монитор / окно…» ставит одноразовый флаг перевыбора источника.
+    #[test]
+    fn reselect_source_request_is_one_shot() {
+        let shared = Shared::new();
+        assert!(!shared.reselect_requested());
+        assert!(!shared.take_reselect_source());
+
+        shared.request_reselect_source();
+        // Чтение флага не сбрасывает его (нужно циклу захвата).
+        assert!(shared.reselect_requested());
+        assert!(shared.reselect_requested());
+        // Забор флага — ровно один раз.
+        assert!(shared.take_reselect_source());
+        assert!(!shared.reselect_requested());
+        assert!(!shared.take_reselect_source());
+    }
+
+    /// После сброса флага перевыбор можно запросить снова (смена монитора
+    /// несколько раз за сессию).
+    #[test]
+    fn reselect_source_can_be_requested_again() {
+        let shared = Shared::new();
+        shared.request_reselect_source();
+        assert!(shared.take_reselect_source());
+        shared.request_reselect_source();
+        assert!(shared.take_reselect_source());
+        assert!(!shared.take_reselect_source());
+    }
+}

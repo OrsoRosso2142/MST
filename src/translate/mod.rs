@@ -1,0 +1,161 @@
+//! Translation engines, LRU cache and the async translation worker.
+//!
+//! A single [`Translator`] trait backs all four engines. The trait returns
+//! pinned boxed futures (instead of `async fn`) purely so it stays
+//! `dyn`-compatible without pulling in an external `async-trait` crate.
+
+pub mod cache;
+pub mod glossary;
+pub mod google;
+pub mod google_free;
+pub mod openrouter;
+pub mod proxy;
+pub mod worker;
+pub mod yandex;
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use anyhow::{anyhow, Result};
+use tokio_util::sync::CancellationToken;
+
+use crate::config::TranslateConfig;
+
+/// A translation request (borrowed text, ISO-ish language codes; `"auto"` for
+/// source-language autodetection).
+pub struct Request<'a> {
+    pub text: &'a str,
+    pub source: &'a str,
+    pub target: &'a str,
+}
+
+/// A completed translation.
+#[derive(Clone, Debug)]
+pub struct Translation {
+    pub text: String,
+    pub detected: Option<String>,
+    pub engine: String,
+}
+
+/// The unified translation engine trait.
+pub trait Translator: Send + Sync {
+    fn name(&self) -> &'static str;
+
+    fn translate<'a>(
+        &'a self,
+        req: Request<'a>,
+        cancel: &'a CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<Translation>> + Send + 'a>>;
+
+    /// "Проверить подключение": perform a tiny round-trip.
+    fn check<'a>(
+        &'a self,
+        source: &'a str,
+        target: &'a str,
+        cancel: &'a CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+}
+
+/// Engine kinds, mirroring the config `engine` string.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EngineKind {
+    GoogleFree,
+    GoogleCloud,
+    Yandex,
+    OpenRouter,
+}
+
+impl EngineKind {
+    pub const ALL: [EngineKind; 4] = [
+        EngineKind::GoogleFree,
+        EngineKind::GoogleCloud,
+        EngineKind::Yandex,
+        EngineKind::OpenRouter,
+    ];
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "google_cloud" => Self::GoogleCloud,
+            "yandex" => Self::Yandex,
+            "openrouter" => Self::OpenRouter,
+            _ => Self::GoogleFree,
+        }
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::GoogleFree => "google_free",
+            Self::GoogleCloud => "google_cloud",
+            Self::Yandex => "yandex",
+            Self::OpenRouter => "openrouter",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::GoogleFree => "Google (бесплатный)",
+            Self::GoogleCloud => "Google Cloud API v2",
+            Self::Yandex => "Yandex Translate v2",
+            Self::OpenRouter => "OpenRouter (LLM)",
+        }
+    }
+}
+
+/// Construct the engine selected in the config. API keys come from the keyring
+/// when present, otherwise from the config fallback.
+pub fn build_engine(
+    cfg: &TranslateConfig,
+    secrets: &crate::secrets::Secrets,
+    client: reqwest::Client,
+) -> Arc<dyn Translator> {
+    let key = |name: &str, fallback: &str| {
+        secrets
+            .get(name)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| fallback.to_string())
+    };
+    match EngineKind::parse(&cfg.engine) {
+        EngineKind::GoogleFree => Arc::new(google_free::GoogleFree::new(client)),
+        EngineKind::GoogleCloud => Arc::new(google::GoogleCloud::new(
+            client,
+            key("google_cloud_key", &cfg.google_cloud_key),
+        )),
+        EngineKind::Yandex => Arc::new(yandex::Yandex::new(
+            client,
+            key("yandex_key", &cfg.yandex_key),
+            cfg.yandex_folder.clone(),
+        )),
+        EngineKind::OpenRouter => Arc::new(openrouter::OpenRouter::new(
+            client,
+            key("openrouter_key", &cfg.openrouter_key),
+            cfg.openrouter_model.clone(),
+        )),
+    }
+}
+
+/// Return `"auto"` unchanged, otherwise the code as-is.
+pub fn lang_code(s: &str) -> &str {
+    if s.trim().is_empty() {
+        "auto"
+    } else {
+        s.trim()
+    }
+}
+
+/// Short, log-friendly rendering of a response body.
+pub fn short(body: &str) -> String {
+    let s: String = body.chars().take(180).collect();
+    s.replace('\n', " ")
+}
+
+/// Convert a reqwest error into an anyhow error with the URL stripped, so API
+/// keys embedded in query strings never reach the logs (SPEC §4.4).
+pub fn net_err(e: reqwest::Error) -> anyhow::Error {
+    anyhow!("сетевая ошибка: {}", e.without_url())
+}
+
+/// Error helper used by the engines and the worker.
+pub fn cancelled() -> anyhow::Error {
+    anyhow!("запрос отменён")
+}

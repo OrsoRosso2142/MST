@@ -1,0 +1,708 @@
+//! Stage 0 risk prototype:
+//!
+//! 1. Ask the XDG desktop portal (`ashpd`) for a screen-cast session and get a
+//!    PipeWire remote file descriptor + node id.
+//! 2. Feed that fd/node into a GStreamer `pipewiresrc -> appsink` pipeline and
+//!    pull frames into memory, measuring FPS.
+//!
+//! Everything here runs off the GUI thread: a dedicated OS thread hosts a
+//! multi-threaded tokio runtime for the async portal calls, and a second OS
+//! thread pulls frames from the `appsink`.
+
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::Arc;
+
+use anyhow::{anyhow, Context, Result};
+use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
+use ashpd::desktop::{PersistMode, ResponseError};
+use gstreamer as gst;
+use gstreamer::prelude::*;
+use gstreamer_app::AppSink;
+use gstreamer_video::VideoInfo;
+
+use crate::config::{Region, Store};
+use crate::ocr::FrameSender;
+use crate::shared::Shared;
+
+use image::RgbaImage;
+
+/// Target capture frame rate. Frames beyond this are dropped *before* the
+/// colour conversion, which keeps idle CPU low (spec: ~200 ms baseline).
+const CAPTURE_FPS: i32 = 10;
+
+/// How long a single frame pull may wait before we treat it as "no frame yet".
+/// A plain timeout is *not* a reason to stop the capture (the screen may be
+/// static), so the loop simply continues.
+const PULL_TIMEOUT_MS: u64 = 250;
+
+/// How many times the whole capture stack (portal + pipeline) is restarted
+/// after a GStreamer error or EOS before the failure becomes fatal.
+const MAX_CAPTURE_RESTARTS: u32 = 3;
+
+/// Why the frame loop stopped.
+enum PullOutcome {
+    /// `MessageView::Error` on the GStreamer bus.
+    Error(String),
+    /// `MessageView::Eos` (bus) or `appsink.is_eos()`.
+    Eos(String),
+    /// The user asked for another monitor / window: stop the loop and re-run
+    /// the portal handshake with a fresh picker dialog.
+    Reselect,
+}
+
+/// Spawn the whole capture stack on a dedicated thread and return immediately.
+pub fn start(shared: Shared, store: Arc<Store>, frame_tx: FrameSender) {
+    std::thread::Builder::new()
+        .name("capture-runner".to_owned())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    shared.set_error(format!("не удалось создать tokio runtime: {e}"));
+                    return;
+                }
+            };
+
+            rt.block_on(async move {
+                let mut restarts = 0u32;
+                loop {
+                    // One-shot flag: the user asked for a different monitor or
+                    // window, so the portal picker must be shown again.
+                    let force_reselect = shared.take_reselect_source();
+                    match setup(shared.clone(), store.clone(), force_reselect).await {
+                        Ok((pipeline, appsink, fd, region_reset)) => {
+                            // The previous attempt's error is stale now.
+                            shared.lock().error = None;
+                            if region_reset {
+                                shared.set_status(
+                                    "Источник изменён: сохранённая область сброшена — \
+                                     выберите область экрана заново",
+                                );
+                            } else if force_reselect {
+                                shared.set_status("Источник изменён (захват активен)");
+                            } else {
+                                shared.set_status("Захват активен (capturing)");
+                            }
+                            let bus = pipeline.bus();
+                            let outcome =
+                                pull_loop(&appsink, bus.as_ref(), &shared, &store, &frame_tx);
+                            // Tear the pipeline and the PipeWire fd down before
+                            // re-running the portal handshake. Dropping the fd
+                            // also closes the current portal session.
+                            let _ = pipeline.set_state(gst::State::Null);
+                            drop(bus);
+                            drop(appsink);
+                            drop(fd);
+
+                            let message = match outcome {
+                                // Switching the source is not a failure: the
+                                // restart budget is left untouched and the next
+                                // pass opens the portal picker again.
+                                PullOutcome::Reselect => {
+                                    restarts = 0;
+                                    shared.set_status(
+                                        "Смена монитора / окна: выберите источник в диалоге системы…",
+                                    );
+                                    tracing::info!("запрошена смена монитора / окна");
+                                    continue;
+                                }
+                                PullOutcome::Error(msg) | PullOutcome::Eos(msg) => msg,
+                            };
+                            shared.set_error(message);
+                            restarts += 1;
+                            if restarts > MAX_CAPTURE_RESTARTS {
+                                tracing::error!(
+                                    restarts,
+                                    "захват остановлен: исчерпаны попытки перезапуска"
+                                );
+                                shared.set_status(
+                                    "Захват остановлен: нажмите «Сменить монитор / окно…», \
+                                     чтобы выбрать источник заново",
+                                );
+                                // Автоматических перезапусков больше нет, но
+                                // явный запрос смены источника должен работать
+                                // и после исчерпания лимита.
+                                shared.wait_reselect_source().await;
+                                restarts = 0;
+                                continue;
+                            }
+                            tracing::warn!(
+                                restarts,
+                                max = MAX_CAPTURE_RESTARTS,
+                                "перезапуск захвата экрана"
+                            );
+                            shared.set_status(format!(
+                                "перезапуск захвата ({restarts}/{MAX_CAPTURE_RESTARTS})…"
+                            ));
+                        }
+                        Err(e) => {
+                            if portal_cancelled(&e) {
+                                // The user closed the portal dialog: show a
+                                // clear status and wait for a new reselect
+                                // request instead of looping on restarts.
+                                shared.lock().error = None;
+                                shared.set_status(
+                                    "Выбор источника отменён — нажмите «Сменить монитор / окно…», \
+                                     чтобы выбрать заново",
+                                );
+                                tracing::info!("выбор источника отменён пользователем");
+                                restarts = 0;
+                                shared.wait_reselect_source().await;
+                                continue;
+                            }
+                            let msg = format!("{e:#}");
+                            shared.set_error(msg);
+                            restarts += 1;
+                            if restarts > MAX_CAPTURE_RESTARTS {
+                                tracing::error!("захват не запущен: {e:#}");
+                                shared.set_status(
+                                    "Захват остановлен: нажмите «Сменить монитор / окно…», \
+                                     чтобы выбрать источник заново",
+                                );
+                                shared.wait_reselect_source().await;
+                                restarts = 0;
+                                continue;
+                            }
+                            tracing::warn!("повторная попытка запуска захвата: {e:#}");
+                            shared.set_status(format!(
+                                "повторная попытка захвата ({restarts}/{MAX_CAPTURE_RESTARTS})…"
+                            ));
+                        }
+                    }
+                }
+            });
+        })
+        .expect("failed to spawn capture thread");
+}
+
+/// Perform the async portal handshake and build the GStreamer pipeline.
+///
+/// `force_reselect` is `true` when the user asked for another monitor / window
+/// at runtime: the saved `restore_token` is dropped (both from the config and
+/// from `SelectSourcesOptions`) so the portal always shows its picker again.
+///
+/// The returned flag is `true` when the previously saved region no longer fits
+/// the new stream (e.g. the monitor changed) and was reset.
+async fn setup(
+    shared: Shared,
+    store: Arc<Store>,
+    force_reselect: bool,
+) -> Result<(gst::Pipeline, AppSink, OwnedFd, bool)> {
+    gst::init().map_err(|e| anyhow!("gst::init failed: {e}"))?;
+    shared.set_status(if force_reselect {
+        "Смена монитора / окна: ожидание выбора источника в диалоге системы…"
+    } else {
+        "Запрос доступа к экрану через портал…"
+    });
+
+    // A previously issued restore token lets the portal re-use the previous
+    // selection without showing its picker dialog again. When the source is
+    // being switched the token is forgotten first — otherwise the portal would
+    // silently restore the old monitor / window instead of asking again.
+    let saved_token = if force_reselect {
+        if let Err(e) = store.update(|c| c.restore_token = None) {
+            tracing::warn!("не удалось очистить restore_token: {e:#}");
+        }
+        None
+    } else {
+        store.snapshot().restore_token
+    };
+
+    let proxy = Screencast::new().await.context("Screencast::new")?;
+    let session = proxy
+        .create_session(Default::default())
+        .await
+        .context("create_session")?;
+
+    proxy
+        .select_sources(
+            &session,
+            SelectSourcesOptions::default()
+                .set_sources(SourceType::MONITOR | SourceType::WINDOW)
+                .set_cursor_mode(CursorMode::EMBEDDED)
+                .set_multiple(false)
+                .set_persist_mode(PersistMode::ExplicitlyRevoked)
+                .set_restore_token(saved_token.as_deref()),
+        )
+        .await
+        .context("select_sources")?;
+
+    shared.set_status("Ожидание выбора источника в диалоге системы…");
+    let response = proxy
+        .start(&session, None, Default::default())
+        .await
+        .context("start")?
+        .response()
+        .context("start response")?;
+
+    let stream = response
+        .streams()
+        .first()
+        .ok_or_else(|| anyhow!("портал не вернул ни одного потока"))?;
+    let node_id = stream.pipe_wire_node_id();
+    let size = stream.size();
+    let position = stream.position();
+    let token = response.restore_token().map(ToOwned::to_owned);
+    let has_token = token.is_some();
+
+    if let Some(sz) = size {
+        shared.set_stream_size(sz);
+    }
+    // A monitor / window switch can change the stream resolution: a region
+    // saved for the old source may then fall outside the new frame. Rather than
+    // cropping an unrelated part of the screen, the region is reset so the user
+    // is asked to pick the area again.
+    let region_reset = match (store.snapshot().region, size) {
+        (Some(region), Some(sz)) => !region_fits(region, sz),
+        _ => false,
+    };
+    if let Err(e) = store.update(|c| {
+        if let Some(t) = token {
+            c.restore_token = Some(t);
+        }
+        if let Some(sz) = size {
+            c.stream_size = Some(sz);
+        }
+        if let Some(p) = position {
+            c.stream_position = Some(p);
+        }
+        if region_reset {
+            c.region = None;
+            c.scale = None;
+        }
+    }) {
+        tracing::warn!("не удалось сохранить конфиг: {e:#}");
+    }
+    if region_reset {
+        tracing::info!("сохранённая область не помещается в новый видеопоток — сброшена");
+    }
+    tracing::info!(
+        node_id,
+        ?size,
+        ?position,
+        has_token,
+        region_reset,
+        force_reselect,
+        "portal screen-cast stream acquired"
+    );
+
+    let fd = proxy
+        .open_pipe_wire_remote(&session, Default::default())
+        .await
+        .context("open_pipe_wire_remote")?;
+    let raw_fd = fd.as_raw_fd();
+
+    // Per the ashpd reference example (examples/screen_cast_gstreamer.rs), the
+    // portal node id is passed through `path` (as a string), while the PipeWire
+    // remote fd goes into `fd`.
+    let pipewire = gst::ElementFactory::make("pipewiresrc")
+        .property("fd", raw_fd)
+        .property("path", node_id.to_string())
+        .property("client-name", "screen-translator")
+        .property("do-timestamp", true)
+        .build()
+        .context("make pipewiresrc")?;
+    // Drop frames early (before the expensive colour conversion) so idle CPU
+    // stays low (the spec suggests a ~200 ms baseline).
+    let rate = gst::ElementFactory::make("videorate")
+        .build()
+        .context("make videorate")?;
+    let convert = gst::ElementFactory::make("videoconvert")
+        .build()
+        .context("make videoconvert")?;
+    let sink = gst::ElementFactory::make("appsink")
+        .name("appsink")
+        .property("emit-signals", false)
+        .property("max-buffers", 2u32)
+        .property("drop", true)
+        .build()
+        .context("make appsink")?;
+
+    let pipeline = gst::Pipeline::new();
+    pipeline.add(&pipewire).context("add pipewiresrc")?;
+    pipeline.add(&rate).context("add videorate")?;
+    pipeline.add(&convert).context("add videoconvert")?;
+    pipeline.add(&sink).context("add appsink")?;
+
+    pipewire
+        .link(&rate)
+        .context("link pipewiresrc -> videorate")?;
+    let rate_caps = gst::Caps::builder("video/x-raw")
+        .field("framerate", gst::Fraction::new(CAPTURE_FPS, 1))
+        .build();
+    rate.link_filtered(&convert, &rate_caps)
+        .context("link videorate -> videoconvert")?;
+    let caps = gst::Caps::builder("video/x-raw")
+        .field("format", "RGBA")
+        .build();
+    convert
+        .link_filtered(&sink, &caps)
+        .context("link videoconvert -> appsink")?;
+
+    let appsink = sink
+        .downcast::<AppSink>()
+        .map_err(|_| anyhow!("appsink downcast failed"))?;
+
+    if let Err(e) = pipeline.set_state(gst::State::Playing) {
+        // Surface a more specific reason from the pipeline's bus, if any.
+        let detail = pipeline
+            .bus()
+            .and_then(|bus| {
+                bus.timed_pop_filtered(
+                    gst::ClockTime::from_mseconds(500),
+                    &[gst::MessageType::Error],
+                )
+            })
+            .and_then(|msg| match msg.view() {
+                gst::MessageView::Error(err) => {
+                    Some(format!("{} | debug: {:?}", err.error(), err.debug()))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| "нет сообщения об ошибке на шине".to_owned());
+        let _ = pipeline.set_state(gst::State::Null);
+        return Err(anyhow!(
+            "не удалось запустить GStreamer pipeline: {e} ({detail})"
+        ));
+    }
+
+    Ok((pipeline, appsink, fd, region_reset))
+}
+
+/// Whether a saved [`Region`] still fits a stream of `stream` size.
+///
+/// Used after the portal handshake: switching to a monitor with a smaller
+/// resolution must not silently crop an unrelated part of the screen.
+fn region_fits(region: Region, stream: (i32, i32)) -> bool {
+    let (sw, sh) = (stream.0 as i64, stream.1 as i64);
+    if sw <= 0 || sh <= 0 {
+        return false;
+    }
+    let (x, y) = (region.x as i64, region.y as i64);
+    let (w, h) = (region.w as i64, region.h as i64);
+    w > 0 && h > 0 && x >= 0 && y >= 0 && x + w <= sw && y + h <= sh
+}
+
+/// True when the portal error means «the user closed / cancelled the dialog».
+///
+/// A cancelled picker is not a capture failure: it must not burn the restart
+/// budget nor loop forever, it only shows a status and waits for a new request.
+fn portal_cancelled(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        if let Some(ashpd::Error::Response(ResponseError::Cancelled)) =
+            cause.downcast_ref::<ashpd::Error>()
+        {
+            return true;
+        }
+        let text = cause.to_string().to_lowercase();
+        text.contains("cancel") || text.contains("отмен")
+    })
+}
+
+/// Pull frames from the `appsink` until the bus reports an error/EOS. A plain
+/// pull timeout never stops the capture: a static screen simply produces no new
+/// samples for a while. Only the selected region is materialised, so idle CPU
+/// stays low even for a full-HD monitor.
+fn pull_loop(
+    appsink: &AppSink,
+    bus: Option<&gst::Bus>,
+    shared: &Shared,
+    store: &Store,
+    frame_tx: &FrameSender,
+) -> PullOutcome {
+    let mut fps = crate::shared::FpsMeter::new();
+    let mut last_log = std::time::Instant::now();
+    loop {
+        // The user asked for another monitor / window: leave the loop so the
+        // caller can drop the pipeline and re-open the portal picker.
+        if shared.reselect_requested() {
+            return PullOutcome::Reselect;
+        }
+
+        // Watch the GStreamer bus: an error or EOS is the only reason to stop.
+        if let Some(outcome) = bus_failure(bus) {
+            return outcome;
+        }
+
+        let Some(sample) =
+            appsink.try_pull_sample(gst::ClockTime::from_mseconds(PULL_TIMEOUT_MS))
+        else {
+            // Plain timeout: keep the session alive and wait for the next frame.
+            if appsink.is_eos() {
+                return PullOutcome::Eos("поток захвата завершён (EOS appsink)".to_owned());
+            }
+            continue;
+        };
+
+        let region = store.snapshot().region;
+        let Some((img, rgba)) = sample_to_region(&sample, region) else {
+            continue;
+        };
+        fps.tick();
+        let _ = frame_tx.try_send(Arc::new(rgba));
+
+        let (w, h) = (img.size[0], img.size[1]);
+        let rate = fps.rate();
+        let total = {
+            let mut s = shared.lock();
+            s.fps = rate;
+            s.frames_total += 1;
+            s.width = w;
+            s.height = h;
+            s.last_frame = Some(img);
+            s.frames_total
+        };
+
+        // Emit an FPS sample roughly once per second for verification.
+        if last_log.elapsed() >= std::time::Duration::from_secs(1) {
+            last_log = std::time::Instant::now();
+            tracing::info!(fps = rate, frames = total, width = w, height = h, "capture stats");
+        }
+    }
+}
+
+/// Drain the pipeline bus and translate `Error` / `Eos` into a [`PullOutcome`].
+///
+/// Only messages that are already queued are inspected (`have_pending`), so
+/// this never blocks the frame loop.
+fn bus_failure(bus: Option<&gst::Bus>) -> Option<PullOutcome> {
+    let bus = bus?;
+    while bus.have_pending() {
+        let Some(msg) = bus.pop() else { break };
+        match msg.view() {
+            gst::MessageView::Error(err) => {
+                return Some(PullOutcome::Error(format!(
+                    "GStreamer: {} · debug: {:?}",
+                    err.error(),
+                    err.debug()
+                )));
+            }
+            gst::MessageView::Eos(..) => {
+                return Some(PullOutcome::Eos(
+                    "поток GStreamer завершён (EOS шины)".to_owned(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Return an egui preview image and a packed `RgbaImage` for exactly the
+/// selected region (or the whole frame when none is set), honouring the buffer
+/// row stride.
+fn sample_to_region(
+    sample: &gst::Sample,
+    region: Option<Region>,
+) -> Option<(egui::ColorImage, RgbaImage)> {
+    let caps = sample.caps()?;
+    let info = VideoInfo::from_caps(caps).ok()?;
+    let fw = info.width() as usize;
+    let fh = info.height() as usize;
+    if fw == 0 || fh == 0 {
+        return None;
+    }
+    let stride = {
+        let s = info.stride()[0];
+        if s <= 0 {
+            fw * 4
+        } else {
+            s as usize
+        }
+    };
+
+    let (x0, y0, x1, y1) = region_bounds(region, fw, fh)?;
+    let (w, h) = (x1 - x0, y1 - y0);
+    let row_bytes = w * 4;
+
+    let buffer = sample.buffer()?;
+    let map = buffer.map_readable().ok()?;
+    let data = map.as_slice();
+
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    for y in y0..y1 {
+        let start = y * stride + x0 * 4;
+        let end = start + row_bytes;
+        if end > data.len() {
+            return None;
+        }
+        rgba.extend_from_slice(&data[start..end]);
+    }
+
+    let img = egui::ColorImage::from_rgba_unmultiplied([w, h], &rgba);
+    let raw = RgbaImage::from_raw(w as u32, h as u32, rgba)?;
+    Some((img, raw))
+}
+
+/// Clamp a configured [`Region`] to the frame bounds, returning the half-open
+/// pixel edges `(x0, y0, x1, y1)`. `None` when nothing would be left.
+fn region_bounds(
+    region: Option<Region>,
+    fw: usize,
+    fh: usize,
+) -> Option<(usize, usize, usize, usize)> {
+    let (x0, y0, x1, y1) = match region {
+        Some(r) => (
+            r.x.max(0) as usize,
+            r.y.max(0) as usize,
+            ((r.x + r.w).max(0) as usize).min(fw),
+            ((r.y + r.h).max(0) as usize).min(fh),
+        ),
+        None => (0, 0, fw, fh),
+    };
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some((x0, y0, x1, y1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_region_means_the_whole_frame() {
+        assert_eq!(region_bounds(None, 1920, 1080), Some((0, 0, 1920, 1080)));
+    }
+
+    #[test]
+    fn region_is_used_verbatim_inside_the_frame() {
+        let region = Some(Region {
+            x: 100,
+            y: 50,
+            w: 200,
+            h: 100,
+        });
+        assert_eq!(
+            region_bounds(region, 1920, 1080),
+            Some((100, 50, 300, 150))
+        );
+    }
+
+    #[test]
+    fn region_is_clipped_to_the_frame() {
+        let region = Some(Region {
+            x: 1900,
+            y: 1000,
+            w: 500,
+            h: 500,
+        });
+        assert_eq!(
+            region_bounds(region, 1920, 1080),
+            Some((1900, 1000, 1920, 1080))
+        );
+    }
+
+    #[test]
+    fn negative_origin_is_clamped_to_zero() {
+        let region = Some(Region {
+            x: -10,
+            y: -20,
+            w: 30,
+            h: 40,
+        });
+        assert_eq!(region_bounds(region, 100, 100), Some((0, 0, 20, 20)));
+    }
+
+    #[test]
+    fn empty_or_off_screen_regions_are_rejected() {
+        let empty = Some(Region {
+            x: 10,
+            y: 10,
+            w: 0,
+            h: 20,
+        });
+        assert_eq!(region_bounds(empty, 100, 100), None);
+        let off_screen = Some(Region {
+            x: 200,
+            y: 200,
+            w: 50,
+            h: 50,
+        });
+        assert_eq!(region_bounds(off_screen, 100, 100), None);
+        let negative_size = Some(Region {
+            x: 10,
+            y: 10,
+            w: -5,
+            h: 10,
+        });
+        assert_eq!(region_bounds(negative_size, 100, 100), None);
+    }
+
+    /// Регион, выбранный на том же мониторе, остаётся валидным.
+    #[test]
+    fn region_fits_the_same_stream() {
+        let region = Region {
+            x: 100,
+            y: 50,
+            w: 800,
+            h: 600,
+        };
+        assert!(region_fits(region, (1920, 1080)));
+        // Область, прижатая к правому нижнему краю, тоже помещается.
+        let edge = Region {
+            x: 1120,
+            y: 480,
+            w: 800,
+            h: 600,
+        };
+        assert!(region_fits(edge, (1920, 1080)));
+    }
+
+    /// После смены монитора на меньшее разрешение старый регион не помещается
+    /// и должен быть сброшен (а не обрезан в случайном месте экрана).
+    #[test]
+    fn region_is_rejected_after_the_stream_shrinks() {
+        let region = Region {
+            x: 1000,
+            y: 500,
+            w: 800,
+            h: 500,
+        };
+        assert!(region_fits(region, (1920, 1080)));
+        assert!(!region_fits(region, (1280, 720)));
+        // Тот же регион на большем мониторе снова корректен.
+        assert!(region_fits(region, (2560, 1440)));
+    }
+
+    /// Невалидные регионы и неизвестное разрешение потока считаются
+    /// несовместимыми.
+    #[test]
+    fn invalid_region_or_stream_does_not_fit() {
+        let zero = Region {
+            x: 0,
+            y: 0,
+            w: 0,
+            h: 0,
+        };
+        assert!(!region_fits(zero, (1920, 1080)));
+        let negative = Region {
+            x: -5,
+            y: 0,
+            w: 100,
+            h: 100,
+        };
+        assert!(!region_fits(negative, (1920, 1080)));
+        let ok = Region {
+            x: 10,
+            y: 10,
+            w: 100,
+            h: 100,
+        };
+        assert!(!region_fits(ok, (0, 0)));
+    }
+
+    /// Отмена диалога портала распознаётся как отмена, а не как сбой захвата.
+    #[test]
+    fn portal_cancel_is_recognised() {
+        let cancelled = anyhow::Error::new(ashpd::Error::Response(ResponseError::Cancelled))
+            .context("start response");
+        assert!(portal_cancelled(&cancelled));
+
+        let failed = anyhow!("портал не вернул ни одного потока").context("start response");
+        assert!(!portal_cancelled(&failed));
+    }
+}

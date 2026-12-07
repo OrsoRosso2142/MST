@@ -1,0 +1,565 @@
+//! OCR model download & cache.
+//!
+//! Models live in `~/.local/share/screen-translator/models/` and are fetched once
+//! on first use: the shared detector (`det.onnx`) plus the recogniser matching
+//! the selected OCR language — `rec.onnx`/`dict.txt` for the built-in PP-OCRv4
+//! set, `rec_<lang>.onnx`/`dict_<lang>.txt` for cyrillic / latin / japanese
+//! (RapidOCR PP-OCRv3/v4 multilingual models).
+
+use std::fs;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use sha2::{Digest, Sha256};
+
+use crate::config::ProxyConfig;
+
+/// Явный таймаут скачивания модели (на весь запрос).
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Детектор PP-OCRv4 (`ch_PP-OCRv4_det_infer.onnx`), ревизия RapidOCR `1cfba2e`.
+const DET_URL: &str = "https://huggingface.co/SWHL/RapidOCR/resolve/1cfba2e90fc938db55889873735088de210cc173/PP-OCRv4/ch_PP-OCRv4_det_infer.onnx";
+const DET_SHA256: &str = "d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9";
+/// Встроенный распознаватель PP-OCRv4 (`ch_PP-OCRv4_rec_infer.onnx`).
+const REC_URL: &str = "https://huggingface.co/SWHL/RapidOCR/resolve/1cfba2e90fc938db55889873735088de210cc173/PP-OCRv4/ch_PP-OCRv4_rec_infer.onnx";
+const REC_SHA256: &str = "48fc40f24f6d2a207a2b1091d3437eb3cc3eb6b676dc3ef9c37384005483683b";
+/// Словарь `ppocr_keys_v1.txt` (ревизия PaddleOCR `5cf9233`).
+const DICT_URL: &str = "https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/5cf92330404ea5860077b488557bdce2268e980e/ppocr/utils/ppocr_keys_v1.txt";
+const DICT_SHA256: &str = "a1c84d9bdb9ab29043c58896224d32941783eb821629618416dcb08f12886492";
+
+// Языковые распознаватели (RapidOCR / ModelScope, закреплённый релиз v3.10.0).
+// Детектор у них общий (PP-OCRv4 DB), меняются только rec-модель и словарь.
+const CYRILLIC_REC_URL: &str = "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv4/rec/cyrillic_PP-OCRv3_rec_mobile.onnx";
+const CYRILLIC_REC_SHA256: &str =
+    "1efb65bdc460af1c0e8733d005b20952b17ca5aac10ddb56c968333791c5eaa3";
+const CYRILLIC_DICT_URL: &str = "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/paddle/PP-OCRv4/rec/cyrillic_PP-OCRv3_rec_mobile/cyrillic_dict.txt";
+const CYRILLIC_DICT_SHA256: &str =
+    "369a82c6c8c479784a5d726448b83b1eafb5fef0a4129a5eaa3929625ddcd132";
+const LATIN_REC_URL: &str = "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv4/rec/latin_PP-OCRv3_rec_mobile.onnx";
+const LATIN_REC_SHA256: &str =
+    "e9d7a33667e8aaa702862975186adf2012e3f390cc0f9422865957125f8071cf";
+const LATIN_DICT_URL: &str = "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/paddle/PP-OCRv4/rec/latin_PP-OCRv3_rec_mobile/latin_dict.txt";
+const LATIN_DICT_SHA256: &str =
+    "8e6d4e3629788c35c31f7e530287d6147b549bb7a265bd6708bb281134429e2c";
+const JAPAN_REC_URL: &str = "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/PP-OCRv4/rec/japan_PP-OCRv4_rec_mobile.onnx";
+const JAPAN_REC_SHA256: &str =
+    "e1075a67dba758ecfc7ebc78a10ae61c95ac8fb66a9c86fab5541e33f085cb7a";
+const JAPAN_DICT_URL: &str = "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/paddle/PP-OCRv4/rec/japan_PP-OCRv4_rec_mobile/japan_dict.txt";
+const JAPAN_DICT_SHA256: &str =
+    "1dcfcb41eec90576a945b3084f22ade11ced506e24f14879245b071698f308e8";
+
+/// Набор распознавания под конкретное письмо/язык.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LangRec {
+    /// Идентификатор набора (суффикс имён файлов в каталоге моделей).
+    pub id: &'static str,
+    /// Подпись для интерфейса.
+    pub label: &'static str,
+    /// Имя файла распознавателя в каталоге `models`.
+    pub rec_file: &'static str,
+    /// Имя файла словаря в каталоге `models`.
+    pub dict_file: &'static str,
+    rec_url: &'static str,
+    rec_sha256: &'static str,
+    dict_url: &'static str,
+    dict_sha256: &'static str,
+}
+
+/// Кириллица: русский, украинский, белорусский, болгарский, сербский и др.
+pub const CYRILLIC: LangRec = LangRec {
+    id: "cyrillic",
+    label: "кириллица (PP-OCRv3 cyrillic)",
+    rec_file: "rec_cyrillic.onnx",
+    dict_file: "dict_cyrillic.txt",
+    rec_url: CYRILLIC_REC_URL,
+    rec_sha256: CYRILLIC_REC_SHA256,
+    dict_url: CYRILLIC_DICT_URL,
+    dict_sha256: CYRILLIC_DICT_SHA256,
+};
+
+/// Латиница с диакритикой (немецкий, французский, испанский, …).
+pub const LATIN: LangRec = LangRec {
+    id: "latin",
+    label: "латиница (PP-OCRv3 latin)",
+    rec_file: "rec_latin.onnx",
+    dict_file: "dict_latin.txt",
+    rec_url: LATIN_REC_URL,
+    rec_sha256: LATIN_REC_SHA256,
+    dict_url: LATIN_DICT_URL,
+    dict_sha256: LATIN_DICT_SHA256,
+};
+
+/// Японский.
+pub const JAPAN: LangRec = LangRec {
+    id: "japan",
+    label: "японский (PP-OCRv4 japan)",
+    rec_file: "rec_japan.onnx",
+    dict_file: "dict_japan.txt",
+    rec_url: JAPAN_REC_URL,
+    rec_sha256: JAPAN_REC_SHA256,
+    dict_url: JAPAN_DICT_URL,
+    dict_sha256: JAPAN_DICT_SHA256,
+};
+
+/// Распознаватель, соответствующий языку оригинала из `ocr.lang`.
+///
+/// `None` — встроенный PP-OCRv4 (`ppocr_keys_v1.txt`: латиница + китайский).
+pub fn lang_rec(lang: &str) -> Option<LangRec> {
+    match lang.trim().to_ascii_lowercase().as_str() {
+        "ru" | "uk" | "be" | "bg" | "sr" | "mk" | "kk" | "mn" => Some(CYRILLIC),
+        "de" | "fr" | "es" | "it" | "pt" | "nl" | "pl" | "cs" | "sk" | "sv" | "tr" => Some(LATIN),
+        "ja" => Some(JAPAN),
+        _ => None,
+    }
+}
+
+/// Подпись распознавателя, которым будет прочитан выбранный язык.
+pub fn rec_label(lang: &str) -> &'static str {
+    match lang_rec(lang) {
+        Some(rec) => rec.label,
+        None => "PP-OCRv4 (латиница и китайский)",
+    }
+}
+
+/// Имена файлов языкового распознавателя в каталоге `models`
+/// (`("rec_cyrillic.onnx", "dict_cyrillic.txt")` для русского).
+pub fn lang_rec_files(lang: &str) -> Option<(&'static str, &'static str)> {
+    lang_rec(lang).map(|rec| (rec.rec_file, rec.dict_file))
+}
+
+/// Итоговые пути распознавателя для выбранного языка.
+///
+/// Для встроенного профиля (`builtin = true`) языковая пара **всегда** заменяет
+/// стандартную `rec.onnx` / `dict.txt`: иначе русский текст читался бы
+/// латинской моделью и превращался в «двойники» букв (`KraHHbM…`). Локальный
+/// профиль используется как есть — это явно выбранный пользователем полный
+/// набор моделей.
+pub fn language_rec_paths(
+    dir: &Path,
+    builtin: bool,
+    paths: ModelPaths,
+    lang: &str,
+) -> ModelPaths {
+    if !builtin {
+        return paths;
+    }
+    match lang_rec_files(lang) {
+        Some((rec_file, dict_file)) => ModelPaths {
+            rec: dir.join(rec_file),
+            dict: dir.join(dict_file),
+            ..paths
+        },
+        None => paths,
+    }
+}
+
+/// Resolved paths to the three model files.
+#[derive(Clone, Debug)]
+pub struct ModelPaths {
+    pub det: PathBuf,
+    pub rec: PathBuf,
+    pub dict: PathBuf,
+}
+
+/// `~/.local/share/screen-translator/models/`.
+pub fn models_dir() -> PathBuf {
+    dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("screen-translator")
+        .join("models")
+}
+
+/// Каталог выбранного профиля моделей.
+///
+/// `"ppocrv4"` (и пустое значение) — встроенный набор в корне каталога
+/// `models`; любое другое имя — подкаталог с собственными
+/// `det.onnx`/`rec.onnx`/`dict.txt`. Имена с разделителями пути и `..`
+/// игнорируются (возвращается встроенный набор), чтобы выбор в UI не мог
+/// выйти за пределы каталога `models`.
+pub fn profile_dir(profile: &str) -> PathBuf {
+    let base = models_dir();
+    let name = profile.trim();
+    let safe = !name.is_empty()
+        && !name.eq_ignore_ascii_case("ppocrv4")
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains("..");
+    if !safe {
+        return base;
+    }
+    let dir = base.join(name);
+    if has_model_set(&dir) {
+        dir
+    } else {
+        tracing::warn!(
+            profile = name,
+            dir = ?dir,
+            "профиль OCR не найден, используется встроенный PP-OCRv4"
+        );
+        base
+    }
+}
+
+/// Есть ли в каталоге полный набор файлов модели.
+pub fn has_model_set(dir: &Path) -> bool {
+    ["det.onnx", "rec.onnx", "dict.txt"]
+        .iter()
+        .all(|name| dir.join(name).is_file())
+}
+
+/// Доступные профили OCR: встроенный PP-OCRv4 и локальные подкаталоги.
+pub fn profiles() -> Vec<(String, String)> {
+    let mut out = vec![(
+        "ppocrv4".to_string(),
+        "PP-OCRv4 (встроенный)".to_string(),
+    )];
+    let base = models_dir();
+    if let Ok(entries) = fs::read_dir(&base) {
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter(|e| e.path().is_dir() && has_model_set(&e.path()))
+            .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+            .collect();
+        names.sort();
+        for name in names {
+            out.push((name.clone(), format!("{name} (локальная)")));
+        }
+    }
+    out
+}
+
+/// Пути к файлам выбранного профиля (без скачивания).
+pub fn profile_paths(profile: &str) -> ModelPaths {
+    let dir = profile_dir(profile);
+    ModelPaths {
+        det: dir.join("det.onnx"),
+        rec: dir.join("rec.onnx"),
+        dict: dir.join("dict.txt"),
+    }
+}
+
+/// Ensure the files of `profile` exist for the selected OCR language: the
+/// built-in profile downloads the PP-OCRv4 detector plus the recogniser that
+/// matches `lang` (cyrillic / latin / japanese, else the built-in one); a custom
+/// profile must already contain all three files and is used as-is.
+pub fn ensure_models_profile(
+    profile: &str,
+    lang: &str,
+    proxy: &ProxyConfig,
+    password: &str,
+) -> Result<ModelPaths> {
+    let dir = models_dir();
+    fs::create_dir_all(&dir).with_context(|| format!("create {dir:?}"))?;
+    let paths = profile_paths(profile);
+    if paths.det != dir.join("det.onnx") {
+        // Локальный профиль: используются ровно его файлы.
+        for path in [&paths.det, &paths.rec, &paths.dict] {
+            if !path.is_file() {
+                return Err(anyhow::anyhow!(
+                    "в профиле OCR «{profile}» нет файла {}",
+                    path.display()
+                ));
+            }
+        }
+        return Ok(paths);
+    }
+
+    // Скачивание идёт через настроенный SOCKS5/HTTP-прокси (если он включён)
+    // с явным таймаутом.
+    let client =
+        crate::translate::proxy::build_download_client(proxy, password, DOWNLOAD_TIMEOUT)?;
+    download_if_missing(&client, &paths.det, DET_URL, DET_SHA256)?;
+    let Some(rec) = lang_rec(lang) else {
+        download_if_missing(&client, &paths.rec, REC_URL, REC_SHA256)?;
+        download_if_missing(&client, &paths.dict, DICT_URL, DICT_SHA256)?;
+        return Ok(paths);
+    };
+    // Языковой распознаватель кладётся рядом, чтобы не затирать встроенный;
+    // при выбранном языке используется всегда, а не «если найдётся».
+    let lang_paths = language_rec_paths(&dir, true, paths, lang);
+    download_if_missing(&client, &lang_paths.rec, rec.rec_url, rec.rec_sha256)?;
+    download_if_missing(&client, &lang_paths.dict, rec.dict_url, rec.dict_sha256)?;
+    tracing::info!(
+        lang,
+        recognizer = rec.id,
+        rec = ?lang_paths.rec,
+        dict = ?lang_paths.dict,
+        "языковая модель OCR"
+    );
+    Ok(lang_paths)
+}
+
+/// Скачать файл, если его нет: потоково в `.part`, сверка SHA-256 и атомарный
+/// `rename`. Файл с несовпавшей контрольной суммой удаляется и считается
+/// ошибкой.
+fn download_if_missing(
+    client: &reqwest::blocking::Client,
+    path: &Path,
+    url: &str,
+    sha256: &str,
+) -> Result<()> {
+    if let Ok(meta) = fs::metadata(path)
+        && meta.len() > 1024
+    {
+        return Ok(());
+    }
+    tracing::info!(%url, dest = ?path, "downloading OCR model");
+    let response = client
+        .get(url)
+        .send()
+        .map_err(crate::translate::net_err)
+        .with_context(|| format!("GET {url}"))?;
+    let mut response = response
+        .error_for_status()
+        .with_context(|| format!("HTTP status for {url}"))?;
+
+    let tmp = path.with_extension("part");
+    let _ = fs::remove_file(&tmp);
+    let mut hasher = Sha256::new();
+    let mut written: u64 = 0;
+    {
+        let mut file = fs::File::create(&tmp).with_context(|| format!("create {tmp:?}"))?;
+        let mut buf = vec![0u8; 64 * 1024];
+        loop {
+            let n = response.read(&mut buf).context("read model body")?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            file.write_all(&buf[..n]).context("write model file")?;
+            written += n as u64;
+        }
+        file.sync_all().context("sync model file")?;
+    }
+    let actual = hex_digest(hasher.finalize().as_slice());
+    if !checksum_matches(&actual, sha256) {
+        let _ = fs::remove_file(&tmp);
+        return Err(anyhow::anyhow!(
+            "контрольная сумма {url} не совпала: ожидалось {sha256}, получено {actual}"
+        ));
+    }
+    fs::rename(&tmp, path).with_context(|| format!("rename into {path:?}"))?;
+    tracing::info!(dest = ?path, bytes = written, "model downloaded");
+    Ok(())
+}
+
+/// SHA-256 в нижнем hex-регистре.
+fn hex_digest(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// Регистронезависимое сравнение hex-дайджеста с ожидаемым.
+fn checksum_matches(actual: &str, expected: &str) -> bool {
+    !expected.is_empty() && actual.eq_ignore_ascii_case(expected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_profile_uses_the_models_root() {
+        assert_eq!(profile_dir("ppocrv4"), models_dir());
+        assert_eq!(profile_dir(""), models_dir());
+        assert_eq!(profile_dir("  PP-OCRv4 "), models_dir());
+    }
+
+    #[test]
+    fn unsafe_profile_names_cannot_escape_the_models_dir() {
+        for name in ["../etc", "a/b", "a\\b", "..", "x/../y"] {
+            assert_eq!(profile_dir(name), models_dir(), "profile {name}");
+        }
+    }
+
+    #[test]
+    fn missing_custom_profile_falls_back_to_builtin_paths() {
+        let paths = profile_paths("definitely-not-installed");
+        let dir = models_dir();
+        assert_eq!(paths.det, dir.join("det.onnx"));
+        assert_eq!(paths.rec, dir.join("rec.onnx"));
+        assert_eq!(paths.dict, dir.join("dict.txt"));
+    }
+
+    #[test]
+    fn profiles_list_always_offers_the_builtin_set() {
+        let list = profiles();
+        assert_eq!(list[0].0, "ppocrv4");
+        assert!(list[0].1.contains("PP-OCRv4"));
+    }
+
+    #[test]
+    fn has_model_set_requires_all_three_files() {
+        let dir = std::env::temp_dir().join("mst-models-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["det.onnx", "rec.onnx", "dict.txt"] {
+            let _ = std::fs::remove_file(dir.join(name));
+        }
+        assert!(!has_model_set(&dir));
+        for name in ["det.onnx", "rec.onnx"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        assert!(!has_model_set(&dir));
+        std::fs::write(dir.join("dict.txt"), b"x").unwrap();
+        assert!(has_model_set(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn language_recognisers_follow_the_language() {
+        assert_eq!(lang_rec("ru"), Some(CYRILLIC));
+        assert_eq!(lang_rec("  RU "), Some(CYRILLIC));
+        assert_eq!(lang_rec("uk"), Some(CYRILLIC));
+        assert_eq!(lang_rec("ja"), Some(JAPAN));
+        assert_eq!(lang_rec("de"), Some(LATIN));
+        // Встроенный PP-OCRv4: латиница + китайский, отдельная rec-модель не нужна.
+        assert_eq!(lang_rec("auto"), None);
+        assert_eq!(lang_rec("zh"), None);
+        assert_eq!(lang_rec("en"), None);
+    }
+
+    #[test]
+    fn every_ocr_language_has_a_recogniser_label() {
+        for (id, _) in crate::config::OCR_LANGS {
+            assert!(!rec_label(id).is_empty(), "lang {id}");
+        }
+        assert!(rec_label("ru").to_ascii_lowercase().contains("cyrillic"));
+    }
+
+    /// Русский язык жёстко привязан к кириллической паре файлов.
+    #[test]
+    fn russian_uses_the_cyrillic_files() {
+        assert_eq!(
+            lang_rec_files("ru"),
+            Some(("rec_cyrillic.onnx", "dict_cyrillic.txt"))
+        );
+        assert_eq!(lang_rec_files("  RU "), lang_rec_files("ru"));
+        assert_eq!(lang_rec_files("uk"), lang_rec_files("ru"));
+        assert_eq!(
+            lang_rec_files("de"),
+            Some(("rec_latin.onnx", "dict_latin.txt"))
+        );
+        assert_eq!(
+            lang_rec_files("ja"),
+            Some(("rec_japan.onnx", "dict_japan.txt"))
+        );
+        // Встроенная модель (латиница + китайский) — без отдельной пары.
+        assert_eq!(lang_rec_files("auto"), None);
+        assert_eq!(lang_rec_files("en"), None);
+    }
+
+    /// Для встроенного профиля языковая пара подменяет `rec.onnx` / `dict.txt`
+    /// даже если эти файлы уже лежат в каталоге моделей.
+    #[test]
+    fn builtin_profile_always_switches_to_the_language_recognizer() {
+        let dir = Path::new("/models");
+        let builtin = ModelPaths {
+            det: dir.join("det.onnx"),
+            rec: dir.join("rec.onnx"),
+            dict: dir.join("dict.txt"),
+        };
+
+        let ru = language_rec_paths(dir, true, builtin.clone(), "ru");
+        assert_eq!(ru.det, dir.join("det.onnx"));
+        assert_eq!(ru.rec, dir.join("rec_cyrillic.onnx"));
+        assert_eq!(ru.dict, dir.join("dict_cyrillic.txt"));
+
+        // «Авто»/«Английский» остаются на встроенной модели.
+        let en = language_rec_paths(dir, true, builtin.clone(), "en");
+        assert_eq!(en.rec, dir.join("rec.onnx"));
+        assert_eq!(en.dict, dir.join("dict.txt"));
+
+        // Локальный профиль используется как есть (явный выбор пользователя).
+        let custom = ModelPaths {
+            det: dir.join("custom/det.onnx"),
+            rec: dir.join("custom/rec.onnx"),
+            dict: dir.join("custom/dict.txt"),
+        };
+        let kept = language_rec_paths(dir, false, custom.clone(), "ru");
+        assert_eq!(kept.rec, custom.rec);
+        assert_eq!(kept.dict, custom.dict);
+    }
+
+    /// Скачанный кириллический словарь (если он уже есть на диске) — UTF-8
+    /// без BOM, содержит русские буквы и читается тем же парсером, что и OCR.
+    #[test]
+    fn downloaded_cyrillic_dict_contains_russian_letters() {
+        let path = models_dir().join("dict_cyrillic.txt");
+        let Ok(content) = fs::read_to_string(&path) else {
+            // Модели ещё не скачаны на этой машине — проверять нечего.
+            return;
+        };
+        assert!(!content.starts_with('\u{feff}'), "словарь с BOM: {path:?}");
+        let dict = crate::ocr::rec::parse_dict(&content);
+        let has = |pred: fn(char) -> bool| dict.iter().any(|s| s.chars().any(pred));
+        assert!(has(|c| ('А'..='Я').contains(&c)), "нет заглавных А–Я");
+        assert!(has(|c| ('а'..='я').contains(&c)), "нет строчных а–я");
+        assert!(has(|c| c == 'Ё'), "нет Ё");
+        assert!(has(|c| c == 'ё'), "нет ё");
+        assert!(dict.last().is_some_and(|s| s == " "), "нет класса пробела");
+    }
+
+    #[test]
+    fn sha256_hex_matches_a_known_digest() {
+        let mut hasher = Sha256::new();
+        hasher.update(b"abc");
+        assert_eq!(
+            hex_digest(hasher.finalize().as_slice()),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn checksum_comparison_is_case_insensitive() {
+        assert!(checksum_matches("ABCD", "abcd"));
+        assert!(!checksum_matches("abcd", "abce"));
+        assert!(!checksum_matches("", ""));
+    }
+
+    /// Все ссылки на модели закреплены за коммитом/тегом (не за веткой `main`)
+    /// и у каждого файла есть SHA-256.
+    #[test]
+    fn model_urls_are_pinned_with_checksums() {
+        let files = [
+            (DET_URL, DET_SHA256),
+            (REC_URL, REC_SHA256),
+            (DICT_URL, DICT_SHA256),
+            (CYRILLIC.rec_url, CYRILLIC.rec_sha256),
+            (CYRILLIC.dict_url, CYRILLIC.dict_sha256),
+            (LATIN.rec_url, LATIN.rec_sha256),
+            (LATIN.dict_url, LATIN.dict_sha256),
+            (JAPAN.rec_url, JAPAN.rec_sha256),
+            (JAPAN.dict_url, JAPAN.dict_sha256),
+        ];
+        for (url, sha) in files {
+            assert!(url.starts_with("https://"), "не HTTPS: {url}");
+            assert!(
+                !url.contains("/main/") && !url.contains("/master/"),
+                "ссылка на ветку: {url}"
+            );
+            // Ревизия закреплена либо 40-символьным коммитом, либо тегом `vX.Y.Z`.
+            let has_commit = url
+                .split('/')
+                .any(|seg| seg.len() == 40 && seg.chars().all(|c| c.is_ascii_hexdigit()));
+            let has_tag = url.split('/').any(|seg| {
+                seg.len() > 1 && seg.starts_with('v') && seg.as_bytes()[1].is_ascii_digit()
+            });
+            assert!(
+                has_commit || has_tag,
+                "нет закреплённой ревизии: {url}"
+            );
+            assert_eq!(sha.len(), 64, "SHA-256 неверной длины для {url}");
+            assert!(
+                sha.chars().all(|c| c.is_ascii_hexdigit()),
+                "SHA-256 не hex: {url}"
+            );
+        }
+    }
+}

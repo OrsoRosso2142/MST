@@ -1,0 +1,1083 @@
+//! Async translation worker: consumes OCR text, serves from an LRU cache,
+//! cancels stale requests via `CancellationToken`, retries with exponential
+//! backoff and publishes results to the shared state.
+//!
+//! The worker keeps **one HTTP client and one engine per session**: they are
+//! rebuilt only when the engine, the proxy settings or the API keys change.
+//! Overlay blocks are translated with a single batched request (a numbered list
+//! for LLM engines, a sentinel separator for the others) and not translated at
+//! all while the overlay is hidden.
+
+use std::sync::mpsc::Receiver;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use anyhow::{anyhow, Result};
+use tokio_util::sync::CancellationToken;
+
+use super::cache::{self, LruCache};
+use super::{build_engine, cancelled, glossary, proxy, EngineKind, Request, Translation, Translator};
+use crate::config::{ProxyConfig, Store, TranslateConfig};
+use crate::secrets::Secrets;
+use crate::shared::{OverlayItem, Shared};
+
+/// Text to translate plus the boxes to fill the overlay with.
+pub struct Payload {
+    /// Joined text of all paragraphs (result window + history).
+    pub text: String,
+    /// Up to a handful of paragraphs with their source boxes, for the overlay.
+    pub blocks: Vec<crate::shared::OverlayItem>,
+}
+
+/// A job for the worker.
+pub enum Job {
+    /// Translate text (and produce overlay blocks).
+    Translate(Payload),
+    /// "Проверить подключение".
+    Check,
+    /// "Проверить прокси".
+    CheckProxy,
+}
+
+/// Sender used by the OCR worker and the UI.
+pub type JobSender = std::sync::mpsc::Sender<Job>;
+
+/// API keys resolved once per session (keyring value, else config fallback).
+struct ApiKeys {
+    google_cloud: String,
+    yandex: String,
+    openrouter: String,
+}
+
+impl ApiKeys {
+    fn resolve(cfg: &TranslateConfig, secrets: &Secrets) -> Self {
+        let get = |name: &str, fallback: &str| {
+            secrets
+                .get(name)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| fallback.to_string())
+        };
+        Self {
+            google_cloud: get("google_cloud_key", &cfg.google_cloud_key),
+            yandex: get("yandex_key", &cfg.yandex_key),
+            openrouter: get("openrouter_key", &cfg.openrouter_key),
+        }
+    }
+}
+
+/// One HTTP client + one engine, reused for the whole worker session.
+///
+/// The client is built together with the session key and the engine is created
+/// lazily (exactly once) on top of that client, so the TLS session cache and the
+/// connection pool survive between jobs. Everything is thrown away when the
+/// settings key changes (engine, model/folder, API keys, proxy, proxy password).
+struct Session {
+    key: String,
+    client: reqwest::Client,
+    engine: OnceLock<Arc<dyn Translator>>,
+}
+
+impl Session {
+    fn new(key: String, client: reqwest::Client) -> Self {
+        Self {
+            key,
+            client,
+            engine: OnceLock::new(),
+        }
+    }
+
+    /// The engine bound to the cached client (built at most once).
+    fn engine(&self, cfg: &TranslateConfig, secrets: &Secrets) -> Arc<dyn Translator> {
+        self.engine
+            .get_or_init(|| build_engine(cfg, secrets, self.client.clone()))
+            .clone()
+    }
+}
+
+/// Fingerprint of everything a session depends on.
+///
+/// API keys and the proxy password go in as SHA-256 digests, so the key itself
+/// never contains a secret.
+fn session_key(
+    cfg: &TranslateConfig,
+    proxy: &ProxyConfig,
+    password: &str,
+    keys: &ApiKeys,
+) -> String {
+    format!(
+        "{}|{}|{}|{}|{}|{}|{}",
+        cfg.engine,
+        cfg.openrouter_model,
+        cfg.yandex_folder,
+        cache::sha256_hex(&keys.google_cloud),
+        cache::sha256_hex(&keys.yandex),
+        cache::sha256_hex(&keys.openrouter),
+        proxy::fingerprint(proxy, password),
+    )
+}
+
+/// Reuse the cached session or (re)create it, returning its engine.
+fn ensure_session(
+    slot: &mut Option<Session>,
+    cfg: &TranslateConfig,
+    proxy: &ProxyConfig,
+    password: &str,
+    keys: &ApiKeys,
+    secrets: &Secrets,
+) -> Result<Arc<dyn Translator>> {
+    let key = session_key(cfg, proxy, password, keys);
+    let reusable = matches!(slot.as_ref(), Some(session) if session.key == key);
+    if !reusable {
+        let client = proxy::build_client(proxy, password, EngineKind::parse(&cfg.engine))?;
+        tracing::info!(engine = %cfg.engine, "translation session created");
+        *slot = Some(Session::new(key, client));
+    }
+    Ok(slot.as_ref().expect("session").engine(cfg, secrets))
+}
+
+/// Everything a job needs: config handle, secrets, cache and the session slot.
+#[derive(Clone)]
+struct Ctx {
+    shared: Shared,
+    store: Arc<Store>,
+    cache: Arc<Mutex<LruCache>>,
+    secrets: Arc<Secrets>,
+    session: Arc<Mutex<Option<Session>>>,
+}
+
+/// Mark the `translating` flag as owned by `task`.
+///
+/// An older (already superseded) task must not take the flag away from a newer
+/// one, hence the `task >= owner` check: task ids grow monotonically.
+fn begin_translating(shared: &Shared, task: u64) {
+    let mut state = shared.lock();
+    if state.translating_task.is_none_or(|owner| task >= owner) {
+        state.translating = true;
+        state.translating_task = Some(task);
+    }
+}
+
+/// Clear the `translating` flag — but only for the task that owns it.
+fn end_translating(shared: &Shared, task: u64) {
+    let mut state = shared.lock();
+    if state.translating_task == Some(task) {
+        state.translating = false;
+        state.translating_task = None;
+    }
+}
+
+/// Spawn the translation worker thread.
+pub fn spawn(shared: Shared, store: Arc<Store>, secrets: Arc<Secrets>, rx: Receiver<Job>) {
+    std::thread::Builder::new()
+        .name("translate".to_owned())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    shared.set_translation_error(format!("runtime: {e}"));
+                    return;
+                }
+            };
+            let ctx = Ctx {
+                shared,
+                store,
+                cache: Arc::new(Mutex::new(LruCache::new(256))),
+                secrets,
+                session: Arc::new(Mutex::new(None)),
+            };
+            let mut current: Option<CancellationToken> = None;
+            // Monotonic id of the task that owns the `translating` flag.
+            let mut next_task: u64 = 0;
+
+            while let Ok(job) = rx.recv() {
+                // A new job always cancels the previous (possibly in-flight) one.
+                if let Some(token) = current.take() {
+                    token.cancel();
+                }
+                let token = CancellationToken::new();
+                current = Some(token.clone());
+                next_task += 1;
+                let task = next_task;
+
+                let ctx = ctx.clone();
+                match job {
+                    Job::Translate(payload) => {
+                        rt.spawn(translate_job(ctx, payload, token, task));
+                    }
+                    Job::Check => {
+                        rt.spawn(check_job(ctx, token, task));
+                    }
+                    Job::CheckProxy => {
+                        rt.spawn(check_proxy_job(ctx, token, task));
+                    }
+                }
+            }
+        })
+        .expect("failed to spawn translate thread");
+}
+
+async fn translate_job(ctx: Ctx, payload: Payload, token: CancellationToken, task: u64) {
+    let text = payload.text.trim().to_string();
+    if text.is_empty() {
+        return;
+    }
+    let snapshot = ctx.store.snapshot();
+    let source_lang = crate::config::effective_source(&snapshot).to_owned();
+    let cfg = snapshot.translate;
+    if glossary::is_ignored(&text, &cfg.ignore) {
+        ctx.shared.set_translation_status("строка в игнор-листе");
+        return;
+    }
+
+    let password = ctx.secrets.get("proxy_password").unwrap_or_default();
+    let keys = ApiKeys::resolve(&cfg, &ctx.secrets);
+    let engine = {
+        let mut slot = ctx.session.lock().expect("session");
+        match ensure_session(
+            &mut slot,
+            &cfg,
+            &snapshot.proxy,
+            &password,
+            &keys,
+            &ctx.secrets,
+        ) {
+            Ok(engine) => engine,
+            Err(e) => {
+                ctx.shared.set_translation_error(format!("HTTP-клиент: {e:#}"));
+                return;
+            }
+        }
+    };
+    let glossary_hash = cache::glossary_hash(&cfg.glossary);
+    let key = cache::key(
+        &cfg.engine,
+        &source_lang,
+        &cfg.target_lang,
+        &glossary_hash,
+        &text,
+    );
+
+    if let Some(hit) = ctx.cache.lock().expect("cache").get(&key) {
+        ctx.shared
+            .set_translation_result(hit.clone(), engine.name().to_string(), true);
+        ctx.shared
+            .push_history(text.clone(), hit, engine.name().to_string(), true);
+    } else {
+        let prepared = glossary::apply(&text, &cfg.glossary);
+        begin_translating(&ctx.shared, task);
+        ctx.shared
+            .set_translation_status(format!("перевод через {}…", engine.name()));
+        let result = translate_with_retry(
+            engine.as_ref(),
+            &prepared,
+            &cfg,
+            &source_lang,
+            &token,
+        )
+        .await;
+        end_translating(&ctx.shared, task);
+        match result {
+            Ok(tr) => {
+                tracing::info!(engine = %tr.engine, detected = ?tr.detected, "translation ok");
+                let final_text = glossary::apply(&tr.text, &cfg.glossary);
+                ctx.cache
+                    .lock()
+                    .expect("cache")
+                    .put(key, final_text.clone());
+                ctx.shared.set_translation_result(
+                    final_text.clone(),
+                    engine.name().to_string(),
+                    false,
+                );
+                ctx.shared
+                    .push_history(text.clone(), final_text, engine.name().to_string(), false);
+            }
+            Err(_) if token.is_cancelled() => {
+                ctx.shared
+                    .set_translation_status("запрос отменён (появился новый текст)");
+            }
+            Err(e) => {
+                ctx.shared.set_translation_error(format!("{e:#}"));
+            }
+        }
+    }
+
+    // Overlay blocks: one batched request at most.
+    let blocks = BlockCtx {
+        shared: &ctx.shared,
+        cache: &ctx.cache,
+        engine: engine.as_ref(),
+        cfg: &cfg,
+        source_lang: &source_lang,
+        glossary_hash: &glossary_hash,
+        numbered: EngineKind::parse(&cfg.engine) == EngineKind::OpenRouter,
+    };
+    translate_blocks(&blocks, &payload.blocks, &token).await;
+}
+
+/// Separator for batched block requests to non-LLM engines.
+///
+/// `␞` (U+241E, "symbol for record separator") is passed through machine
+/// translation services unchanged, unlike a run of ordinary punctuation.
+const BLOCK_SEPARATOR: &str = "\n\u{241e}\n";
+
+/// Maximum number of overlay blocks translated in one request.
+const MAX_BATCH_BLOCKS: usize = 10;
+
+/// One overlay block on its way through the cache/engine.
+struct Block {
+    rect: [i32; 4],
+    /// Original OCR text (kept for "Показывать исходный текст").
+    source: String,
+    /// Source text after the source-side glossary pass.
+    prepared: String,
+    key: String,
+    translated: Option<String>,
+}
+
+/// Borrowed inputs shared by the block helpers.
+struct BlockCtx<'a> {
+    shared: &'a Shared,
+    cache: &'a Arc<Mutex<LruCache>>,
+    engine: &'a dyn Translator,
+    cfg: &'a TranslateConfig,
+    source_lang: &'a str,
+    glossary_hash: &'a str,
+    /// LLM engines get a numbered list, everything else a sentinel separator.
+    numbered: bool,
+}
+
+/// Translate overlay blocks and publish the plates.
+///
+/// Cached blocks cost nothing; the remaining ones are translated with **one**
+/// batched request. Only if that reply cannot be split back into the expected
+/// number of blocks are they translated one by one (each with retries). While
+/// the overlay is hidden nothing is translated at all.
+async fn translate_blocks(ctx: &BlockCtx<'_>, blocks: &[OverlayItem], token: &CancellationToken) {
+    if blocks.is_empty() || token.is_cancelled() {
+        return;
+    }
+    // Оверлей не показан — по отдельным блокам переводить нечего.
+    if !ctx.shared.lock().overlay_enabled {
+        return;
+    }
+
+    let mut items: Vec<Block> = Vec::new();
+    for block in blocks.iter().take(MAX_BATCH_BLOCKS) {
+        if token.is_cancelled() {
+            break;
+        }
+        let src = block.text.trim();
+        if src.is_empty() {
+            continue;
+        }
+        let prepared = glossary::apply(src, &ctx.cfg.glossary);
+        let key = cache::key(
+            &ctx.cfg.engine,
+            ctx.source_lang,
+            &ctx.cfg.target_lang,
+            ctx.glossary_hash,
+            src,
+        );
+        let translated = ctx.cache.lock().expect("cache").get(&key);
+        items.push(Block {
+            rect: block.rect,
+            source: block.source.clone(),
+            prepared,
+            key,
+            translated,
+        });
+    }
+
+    let missing: Vec<usize> = items
+        .iter()
+        .enumerate()
+        .filter(|(_, block)| block.translated.is_none())
+        .map(|(idx, _)| idx)
+        .collect();
+
+    if !missing.is_empty() {
+        let batch = if missing.len() > 1 {
+            translate_batch(ctx, &items, &missing, token).await
+        } else {
+            None
+        };
+        match batch {
+            Some(translations) => {
+                for (&idx, text) in missing.iter().zip(translations) {
+                    store_block(ctx, &mut items[idx], text);
+                }
+            }
+            None => {
+                // Один блок или неразборчивый пакетный ответ: переводим по
+                // одному, с повторами и нарастающей задержкой.
+                for &idx in &missing {
+                    if token.is_cancelled() {
+                        break;
+                    }
+                    if let Some(text) = translate_block(ctx, &items[idx].prepared, token).await {
+                        store_block(ctx, &mut items[idx], text);
+                    }
+                }
+            }
+        }
+    }
+
+    let overlay: Vec<OverlayItem> = items
+        .iter()
+        .filter_map(|block| {
+            block.translated.as_ref().map(|text| OverlayItem {
+                rect: block.rect,
+                text: text.clone(),
+                source: block.source.clone(),
+            })
+        })
+        .collect();
+    if !overlay.is_empty() {
+        tracing::info!(blocks = overlay.len(), "overlay updated");
+        ctx.shared.set_overlay(overlay);
+    }
+}
+
+/// Translate a single block (retries included); `None` on failure/cancel.
+async fn translate_block(
+    ctx: &BlockCtx<'_>,
+    text: &str,
+    token: &CancellationToken,
+) -> Option<String> {
+    translate_with_retry(ctx.engine, text, ctx.cfg, ctx.source_lang, token)
+        .await
+        .ok()
+        .map(|tr| tr.text)
+}
+
+/// Translate all missing blocks in one request.
+///
+/// Returns `None` when the request failed, was cancelled, or the reply cannot be
+/// split back into the same number of blocks.
+async fn translate_batch(
+    ctx: &BlockCtx<'_>,
+    blocks: &[Block],
+    missing: &[usize],
+    token: &CancellationToken,
+) -> Option<Vec<String>> {
+    let batch: Vec<&Block> = missing.iter().map(|&idx| &blocks[idx]).collect();
+    let request = if ctx.numbered {
+        numbered_list(&batch)
+    } else {
+        separated_list(&batch)
+    };
+    let reply = translate_with_retry(ctx.engine, &request, ctx.cfg, ctx.source_lang, token)
+        .await
+        .ok()?
+        .text;
+    if ctx.numbered {
+        parse_numbered(&reply, batch.len())
+    } else {
+        parse_separated(&reply, batch.len())
+    }
+}
+
+/// Apply the target-side glossary pass, cache the result and keep it.
+fn store_block(ctx: &BlockCtx<'_>, block: &mut Block, translated: String) {
+    let final_text = glossary::apply(&translated, &ctx.cfg.glossary);
+    ctx.cache
+        .lock()
+        .expect("cache")
+        .put(block.key.clone(), final_text.clone());
+    block.translated = Some(final_text);
+}
+
+/// `1. first\n2. second` — an ordered list survives most LLM replies intact.
+fn numbered_list(blocks: &[&Block]) -> String {
+    blocks
+        .iter()
+        .enumerate()
+        .map(|(i, block)| format!("{}. {}", i + 1, block.prepared))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// `first\n␞\nsecond` — sentinel-separated batch for non-LLM engines.
+fn separated_list(blocks: &[&Block]) -> String {
+    blocks
+        .iter()
+        .map(|block| block.prepared.as_str())
+        .collect::<Vec<_>>()
+        .join(BLOCK_SEPARATOR)
+}
+
+/// Split a numbered-list reply back into `expected` translations.
+fn parse_numbered(reply: &str, expected: usize) -> Option<Vec<String>> {
+    let mut out: Vec<String> = vec![String::new(); expected];
+    let mut seen = vec![false; expected];
+    let mut current: Option<usize> = None;
+    for line in reply.lines() {
+        let trimmed = line.trim();
+        if let Some((number, rest)) = split_number(trimmed)
+            && (1..=expected).contains(&number)
+        {
+            let idx = number - 1;
+            push_piece(&mut out[idx], rest);
+            seen[idx] = true;
+            current = Some(idx);
+            continue;
+        }
+        if let Some(idx) = current {
+            push_piece(&mut out[idx], trimmed);
+        }
+    }
+    if seen.iter().all(|s| *s) && out.iter().all(|text| !text.is_empty()) {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// `"12. text"` / `"12) text"` → `(12, "text")`.
+fn split_number(line: &str) -> Option<(usize, &str)> {
+    let digits: String = line.chars().take_while(char::is_ascii_digit).collect();
+    let rest = line.get(digits.len()..)?;
+    let rest = rest.strip_prefix('.').or_else(|| rest.strip_prefix(')'))?;
+    Some((digits.parse().ok()?, rest))
+}
+
+/// Split a sentinel-separated reply back into `expected` translations.
+fn parse_separated(reply: &str, expected: usize) -> Option<Vec<String>> {
+    let parts: Vec<String> = reply.split('\u{241e}').map(tidy).collect();
+    if parts.len() == expected && parts.iter().all(|part| !part.is_empty()) {
+        Some(parts)
+    } else {
+        None
+    }
+}
+
+/// Append `piece` to `out`, separating non-empty pieces with a space.
+fn push_piece(out: &mut String, piece: &str) {
+    let piece = tidy(piece);
+    if piece.is_empty() {
+        return;
+    }
+    if !out.is_empty() {
+        out.push(' ');
+    }
+    out.push_str(&piece);
+}
+
+/// Strip the markdown emphasis LLMs sometimes wrap a whole line in.
+fn tidy(text: &str) -> String {
+    text.trim()
+        .trim_matches('*')
+        .trim_matches('`')
+        .trim()
+        .to_string()
+}
+
+async fn check_job(ctx: Ctx, token: CancellationToken, task: u64) {
+    let snapshot = ctx.store.snapshot();
+    let source_lang = crate::config::effective_source(&snapshot).to_owned();
+    let cfg = snapshot.translate;
+    let password = ctx.secrets.get("proxy_password").unwrap_or_default();
+    let keys = ApiKeys::resolve(&cfg, &ctx.secrets);
+    let engine = {
+        let mut slot = ctx.session.lock().expect("session");
+        match ensure_session(
+            &mut slot,
+            &cfg,
+            &snapshot.proxy,
+            &password,
+            &keys,
+            &ctx.secrets,
+        ) {
+            Ok(engine) => engine,
+            Err(e) => {
+                ctx.shared.set_translation_error(format!("HTTP-клиент: {e:#}"));
+                return;
+            }
+        }
+    };
+    begin_translating(&ctx.shared, task);
+    ctx.shared
+        .set_translation_status(format!("проверка подключения ({})…", engine.name()));
+    let result = engine.check(&source_lang, &cfg.target_lang, &token).await;
+    end_translating(&ctx.shared, task);
+    match result {
+        Ok(()) => ctx
+            .shared
+            .set_translation_status(format!("подключение OK ({})", engine.name())),
+        Err(_) if token.is_cancelled() => ctx.shared.set_translation_status("проверка отменена"),
+        Err(e) => ctx
+            .shared
+            .set_translation_error(format!("проверка не удалась: {e:#}")),
+    }
+}
+
+/// "Проверить прокси": fetch our public IP through the SOCKS5 proxy.
+async fn check_proxy_job(ctx: Ctx, token: CancellationToken, task: u64) {
+    let snapshot = ctx.store.snapshot();
+    let password = ctx.secrets.get("proxy_password").unwrap_or_default();
+    begin_translating(&ctx.shared, task);
+    ctx.shared.set_translation_status("проверка прокси…");
+    let result = tokio::select! {
+        _ = token.cancelled() => Err(cancelled()),
+        r = async {
+            let client = proxy::build_proxy_client(&snapshot.proxy, &password)?;
+            let resp = client
+                .get("https://api.ipify.org")
+                .send()
+                .await
+                .map_err(crate::translate::net_err)?;
+            let body = resp.text().await.map_err(crate::translate::net_err)?;
+            anyhow::Ok(body)
+        } => r,
+    };
+    end_translating(&ctx.shared, task);
+    match result {
+        Ok(ip) => ctx
+            .shared
+            .set_translation_status(format!("прокси OK, внешний IP: {}", ip.trim())),
+        Err(_) if token.is_cancelled() => ctx
+            .shared
+            .set_translation_status("проверка прокси отменена"),
+        Err(e) => ctx
+            .shared
+            .set_translation_error(format!("прокси не работает: {e:#}")),
+    }
+}
+
+/// Retry policy for a translation request.
+#[derive(Clone, Copy, Debug)]
+struct Retry {
+    /// Total attempts (initial try + retries).
+    attempts: u32,
+    /// Delay before the first retry.
+    initial: Duration,
+    /// Multiplier applied to the delay after every failed attempt.
+    factor: u32,
+}
+
+impl Default for Retry {
+    fn default() -> Self {
+        Self {
+            attempts: 3,
+            initial: Duration::from_millis(300),
+            factor: 3,
+        }
+    }
+}
+
+/// Up to three attempts (initial + 2 retries) with exponential backoff.
+async fn translate_with_retry(
+    engine: &dyn Translator,
+    text: &str,
+    cfg: &TranslateConfig,
+    source_lang: &str,
+    cancel: &CancellationToken,
+) -> Result<Translation> {
+    translate_with_policy(engine, text, cfg, source_lang, cancel, Retry::default()).await
+}
+
+/// Same as [`translate_with_retry`] with an explicit [`Retry`] policy.
+async fn translate_with_policy(
+    engine: &dyn Translator,
+    text: &str,
+    cfg: &TranslateConfig,
+    source_lang: &str,
+    cancel: &CancellationToken,
+    policy: Retry,
+) -> Result<Translation> {
+    let mut delay = policy.initial;
+    let mut last: Option<anyhow::Error> = None;
+    let attempts = policy.attempts.max(1);
+
+    for attempt in 0..attempts {
+        if cancel.is_cancelled() {
+            return Err(cancelled());
+        }
+        let req = Request {
+            text,
+            source: source_lang,
+            target: &cfg.target_lang,
+        };
+        match engine.translate(req, cancel).await {
+            Ok(tr) => return Ok(tr),
+            Err(e) => {
+                if cancel.is_cancelled() {
+                    return Err(e);
+                }
+                last = Some(e);
+                if attempt + 1 < attempts {
+                    tokio::select! {
+                        _ = cancel.cancelled() => return Err(cancelled()),
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                    delay = delay.saturating_mul(policy.factor.max(1));
+                }
+            }
+        }
+    }
+
+    Err(last.unwrap_or_else(|| anyhow!("неизвестная ошибка перевода")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    /// Test engine: fails the first `failures` calls, then succeeds.
+    struct Fake {
+        failures: u32,
+        calls: AtomicU32,
+    }
+
+    impl Fake {
+        fn new(failures: u32) -> Self {
+            Self {
+                failures,
+                calls: AtomicU32::new(0),
+            }
+        }
+
+        fn calls(&self) -> u32 {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Translator for Fake {
+        fn name(&self) -> &'static str {
+            "fake"
+        }
+
+        fn translate<'a>(
+            &'a self,
+            req: Request<'a>,
+            _cancel: &'a CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<Translation>> + Send + 'a>> {
+            Box::pin(async move {
+                let call = self.calls.fetch_add(1, Ordering::SeqCst);
+                if call < self.failures {
+                    return Err(anyhow!("временный сетевой сбой"));
+                }
+                Ok(Translation {
+                    text: format!("[{}]", req.text),
+                    detected: None,
+                    engine: "fake".to_string(),
+                })
+            })
+        }
+
+        fn check<'a>(
+            &'a self,
+            _source: &'a str,
+            _target: &'a str,
+            _cancel: &'a CancellationToken,
+        ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    /// Fast retry policy so the tests do not sleep for seconds.
+    fn fast_retry() -> Retry {
+        Retry {
+            attempts: 3,
+            initial: Duration::from_millis(1),
+            factor: 2,
+        }
+    }
+
+    fn overlay_block(text: &str, y: i32) -> OverlayItem {
+        OverlayItem {
+            rect: [0, y, 100, 20],
+            text: text.to_string(),
+            source: text.to_string(),
+        }
+    }
+
+    fn empty_keys() -> ApiKeys {
+        ApiKeys {
+            google_cloud: String::new(),
+            yandex: String::new(),
+            openrouter: String::new(),
+        }
+    }
+
+    /// Повторные попытки с backoff: два сбоя, затем успех (ТЗ, задача 13.3).
+    #[tokio::test]
+    async fn retries_temporary_failures_then_succeeds() {
+        let engine = Fake::new(2);
+        let cfg = TranslateConfig::default();
+        let token = CancellationToken::new();
+        let tr = translate_with_policy(&engine, "hello", &cfg, "en", &token, fast_retry())
+            .await
+            .expect("перевод должен удаться с третьей попытки");
+        assert_eq!(tr.text, "[hello]");
+        assert_eq!(engine.calls(), 3, "ожидалось 3 попытки");
+    }
+
+    /// Число попыток ограничено политикой.
+    #[tokio::test]
+    async fn gives_up_after_the_policy_attempts() {
+        let engine = Fake::new(10);
+        let cfg = TranslateConfig::default();
+        let token = CancellationToken::new();
+        let err = translate_with_policy(&engine, "hello", &cfg, "en", &token, fast_retry())
+            .await
+            .expect_err("перевод не должен удаться");
+        assert!(format!("{err:#}").contains("временный"));
+        assert_eq!(engine.calls(), 3);
+    }
+
+    /// Отменённая задача не делает ни одного запроса.
+    #[tokio::test]
+    async fn cancelled_task_stops_before_the_first_request() {
+        let engine = Fake::new(0);
+        let cfg = TranslateConfig::default();
+        let token = CancellationToken::new();
+        token.cancel();
+        let err = translate_with_policy(&engine, "hello", &cfg, "en", &token, fast_retry())
+            .await
+            .expect_err("ожидалась отмена");
+        assert!(format!("{err:#}").contains("отменён"));
+        assert_eq!(engine.calls(), 0);
+    }
+
+    /// Устаревшая задача не затирает флаг `translating` новой (ТЗ, задача 15).
+    #[test]
+    fn stale_task_cannot_clear_the_new_task_flag() {
+        let shared = Shared::new();
+        begin_translating(&shared, 1);
+        assert!(shared.lock().translating);
+
+        // Более новая задача захватывает флаг…
+        begin_translating(&shared, 2);
+        // …поэтому отставшая задача 1 не может его сбросить.
+        end_translating(&shared, 1);
+        assert!(shared.lock().translating, "устаревшая задача сбросила флаг");
+        assert_eq!(shared.lock().translating_task, Some(2));
+
+        // Владелец сбрасывает флаг.
+        end_translating(&shared, 2);
+        assert!(!shared.lock().translating);
+        assert_eq!(shared.lock().translating_task, None);
+    }
+
+    /// Задача с меньшим номером не перехватывает флаг у более новой.
+    #[test]
+    fn older_task_cannot_take_the_flag_from_a_newer_one() {
+        let shared = Shared::new();
+        begin_translating(&shared, 5);
+        begin_translating(&shared, 3);
+        assert_eq!(shared.lock().translating_task, Some(5));
+        end_translating(&shared, 3);
+        assert!(shared.lock().translating, "не владелец сбросил флаг");
+        end_translating(&shared, 5);
+        assert!(!shared.lock().translating);
+    }
+
+    /// Ключ кэша учитывает глоссарий (ТЗ, задача 14).
+    #[test]
+    fn cache_key_includes_the_glossary_hash() {
+        let before = vec![["API".to_string(), "интерфейс".to_string()]];
+        let after = vec![["API".to_string(), "шлюз".to_string()]];
+        let a = cache::key(
+            "google_free",
+            "en",
+            "ru",
+            &cache::glossary_hash(&before),
+            "use the API",
+        );
+        let b = cache::key(
+            "google_free",
+            "en",
+            "ru",
+            &cache::glossary_hash(&after),
+            "use the API",
+        );
+        assert_ne!(a, b, "правка глоссария должна менять ключ");
+    }
+
+    /// Сессия воркера пересоздаётся только при смене настроек (задача 12).
+    #[test]
+    fn session_is_reused_until_the_settings_change() {
+        let secrets = Secrets::empty();
+        let cfg = TranslateConfig::default();
+        let proxy = ProxyConfig::default();
+        let keys = empty_keys();
+        let mut slot: Option<Session> = None;
+
+        let first = ensure_session(&mut slot, &cfg, &proxy, "", &keys, &secrets)
+            .expect("сессия должна создаться");
+        let again = ensure_session(&mut slot, &cfg, &proxy, "", &keys, &secrets)
+            .expect("сессия должна переиспользоваться");
+        assert!(Arc::ptr_eq(&first, &again), "движок пересоздан без причины");
+
+        let mut switched = cfg.clone();
+        switched.engine = "yandex".to_string();
+        let rebuilt = ensure_session(&mut slot, &switched, &proxy, "", &keys, &secrets)
+            .expect("сессия должна пересоздаться");
+        assert!(!Arc::ptr_eq(&first, &rebuilt), "смена движка не применена");
+    }
+
+    /// Отпечаток сессии меняется при смене движка, ключей и пароля прокси.
+    #[test]
+    fn session_key_tracks_engine_keys_and_proxy() {
+        let cfg = TranslateConfig::default();
+        let proxy = ProxyConfig::default();
+        let keys = empty_keys();
+        let base = session_key(&cfg, &proxy, "", &keys);
+        assert_eq!(base, session_key(&cfg, &proxy, "", &keys));
+
+        let mut other_engine = cfg.clone();
+        other_engine.engine = "openrouter".to_string();
+        assert_ne!(base, session_key(&other_engine, &proxy, "", &keys));
+
+        let mut other_key = empty_keys();
+        other_key.openrouter = "sk-or-1".to_string();
+        assert_ne!(base, session_key(&cfg, &proxy, "", &other_key));
+
+        assert_ne!(base, session_key(&cfg, &proxy, "hunter2", &keys));
+    }
+
+    /// Оверлей выключен — блоки не переводятся вовсе (ТЗ, задача 13.2).
+    #[tokio::test]
+    async fn blocks_are_skipped_while_the_overlay_is_hidden() {
+        let shared = Shared::new();
+        let lru = Arc::new(Mutex::new(LruCache::new(8)));
+        let engine = Fake::new(0);
+        let cfg = TranslateConfig::default();
+        let hash = cache::glossary_hash(&cfg.glossary);
+        let ctx = BlockCtx {
+            shared: &shared,
+            cache: &lru,
+            engine: &engine,
+            cfg: &cfg,
+            source_lang: "en",
+            glossary_hash: &hash,
+            numbered: false,
+        };
+        let token = CancellationToken::new();
+        let blocks = vec![overlay_block("hello", 0), overlay_block("world", 40)];
+        translate_blocks(&ctx, &blocks, &token).await;
+
+        assert_eq!(engine.calls(), 0, "блоки переведены при скрытом оверлее");
+        assert!(shared.lock().overlay_items.is_empty());
+    }
+
+    /// Включённый оверлей: несколько блоков — один пакетный запрос.
+    #[tokio::test]
+    async fn blocks_are_translated_in_one_batched_request() {
+        let shared = Shared::new();
+        shared.set_overlay_enabled(true);
+        let lru = Arc::new(Mutex::new(LruCache::new(8)));
+        let engine = Fake::new(0);
+        let cfg = TranslateConfig::default();
+        let hash = cache::glossary_hash(&cfg.glossary);
+        let ctx = BlockCtx {
+            shared: &shared,
+            cache: &lru,
+            engine: &engine,
+            cfg: &cfg,
+            source_lang: "en",
+            glossary_hash: &hash,
+            numbered: false,
+        };
+        let token = CancellationToken::new();
+        let blocks = vec![
+            overlay_block("hello", 0),
+            overlay_block("world", 40),
+            overlay_block("again", 80),
+        ];
+        translate_blocks(&ctx, &blocks, &token).await;
+
+        assert_eq!(engine.calls(), 1, "ожидался один пакетный запрос");
+        let items = shared.lock().overlay_items.clone();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].rect, [0, 0, 100, 20]);
+        assert_eq!(items[0].source, "hello");
+    }
+
+    /// Второй прогон блоков обслуживается кэшем (без сети).
+    #[tokio::test]
+    async fn cached_blocks_do_not_hit_the_network_again() {
+        let shared = Shared::new();
+        shared.set_overlay_enabled(true);
+        let lru = Arc::new(Mutex::new(LruCache::new(8)));
+        let engine = Fake::new(0);
+        let cfg = TranslateConfig::default();
+        let hash = cache::glossary_hash(&cfg.glossary);
+        let ctx = BlockCtx {
+            shared: &shared,
+            cache: &lru,
+            engine: &engine,
+            cfg: &cfg,
+            source_lang: "en",
+            glossary_hash: &hash,
+            numbered: false,
+        };
+        let token = CancellationToken::new();
+        let blocks = vec![overlay_block("hello", 0), overlay_block("world", 40)];
+        translate_blocks(&ctx, &blocks, &token).await;
+        assert_eq!(engine.calls(), 1);
+        translate_blocks(&ctx, &blocks, &token).await;
+        assert_eq!(engine.calls(), 1, "кэш не сработал");
+    }
+
+    /// Пакетная отправка: нумерованный список для LLM и разделитель для
+    /// остальных движков.
+    #[test]
+    fn batch_requests_use_numbering_or_a_separator() {
+        let blocks = [
+            Block {
+                rect: [0, 0, 10, 10],
+                source: "a".to_string(),
+                prepared: "first".to_string(),
+                key: "k1".to_string(),
+                translated: None,
+            },
+            Block {
+                rect: [0, 20, 10, 10],
+                source: "b".to_string(),
+                prepared: "second".to_string(),
+                key: "k2".to_string(),
+                translated: None,
+            },
+        ];
+        let refs: Vec<&Block> = blocks.iter().collect();
+        assert_eq!(numbered_list(&refs), "1. first\n2. second");
+        assert_eq!(
+            separated_list(&refs),
+            format!("first{BLOCK_SEPARATOR}second")
+        );
+    }
+
+    /// Ответ LLM в виде нумерованного списка разбирается обратно по блокам.
+    #[test]
+    fn numbered_reply_is_split_back_into_blocks() {
+        let reply = "1. Привет\n2. **Мир**\nпродолжение\n3) Конец";
+        let parts = parse_numbered(reply, 3).expect("ответ должен разобраться");
+        assert_eq!(parts, ["Привет", "Мир продолжение", "Конец"]);
+    }
+
+    /// Пропущенный пункт — сигнал переводить блоки по одному.
+    #[test]
+    fn numbered_reply_with_a_missing_item_is_rejected() {
+        assert!(parse_numbered("1. one\n3. three", 3).is_none());
+    }
+
+    /// Ответ с разделителем разбирается обратно по блокам.
+    #[test]
+    fn separated_reply_is_split_back_into_blocks() {
+        let reply = format!("один{BLOCK_SEPARATOR}два{BLOCK_SEPARATOR}три");
+        let parts = parse_separated(&reply, 3).expect("ответ должен разобраться");
+        assert_eq!(parts, ["один", "два", "три"]);
+        assert!(parse_separated("один", 2).is_none());
+    }
+}
+
+

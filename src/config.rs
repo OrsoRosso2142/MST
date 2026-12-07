@@ -1,0 +1,741 @@
+//! Persistent configuration stored in `~/.config/screen-translator/config.json`.
+//!
+//! Stage 1 persists the portal `restore_token` (so later launches skip the
+//! system picker) and the user-selected capture region (in the *physical*
+//! pixels of the PipeWire stream, so cropping is exact at any GNOME scale).
+
+use std::fs;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+/// A crop rectangle in the physical pixel space of the captured PipeWire
+/// stream (origin = top-left corner of the captured monitor).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Region {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+
+/// Translation engine settings (Stage 3).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TranslateConfig {
+    /// `google_free` | `google_cloud` | `yandex` | `openrouter`.
+    pub engine: String,
+    /// Source language code, `"auto"` for autodetection.
+    pub source_lang: String,
+    /// Target language code.
+    pub target_lang: String,
+    pub google_cloud_key: String,
+    pub yandex_key: String,
+    pub yandex_folder: String,
+    pub openrouter_key: String,
+    pub openrouter_model: String,
+    /// Term replacements `[[from, to], ...]`.
+    pub glossary: Vec<[String; 2]>,
+    /// Lines that should never be translated.
+    pub ignore: Vec<String>,
+}
+
+impl Default for TranslateConfig {
+    fn default() -> Self {
+        Self {
+            engine: "google_free".to_string(),
+            source_lang: "auto".to_string(),
+            target_lang: "ru".to_string(),
+            google_cloud_key: String::new(),
+            yandex_key: String::new(),
+            yandex_folder: String::new(),
+            openrouter_key: String::new(),
+            openrouter_model: "meta-llama/llama-3.1-8b-instruct".to_string(),
+            glossary: Vec::new(),
+            ignore: Vec::new(),
+        }
+    }
+}
+
+/// SOCKS5 proxy settings (Stage 4). The password lives in the keyring.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProxyConfig {
+    pub enabled: bool,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    /// Engine ids routed through the proxy (e.g. `["google_free"]`).
+    pub engines: Vec<String>,
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host: String::new(),
+            port: 1080,
+            username: String::new(),
+            engines: Vec::new(),
+        }
+    }
+}
+
+/// OCR settings: язык распознавания и профиль модели из каталога `models`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OcrConfig {
+    /// Язык оригинала: `"auto"` или код (`"en"`, `"ru"`, `"ja"`, …).
+    ///
+    /// По умолчанию — `"ru"`: кириллическая модель PP-OCRv3 cyrillic. Значение
+    /// `"auto"` использует встроенную модель PP-OCRv4 (латиница и китайский),
+    /// которая не умеет читать кириллицу и выдаёт латинские «двойники» букв.
+    pub lang: String,
+    /// Профиль моделей: `"ppocrv4"` (встроенный) или каталог в `models/`.
+    pub model: String,
+    /// Потоки ONNX Runtime на сессию (`0` — по числу логических ядер CPU).
+    pub intra_threads: usize,
+}
+
+impl Default for OcrConfig {
+    fn default() -> Self {
+        Self {
+            lang: "ru".to_string(),
+            model: "ppocrv4".to_string(),
+            intra_threads: 0,
+        }
+    }
+}
+
+/// Режим запуска перевода.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TranslationMode {
+    /// Автоматически после каждого стабильного кадра (с интервалом).
+    Auto,
+    /// Только по горячей клавише / команде `--translate-now`.
+    Hotkey,
+    /// Только вручную кнопкой «Перевести сейчас».
+    Manual,
+}
+
+impl TranslationMode {
+    pub const ALL: [TranslationMode; 3] = [
+        TranslationMode::Auto,
+        TranslationMode::Hotkey,
+        TranslationMode::Manual,
+    ];
+
+    /// Разбор строки из конфига (неизвестное значение — `Auto`).
+    pub fn parse(s: &str) -> Self {
+        match s.trim() {
+            "hotkey" => Self::Hotkey,
+            "manual" => Self::Manual,
+            _ => Self::Auto,
+        }
+    }
+
+    /// Строка для конфига.
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Hotkey => "hotkey",
+            Self::Manual => "manual",
+        }
+    }
+
+    /// Подпись для интерфейса.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Автоматически (по изменению экрана)",
+            Self::Hotkey => "По горячей клавише",
+            Self::Manual => "Вручную",
+        }
+    }
+}
+
+/// Настройки окна, оверлея и режима работы.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiConfig {
+    /// Держать окно поверх остальных.
+    pub always_on_top: bool,
+    /// Прозрачность окна и оверлея, 0.25..=1.0.
+    pub opacity: f32,
+    /// Кегль текста перевода (и оверлея), px.
+    pub font_size: f32,
+    /// Показывать исходный текст (OCR) вместе с переводом.
+    pub show_source: bool,
+    /// Показывать ли превью выбранной области
+    pub show_preview: bool,
+    /// Режим перевода (`auto` / `hotkey` / `manual`).
+    pub translation_mode: String,
+    /// Минимальный интервал автоперевода, мс.
+    pub auto_interval_ms: u64,
+    /// Последняя позиция окна (в точках экрана, X11).
+    pub window_pos: Option<(f32, f32)>,
+    /// Показывать отдельное окно готового перевода.
+    pub translation_window: bool,
+    /// Последняя позиция окна перевода (в точках экрана, X11).
+    pub translation_window_pos: Option<(f32, f32)>,
+    /// Последний размер окна перевода (в точках).
+    pub translation_window_size: Option<(f32, f32)>,
+    /// Прозрачность окна перевода, 0.2..=1.0.
+    pub translation_window_opacity: f32,
+    /// Держать окно перевода поверх остальных окон.
+    pub translation_window_on_top: bool,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            always_on_top: true,
+            opacity: 1.0,
+            font_size: 14.0,
+            show_source: false,
+            show_preview: true,
+            translation_mode: "auto".to_string(),
+            auto_interval_ms: 500,
+            window_pos: None,
+            translation_window: false,
+            translation_window_pos: None,
+            translation_window_size: None,
+            translation_window_opacity: 1.0,
+            translation_window_on_top: true,
+        }
+    }
+}
+
+impl UiConfig {
+    /// Режим перевода из строки конфига.
+    pub fn mode(&self) -> TranslationMode {
+        TranslationMode::parse(&self.translation_mode)
+    }
+}
+
+/// Коды языков OCR (в порядке отображения в меню настроек).
+///
+/// Кириллические языки (`ru`, `uk`, `bg`) распознаются отдельной моделью
+/// PP-OCRv3 cyrillic (см. `ocr::models::lang_rec`), латиница — встроенной или
+/// языковой латинской моделью, `ja` — японской.
+pub const OCR_LANGS: [(&str, &str); 8] = [
+    ("auto", "Авто"),
+    ("en", "Английский"),
+    ("ru", "Русский"),
+    ("uk", "Украинский"),
+    ("bg", "Болгарский"),
+    ("ja", "Японский"),
+    ("zh", "Китайский"),
+    ("de", "Немецкий"),
+];
+
+/// Коды целевых языков перевода.
+pub const TRANSLATE_LANGS: [(&str, &str); 8] = [
+    ("ru", "Русский"),
+    ("en", "Английский"),
+    ("de", "Немецкий"),
+    ("fr", "Французский"),
+    ("es", "Испанский"),
+    ("ja", "Японский"),
+    ("zh", "Китайский"),
+    ("uk", "Украинский"),
+];
+
+/// Язык оригинала для движка перевода.
+///
+/// Если в переводе выбран «Авто», используется язык OCR (когда он задан
+/// явно) — распознавание и перевод остаются согласованными.
+pub fn effective_source(cfg: &Config) -> &str {
+    if cfg.translate.source_lang == "auto" && cfg.ocr.lang != "auto" {
+        &cfg.ocr.lang
+    } else {
+        &cfg.translate.source_lang
+    }
+}
+
+/// Serialized application configuration.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    /// Версия схемы конфигурации (для одноразовых миграций).
+    pub config_revision: u32,
+    /// Portal restore token, saved so later launches do not re-prompt.
+    pub restore_token: Option<String>,
+    /// Physical size (px) of the captured monitor when the region was chosen.
+    pub stream_size: Option<(i32, i32)>,
+    /// Physical position (px) of the captured monitor in the virtual desktop.
+    pub stream_position: Option<(i32, i32)>,
+    /// Selected crop region (physical pixels, relative to the stream origin).
+    pub region: Option<Region>,
+    /// Physical-pixels-per-point factor measured at selection time (diagnostics).
+    pub scale: Option<f64>,
+    /// Translation engine settings.
+    pub translate: TranslateConfig,
+    /// SOCKS5 proxy settings.
+    pub proxy: ProxyConfig,
+    /// OCR language and model profile.
+    pub ocr: OcrConfig,
+    /// Window / overlay / operating-mode settings.
+    pub ui: UiConfig,
+}
+
+/// Thread-safe, file-backed configuration handle.
+pub struct Store {
+    path: PathBuf,
+    inner: Mutex<Config>,
+}
+
+/// Текущая ревизия схемы конфигурации.
+///
+/// Ревизия 2: язык OCR по умолчанию — русский, а конфиги, где стоял `"en"` или
+/// `"auto"` (встроенная латинская модель), один раз переключаются на
+/// кириллицу — иначе русский текст распознавался латинскими «двойниками» букв.
+pub const CONFIG_REVISION: u32 = 2;
+
+/// Одноразовая миграция конфигурации. Возвращает `true`, если что-то изменено.
+///
+/// До ревизии 2 язык OCR `"en"`/`"auto"` означал встроенную модель PP-OCRv4
+/// (латиница и китайский): кириллица в ней читалась как похожие латинские
+/// буквы (`KraHHbM…` вместо `Экранный…`). Такие конфиги переключаются на
+/// `"ru"` (PP-OCRv3 cyrillic). Явный выбор пользователя после обновления
+/// (ревизия уже актуальная) не трогается.
+pub fn migrate(cfg: &mut Config) -> bool {
+    if cfg.config_revision >= CONFIG_REVISION {
+        return false;
+    }
+    if matches!(cfg.ocr.lang.as_str(), "auto" | "en") {
+        cfg.ocr.lang = "ru".to_string();
+        // Язык перевода «Авто» следует за языком OCR: иначе движку сообщался
+        // бы английский источник для русского текста.
+        if cfg.translate.source_lang == "en" {
+            cfg.translate.source_lang = "auto".to_string();
+        }
+    }
+    cfg.config_revision = CONFIG_REVISION;
+    true
+}
+
+impl Store {
+    /// Load the configuration (or create a default one on first run).
+    pub fn load() -> Self {
+        let path = config_path();
+        let (mut config, existed) = match fs::read_to_string(&path) {
+            Ok(text) => (serde_json::from_str(&text).unwrap_or_default(), true),
+            Err(_) => (Config::default(), false),
+        };
+        let migrated = migrate(&mut config);
+        tracing::debug!(?path, migrated, "loaded config");
+        let store = Self {
+            path,
+            inner: Mutex::new(config),
+        };
+        // Миграция сохраняется сразу, чтобы её результат не потерялся.
+        if migrated
+            && existed
+            && let Err(e) = store.update(|_| {})
+        {
+            tracing::warn!("не удалось сохранить миграцию конфигурации: {e:#}");
+        }
+        store
+    }
+
+    /// Return a copy of the current configuration.
+    pub fn snapshot(&self) -> Config {
+        self.inner.lock().expect("config mutex poisoned").clone()
+    }
+
+    /// Mutate the configuration and persist it atomically.
+    pub fn update(&self, f: impl FnOnce(&mut Config)) -> Result<()> {
+        let mut guard = self.inner.lock().expect("config mutex poisoned");
+        f(&mut guard);
+        let data = serde_json::to_string_pretty(&*guard)?;
+        if let Some(dir) = self.path.parent() {
+            fs::create_dir_all(dir).with_context(|| format!("create dir {dir:?}"))?;
+        }
+        let tmp = self.path.with_extension("json.tmp");
+        {
+            let mut file = fs::File::create(&tmp).with_context(|| format!("create {tmp:?}"))?;
+            file.write_all(data.as_bytes())?;
+            file.sync_all().ok();
+        }
+        fs::rename(&tmp, &self.path).with_context(|| format!("rename into {:?}", self.path))?;
+        Ok(())
+    }
+
+    /// The absolute path of the config file (for logging / UI).
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+/// `~/.config/screen-translator/config.json`.
+fn config_path() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("screen-translator")
+        .join("config.json")
+}
+
+/// Convert a selection rectangle (in egui points, relative to the overlay
+/// window's top-left) into a physical-pixel [`Region`] of the PipeWire stream.
+///
+/// `stream` is the physical size of the captured monitor and `window_logical`
+/// is the overlay window's size in points. Their ratio absorbs 100% / 125% /
+/// 150% scaling and HiDPI, so the same selection always maps onto exactly the
+/// same pixels of the captured buffer.
+pub fn to_physical_region(
+    stream: (i32, i32),
+    window_logical: (f32, f32),
+    rect_points: (f32, f32, f32, f32),
+) -> Region {
+    let (sw, sh) = stream;
+    let (lw, lh) = window_logical;
+    let sx = if lw > 0.0 { sw as f32 / lw } else { 1.0 };
+    let sy = if lh > 0.0 { sh as f32 / lh } else { 1.0 };
+
+    let (rx, ry, rw, rh) = rect_points;
+    let x0 = (rx * sx).round() as i32;
+    let y0 = (ry * sy).round() as i32;
+    let x1 = ((rx + rw) * sx).round() as i32;
+    let y1 = ((ry + rh) * sy).round() as i32;
+
+    let x0 = x0.clamp(0, sw.max(0));
+    let y0 = y0.clamp(0, sh.max(0));
+    let x1 = x1.clamp(x0, sw.max(0));
+    let y1 = y1.clamp(y0, sh.max(0));
+
+    Region {
+        x: x0,
+        y: y0,
+        w: x1 - x0,
+        h: y1 - y0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scale_100_percent_is_identity() {
+        let r = to_physical_region((1920, 1080), (1920.0, 1080.0), (100.0, 50.0, 200.0, 100.0));
+        assert_eq!(
+            r,
+            Region {
+                x: 100,
+                y: 50,
+                w: 200,
+                h: 100
+            }
+        );
+    }
+
+    #[test]
+    fn scale_150_percent_scales_selection() {
+        // 150%: a 1920x1080 buffer is presented as a 1280x720 point surface.
+        let r = to_physical_region((1920, 1080), (1280.0, 720.0), (100.0, 50.0, 200.0, 100.0));
+        assert_eq!(
+            r,
+            Region {
+                x: 150,
+                y: 75,
+                w: 300,
+                h: 150
+            }
+        );
+    }
+
+    #[test]
+    fn scale_125_percent_scales_selection() {
+        // 125%: 1920 -> 1536 points, 1080 -> 864 points.
+        let r = to_physical_region((1920, 1080), (1536.0, 864.0), (100.0, 100.0, 80.0, 80.0));
+        assert_eq!(
+            r,
+            Region {
+                x: 125,
+                y: 125,
+                w: 100,
+                h: 100
+            }
+        );
+    }
+
+    #[test]
+    fn clamps_selection_to_stream_bounds() {
+        let r = to_physical_region((1920, 1080), (1920.0, 1080.0), (-10.0, -10.0, 5000.0, 5000.0));
+        assert_eq!(
+            r,
+            Region {
+                x: 0,
+                y: 0,
+                w: 1920,
+                h: 1080
+            }
+        );
+    }
+
+    #[test]
+    fn config_roundtrip_keeps_restore_token_and_region() {
+        let cfg = Config {
+            config_revision: CONFIG_REVISION,
+            restore_token: Some("tok-123".into()),
+            stream_size: Some((1920, 1080)),
+            stream_position: Some((0, 0)),
+            region: Some(Region {
+                x: 10,
+                y: 20,
+                w: 30,
+                h: 40,
+            }),
+            scale: Some(1.5),
+            translate: TranslateConfig::default(),
+            proxy: ProxyConfig::default(),
+            ocr: OcrConfig::default(),
+            ui: UiConfig::default(),
+        };
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.restore_token.as_deref(), Some("tok-123"));
+        assert_eq!(back.region, cfg.region);
+        assert_eq!(back.stream_size, Some((1920, 1080)));
+    }
+
+    #[test]
+    fn ui_defaults_are_classic() {
+        let ui = UiConfig::default();
+        assert!(ui.always_on_top);
+        assert_eq!(ui.opacity, 1.0);
+        assert_eq!(ui.font_size, 14.0);
+        assert!(!ui.show_source);
+        assert_eq!(ui.mode(), TranslationMode::Auto);
+        assert_eq!(ui.auto_interval_ms, 500);
+        assert_eq!(ui.window_pos, None);
+        // Окно перевода по умолчанию скрыто, непрозрачное и поверх всех окон.
+        assert!(!ui.translation_window);
+        assert_eq!(ui.translation_window_pos, None);
+        assert_eq!(ui.translation_window_size, None);
+        assert_eq!(ui.translation_window_opacity, 1.0);
+        assert!(ui.translation_window_on_top);
+    }
+
+    #[test]
+    fn translation_window_settings_roundtrip() {
+        let mut cfg = Config::default();
+        cfg.ui.translation_window = true;
+        cfg.ui.translation_window_pos = Some((320.0, 180.5));
+        cfg.ui.translation_window_size = Some((460.0, 280.0));
+        cfg.ui.translation_window_opacity = 0.65;
+        cfg.ui.translation_window_on_top = false;
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert!(back.ui.translation_window);
+        assert_eq!(back.ui.translation_window_pos, Some((320.0, 180.5)));
+        assert_eq!(back.ui.translation_window_size, Some((460.0, 280.0)));
+        assert!((back.ui.translation_window_opacity - 0.65).abs() < f32::EPSILON);
+        assert!(!back.ui.translation_window_on_top);
+    }
+
+    #[test]
+    fn old_config_without_translation_window_fields_uses_defaults() {
+        // Конфиг предыдущей версии (без полей окна перевода) загружается с
+        // безопасными значениями по умолчанию благодаря `#[serde(default)]`.
+        let json = r#"{
+            "ui": {
+                "always_on_top": false,
+                "opacity": 0.8,
+                "font_size": 16.0,
+                "show_source": true,
+                "window_pos": [10.0, 20.0]
+            }
+        }"#;
+        let cfg: Config = serde_json::from_str(json).unwrap();
+        assert!(!cfg.ui.always_on_top);
+        assert!((cfg.ui.opacity - 0.8).abs() < f32::EPSILON);
+        assert_eq!(cfg.ui.window_pos, Some((10.0, 20.0)));
+        assert!(!cfg.ui.translation_window);
+        assert_eq!(cfg.ui.translation_window_pos, None);
+        assert_eq!(cfg.ui.translation_window_size, None);
+        assert_eq!(cfg.ui.translation_window_opacity, 1.0);
+        assert!(cfg.ui.translation_window_on_top);
+    }
+
+    #[test]
+    fn ui_roundtrip_keeps_window_position_and_appearance() {
+        let mut cfg = Config::default();
+        cfg.ui.window_pos = Some((120.5, 240.25));
+        cfg.ui.opacity = 0.75;
+        cfg.ui.font_size = 16.0;
+        cfg.ui.show_source = true;
+        cfg.ui.always_on_top = false;
+        cfg.ui.translation_mode = "manual".to_string();
+        cfg.ocr.lang = "ja".to_string();
+        cfg.ocr.model = "custom".to_string();
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.ui.window_pos, Some((120.5, 240.25)));
+        assert!((back.ui.opacity - 0.75).abs() < f32::EPSILON);
+        assert!((back.ui.font_size - 16.0).abs() < f32::EPSILON);
+        assert!(back.ui.show_source);
+        assert!(!back.ui.always_on_top);
+        assert_eq!(back.ui.mode(), TranslationMode::Manual);
+        assert_eq!(back.ocr.lang, "ja");
+        assert_eq!(back.ocr.model, "custom");
+    }
+
+    #[test]
+    fn old_config_without_new_fields_still_loads() {
+        // Файл конфигурации без `ocr`/`ui` (как до доработки) должен
+        // подхватываться с настройками по умолчанию.
+        let json = r#"{
+            "restore_token": "keep-me",
+            "region": {"x": 1, "y": 2, "w": 3, "h": 4},
+            "translate": {"engine": "yandex", "source_lang": "en", "target_lang": "ru"},
+            "proxy": {"enabled": true, "host": "127.0.0.1", "port": 1080}
+        }"#;
+        let cfg: Config = serde_json::from_str(json).unwrap();
+        assert_eq!(cfg.restore_token.as_deref(), Some("keep-me"));
+        assert_eq!(cfg.region.map(|r| r.w), Some(3));
+        assert_eq!(cfg.translate.engine, "yandex");
+        assert_eq!(cfg.ocr, OcrConfig::default());
+        assert_eq!(cfg.ui.font_size, 14.0);
+    }
+
+    #[test]
+    fn translation_mode_roundtrips_and_unknown_falls_back() {
+        for mode in TranslationMode::ALL {
+            assert_eq!(TranslationMode::parse(mode.id()), mode);
+            assert!(!mode.label().is_empty());
+        }
+        assert_eq!(TranslationMode::parse("nonsense"), TranslationMode::Auto);
+        assert_eq!(TranslationMode::parse("  manual "), TranslationMode::Manual);
+        assert_eq!(TranslationMode::parse("hotkey"), TranslationMode::Hotkey);
+    }
+
+    #[test]
+    fn effective_source_uses_ocr_language_only_for_auto() {
+        let mut cfg = Config::default();
+        cfg.translate.source_lang = "auto".to_string();
+        cfg.ocr.lang = "ja".to_string();
+        assert_eq!(effective_source(&cfg), "ja");
+
+        cfg.ocr.lang = "auto".to_string();
+        assert_eq!(effective_source(&cfg), "auto");
+
+        cfg.translate.source_lang = "en".to_string();
+        cfg.ocr.lang = "de".to_string();
+        assert_eq!(effective_source(&cfg), "en");
+    }
+
+    /// Потоки ONNX настраиваются; по умолчанию — «авто» (по ядрам CPU).
+    #[test]
+    fn ocr_threads_roundtrip_and_default_to_auto() {
+        assert_eq!(OcrConfig::default().intra_threads, 0);
+
+        let mut cfg = Config::default();
+        cfg.ocr.intra_threads = 4;
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: Config = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.ocr.intra_threads, 4);
+
+        // Старый конфиг без поля подхватывается со значением «авто».
+        let old: Config = serde_json::from_str(r#"{"ocr": {"lang": "en"}}"#).unwrap();
+        assert_eq!(old.ocr.intra_threads, 0);
+        assert_eq!(old.ocr.lang, "en");
+    }
+
+    #[test]
+    fn language_tables_are_usable_in_menu_order() {
+        assert_eq!(OCR_LANGS[0].0, "auto");
+        assert_eq!(TRANSLATE_LANGS[0].0, "ru");
+        assert!(OCR_LANGS.iter().any(|(id, _)| *id == "ja"));
+        // Кириллица выбирается в меню и уходит на отдельную модель OCR.
+        assert!(OCR_LANGS.iter().any(|(id, _)| *id == "ru"));
+        assert!(OCR_LANGS.iter().any(|(id, _)| *id == "uk"));
+        assert!(TRANSLATE_LANGS.iter().any(|(id, _)| *id == "en"));
+    }
+
+    /// Язык OCR по умолчанию — русский, поэтому из коробки загружается
+    /// кириллическая модель, а не встроенная латинская (иначе русский текст
+    /// распознаётся латинскими «двойниками» букв).
+    #[test]
+    fn default_ocr_language_is_russian() {
+        let ocr = OcrConfig::default();
+        assert_eq!(ocr.lang, "ru");
+        assert_eq!(
+            crate::ocr::models::lang_rec(&ocr.lang),
+            Some(crate::ocr::models::CYRILLIC)
+        );
+        // Язык перевода «Авто» подхватывает язык OCR — перевод остаётся
+        // согласованным с распознаванием.
+        let cfg = Config::default();
+        assert_eq!(effective_source(&cfg), "ru");
+        // «Авто» и «Английский» по-прежнему используют встроенную модель.
+        assert_eq!(crate::ocr::models::lang_rec("auto"), None);
+        assert_eq!(crate::ocr::models::lang_rec("en"), None);
+    }
+
+    /// Старый конфиг с английским (латинским) OCR один раз переключается на
+    /// кириллицу — именно из-за `"lang": "en"` русский текст читался
+    /// латинскими буквами.
+    #[test]
+    fn old_english_ocr_config_is_migrated_to_cyrillic() {
+        let json = r#"{
+            "restore_token": "tok",
+            "translate": {"engine": "google_free", "source_lang": "en", "target_lang": "ru"},
+            "ocr": {"lang": "en", "model": "ppocrv4", "intra_threads": 0}
+        }"#;
+        let mut cfg: Config = serde_json::from_str(json).unwrap();
+        assert_eq!(cfg.config_revision, 0);
+        assert!(migrate(&mut cfg));
+        assert_eq!(cfg.ocr.lang, "ru");
+        assert_eq!(
+            crate::ocr::models::lang_rec(&cfg.ocr.lang),
+            Some(crate::ocr::models::CYRILLIC)
+        );
+        // Источник перевода больше не «английский»: он следует за OCR.
+        assert_eq!(cfg.translate.source_lang, "auto");
+        assert_eq!(effective_source(&cfg), "ru");
+        assert_eq!(cfg.config_revision, CONFIG_REVISION);
+        // Повторная миграция ничего не меняет.
+        assert!(!migrate(&mut cfg));
+        assert_eq!(cfg.ocr.lang, "ru");
+    }
+
+    /// Миграция не переписывает «auto» на «en» и не трогает конфиг, где
+    /// пользователь уже выбрал кириллический язык.
+    #[test]
+    fn migration_keeps_cyrillic_and_respects_the_revision() {
+        let mut cyrillic = Config::default();
+        cyrillic.ocr.lang = "uk".to_string();
+        cyrillic.translate.source_lang = "en".to_string();
+        assert!(migrate(&mut cyrillic));
+        // Украинский — уже кириллица: язык OCR и источник перевода не меняются.
+        assert_eq!(cyrillic.ocr.lang, "uk");
+        assert_eq!(cyrillic.translate.source_lang, "en");
+
+        // Конфиг текущей ревизии с явным английским не мигрируется.
+        let mut explicit = Config {
+            config_revision: CONFIG_REVISION,
+            ..Config::default()
+        };
+        explicit.ocr.lang = "en".to_string();
+        assert!(!migrate(&mut explicit));
+        assert_eq!(explicit.ocr.lang, "en");
+    }
+
+    /// «Авто» в старом конфиге тоже означало встроенную латинскую модель.
+    #[test]
+    fn old_auto_ocr_config_is_migrated_to_russian() {
+        let mut cfg = Config::default();
+        cfg.ocr.lang = "auto".to_string();
+        cfg.translate.source_lang = "auto".to_string();
+        assert!(migrate(&mut cfg));
+        assert_eq!(cfg.ocr.lang, "ru");
+        // «Авто» в переводе остаётся «Авто» — он и так следует за OCR.
+        assert_eq!(cfg.translate.source_lang, "auto");
+    }
+}
