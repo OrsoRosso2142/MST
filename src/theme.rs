@@ -32,8 +32,11 @@ pub const BEVEL_LIGHT: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
 pub const BEVEL_HILIGHT: Color32 = Color32::from_rgb(0xDF, 0xDF, 0xDF);
 /// Тень фаски (внутренняя тёмная грань).
 pub const BEVEL_SHADOW: Color32 = Color32::from_rgb(0x80, 0x80, 0x80);
-/// Самая тёмная грань фаски (внешняя).
+/// Самая тёмная грань фаски (внутренняя).
 pub const BEVEL_DARK: Color32 = Color32::from_rgb(0x40, 0x40, 0x40);
+/// Самый контрастный (чёрный) край внешней рамки окна — как у Win2000 на
+/// светлом рабочем столе.
+pub const WINDOW_EDGE_DARK: Color32 = Color32::BLACK;
 /// Фон полей ввода и областей вывода текста.
 pub const FIELD_BG: Color32 = Color32::from_rgb(0xFF, 0xFF, 0xFF);
 /// Основной цвет текста.
@@ -848,13 +851,33 @@ pub fn resize_grip(ui: &mut egui::Ui, outer: Rect) -> Option<egui::viewport::Res
     None
 }
 
-/// Внешняя рамка окна Win2000: двойная выпуклая фаска (~4 px).
+/// Толщина внешней объёмной рамки окна Win2000 (точки).
+///
+/// Раньше рамка была ~4 px и терялась на пёстром фоне рабочего стола. Теперь
+/// это солидные 6 px из чередующихся светлых (`#FFFFFF`, `#DFDFDF`) и тёмных
+/// (`#000000`, `#808080`) граней — окно легко читается на любом фоне.
+pub const WINDOW_BORDER_THICKNESS: f32 = 6.0;
+
+/// Внешняя рамка окна Win2000: толстая выпуклая многослойная фаска.
 ///
 /// Рисуется по краю окна, поэтому видимая граница совпадает с интерактивной
-/// зоной изменения размера, а не «прячется» внутри неё.
+/// зоной изменения размера, а не «прячется» внутри неё. Каждый слой — 1 px:
+/// нечётные слои самые контрастные (`#FFFFFF` / `#000000`), чётные — мягкие
+/// полутона (`#DFDFDF` / `#808080`), как у настоящих объёмных рамок Windows.
 pub fn window_border(painter: &egui::Painter, rect: Rect) {
-    bevel(painter, rect, true);
-    bevel(painter, rect.shrink(2.0), true);
+    let thickness = WINDOW_BORDER_THICKNESS.round() as usize;
+    for layer in 0..thickness {
+        let (tl, br) = if layer % 2 == 0 {
+            (BEVEL_LIGHT, WINDOW_EDGE_DARK)
+        } else {
+            (BEVEL_HILIGHT, BEVEL_SHADOW)
+        };
+        let ring = rect.shrink(layer as f32);
+        if ring.width() < 2.0 || ring.height() < 2.0 {
+            break;
+        }
+        bevel_frame(painter, ring, tl, br);
+    }
 }
 
 /// Глиф на квадратной кнопке заголовка окна Win2000.
@@ -983,6 +1006,23 @@ mod tests {
         assert_eq!(BEVEL_DARK, Color32::from_rgb(0x40, 0x40, 0x40));
         assert_eq!(FIELD_BG, Color32::WHITE);
         assert_eq!(TEXT, Color32::BLACK);
+    }
+
+    /// Внешняя рамка окон стала толще и контрастнее: 6 px с чередованием
+    /// светлых (`#FFFFFF`, `#DFDFDF`) и тёмных (`#000000`, `#808080`) граней.
+    #[test]
+    fn window_border_is_thick_and_high_contrast() {
+        assert!((WINDOW_BORDER_THICKNESS - 6.0).abs() < 1e-3);
+        assert_eq!(WINDOW_EDGE_DARK, Color32::BLACK);
+        assert_eq!(BEVEL_LIGHT, Color32::WHITE);
+        assert_eq!(BEVEL_HILIGHT, Color32::from_rgb(0xDF, 0xDF, 0xDF));
+        assert_eq!(BEVEL_SHADOW, Color32::from_rgb(0x80, 0x80, 0x80));
+        egui::__run_test_ui(|ui| {
+            let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 120.0));
+            window_border(ui.painter(), rect);
+            // Крошечный прямоугольник не паникует (слои просто пропускаются).
+            window_border(ui.painter(), Rect::from_min_size(Pos2::ZERO, vec2(3.0, 3.0)));
+        });
     }
 
     #[test]

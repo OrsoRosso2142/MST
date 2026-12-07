@@ -81,10 +81,13 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>) {
     let released = ctx.input(|i| i.pointer.any_released());
     let text = shared.lock().translation.clone().unwrap_or_default();
     let font_size = cfg.ui.font_size.clamp(9.0, 32.0);
+    // Внешний прямоугольник вьюпорта: по нему рисуется толстая рамка окна
+    // (внутри CentralPanel `ui.max_rect()` уже уменьшен на отступ).
+    let outer_rect = ui.max_rect();
 
     let frame = egui::Frame::NONE
         .fill(theme::with_alpha(theme::FACE, opacity))
-        .inner_margin(egui::Margin::same(6));
+        .inner_margin(egui::Margin::same(7));
     egui::CentralPanel::default().frame(frame).show(ui, |ui| {
         // Синий заголовок Win2000 и три кнопки управления.
         let (title_rect, title) = ui.allocate_exact_size(
@@ -218,17 +221,19 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>) {
 
         // Растягивание за 4 края и 4 угла (окно без системных украшений).
         if !maximized {
-            if let Some(direction) = theme::resize_handles(ui, ui.max_rect()) {
+            // Зоны ресайза — по внешнему краю вьюпорта, как и рамка окна.
+            if let Some(direction) = theme::resize_handles(ui, outer_rect) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
             }
             // Классический грип Win2000 в правом нижнем углу.
-            if let Some(direction) = theme::resize_grip(ui, ui.max_rect()) {
+            if let Some(direction) = theme::resize_grip(ui, outer_rect) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
             }
         }
-        // Объёмная рамка окна по внешнему краю (совпадает с зоной ресайза).
-        theme::window_border(ui.painter(), ui.max_rect());
     });
+
+    // Объёмная рамка окна по внешнему краю (совпадает с зоной ресайза).
+    theme::window_border(ui.painter(), outer_rect);
 
     // Собственный цикл перерисовки: текст обновляется и тогда, когда главное
     // окно скрыто в трее.

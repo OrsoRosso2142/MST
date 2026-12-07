@@ -131,6 +131,9 @@ pub struct State {
     pub ocr_status: String,
     /// Запрос на повторную инициализацию OCR (кнопка «Повторить»).
     pub ocr_retry: bool,
+    /// Одноразовый запрос полного цикла «захват → OCR → перевод» (кнопка
+    /// «Перевести сейчас»): OCR перечитывает даже неизменившийся кадр.
+    pub force_ocr: bool,
     /// Latest translation text.
     pub translation: Option<String>,
     /// Engine that produced the latest translation.
@@ -182,6 +185,7 @@ impl Default for State {
             ocr_runs: 0,
             ocr_status: "ожидание".to_owned(),
             ocr_retry: false,
+            force_ocr: false,
             translation: None,
             translation_engine: String::new(),
             translation_status: "ожидание".to_owned(),
@@ -292,6 +296,17 @@ impl Shared {
     /// Забрать запрос повтора (одноразовый флаг).
     pub fn take_ocr_retry(&self) -> bool {
         std::mem::take(&mut self.lock().ocr_retry)
+    }
+
+    /// Попросить OCR-воркер выполнить полный цикл распознавания → перевод даже
+    /// без изменений на экране (кнопка «Перевести сейчас»).
+    pub fn request_ocr_force(&self) {
+        self.lock().force_ocr = true;
+    }
+
+    /// Забрать запрос принудительного цикла (одноразовый флаг).
+    pub fn take_ocr_force(&self) -> bool {
+        std::mem::take(&mut self.lock().force_ocr)
     }
 
     /// Update the translation status line (clears any previous error).
@@ -484,6 +499,16 @@ mod tests {
         shared.request_ocr_retry();
         assert!(shared.take_ocr_retry());
         assert!(!shared.take_ocr_retry());
+    }
+
+    /// «Перевести сейчас» ставит одноразовый флаг принудительного цикла OCR.
+    #[test]
+    fn force_ocr_request_is_one_shot() {
+        let shared = Shared::new();
+        assert!(!shared.take_ocr_force());
+        shared.request_ocr_force();
+        assert!(shared.take_ocr_force());
+        assert!(!shared.take_ocr_force());
     }
 
     /// «Сменить монитор / окно…» ставит одноразовый флаг перевыбора источника.

@@ -69,6 +69,8 @@ pub struct TranslatorApp {
     visible: bool,
     settings_open: bool,
     settings_tab: SettingsTab,
+    /// Позиция окна настроек (перетаскивается за синий заголовок).
+    settings_pos: Option<egui::Pos2>,
     about_open: bool,
     /// Открыт диалог подтверждения закрытия (Win2000).
     close_confirm: bool,
@@ -110,6 +112,7 @@ impl TranslatorApp {
             visible: true,
             settings_open: false,
             settings_tab: SettingsTab::Languages,
+            settings_pos: None,
             about_open: false,
             close_confirm: false,
             allow_close: false,
@@ -174,7 +177,13 @@ impl TranslatorApp {
     }
 
     /// Queue a translation of the latest OCR result (menu / hotkey / button).
+    ///
+    /// Also asks the OCR worker for a forced capture → OCR → translate cycle, so
+    /// the button works even when the screen has not changed since the last run
+    /// or when the previous OCR result is stale/empty (e.g. after a model
+    /// reload). If text is already available it is translated immediately.
     fn translate_now(&self) {
+        self.shared.request_ocr_force();
         let ocr = self.shared.lock().ocr_paragraphs.clone();
         let joined: String = ocr
             .iter()
@@ -182,8 +191,11 @@ impl TranslatorApp {
             .collect::<Vec<_>>()
             .join("\n");
         if joined.trim().is_empty() {
+            self.shared
+                .set_translation_status("перевод по запросу: распознавание экрана…");
             return;
         }
+        self.shared.set_translation_status("перевод по запросу…");
         let _ = self.job_tx.send(Job::Translate(Payload {
             text: joined,
             blocks: build_blocks(&ocr),
@@ -459,12 +471,11 @@ impl TranslatorApp {
         );
 
         let opacity = cfg.ui.opacity.clamp(0.25, 1.0);
-        // Отступ 6 px: видимая рамка окна (~4 px) целиком лежит внутри
-        // интерактивной зоны ресайза (10 px), и ни один виджет не перекрывает
-        // сенсорную зону края.
+        // Отступ 7 px: толстая рамка окна (6 px) целиком лежит внутри
+        // интерактивной зоны ресайза (10 px), а содержимое не заезжает под неё.
         let frame = egui::Frame::NONE
             .fill(theme::with_alpha(theme::FACE, opacity))
-            .inner_margin(egui::Margin::same(6));
+            .inner_margin(egui::Margin::same(7));
         egui::CentralPanel::default().frame(frame).show(ui, |ui| {
             self.draw_title_bar(ui, ctx, opacity);
             self.draw_menu_bar(ui, ctx, &cfg);
@@ -627,8 +638,9 @@ impl TranslatorApp {
                         self.request_reselect_source();
                         theme::close_menu(ui);
                     }
-                    let has_text = !self.shared.lock().ocr_paragraphs.is_empty();
-                    if theme::menu_item(ui, "Перевести сейчас", has_text) {
+                    // «Перевести сейчас» запускает полный цикл захват → OCR →
+                    // перевод, поэтому доступно и без готового текста.
+                    if theme::menu_item(ui, "Перевести сейчас", true) {
                         self.translate_now();
                         theme::close_menu(ui);
                     }
@@ -950,8 +962,6 @@ impl TranslatorApp {
                 s.translating,
             )
         };
-        let has_ocr = !self.shared.lock().ocr_paragraphs.is_empty();
-
         theme::group_box(ui, "Перевод", |ui| {
             ui.horizontal(|ui| {
                 ui.label("Движок:");
@@ -981,7 +991,9 @@ impl TranslatorApp {
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                if theme::button_enabled(ui, "Перевести сейчас", has_ocr).clicked() {
+                // Полный цикл: захват → OCR → перевод (даже если текст не
+                // менялся), поэтому кнопка не зависит от готового OCR.
+                if theme::button(ui, "Перевести сейчас").clicked() {
                     self.translate_now();
                 }
                 if theme::button_enabled(ui, "Проверить подключение", !translating).clicked() {
@@ -1094,19 +1106,76 @@ impl TranslatorApp {
         );
     }
 /// Модальное окно настроек в стиле Win2000 (вкладки + группы).
+    ///
+    /// Стандартная серая шапка egui отключена (`title_bar(false)`): сверху
+    /// рисуется фирменный контрастный синий заголовок Windows 2000
+    /// (`#0A246A → #A6CAF0`) с белым жирным текстом и квадратной кнопкой `×`
+    /// с 3D-фаской. Окно перетаскивается за этот заголовок, а по внешнему краю
+    /// идёт толстая объёмная рамка `theme::window_border`.
     fn draw_settings_window(&mut self, ctx: &egui::Context, cfg: &Config) {
         if !self.settings_open {
             return;
         }
         let mut open = self.settings_open;
         let mut tab = self.settings_tab;
-        egui::Window::new("Настройки MST")
-            .open(&mut open)
+        let mut pos = self.settings_pos.unwrap_or(egui::pos2(60.0, 60.0));
+        let frame = egui::Frame::NONE
+            .fill(theme::FACE)
+            .inner_margin(egui::Margin::same(7));
+        let response = egui::Window::new("Настройки MST")
+            .id(egui::Id::new("mst-settings-window"))
+            .title_bar(false)
             .collapsible(false)
             .resizable(true)
+            .movable(false)
+            .current_pos(pos)
             .default_width(560.0)
-            .default_pos(egui::pos2(60.0, 60.0))
+            .frame(frame)
             .show(ctx, |ui| {
+                // Контрастный тёмно-синий заголовок Win2000.
+                let (header_rect, header) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 22.0),
+                    egui::Sense::click_and_drag(),
+                );
+                theme::title_bar_background(ui.painter(), header_rect, true, 1.0);
+
+                // Квадратная кнопка закрытия с 3D-фаской.
+                let side = 16.0;
+                let close_rect = egui::Rect::from_min_size(
+                    egui::pos2(
+                        header_rect.right() - 3.0 - side,
+                        header_rect.center().y - side * 0.5,
+                    ),
+                    egui::vec2(side, side),
+                );
+                let close = ui.interact(
+                    close_rect,
+                    ui.id().with("mst-settings-close"),
+                    egui::Sense::click(),
+                );
+                theme::window_button(
+                    ui.painter(),
+                    close_rect,
+                    close.is_pointer_button_down_on(),
+                    theme::WindowGlyph::Close,
+                );
+                theme::text_bold(
+                    ui.painter(),
+                    egui::pos2(header_rect.left() + 6.0, header_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    "Настройки MST",
+                    egui::FontId::proportional(12.0),
+                    theme::TITLE_TEXT,
+                );
+                if close.clicked() {
+                    open = false;
+                }
+                // Перетаскивание окна за синий заголовок.
+                if header.dragged() {
+                    pos += header.drag_delta();
+                }
+
+                ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     for (candidate, label) in SettingsTab::ALL {
                         if theme::tab(ui, label, tab == candidate) {
@@ -1126,6 +1195,12 @@ impl TranslatorApp {
                         SettingsTab::System => self.settings_system(ui, ctx),
                     });
             });
+        // Толстая объёмная рамка окна настроек поверх его края.
+        if let Some(inner) = &response {
+            let painter = ctx.layer_painter(inner.response.layer_id);
+            theme::window_border(&painter, inner.response.rect);
+        }
+        self.settings_pos = Some(pos);
         self.settings_open = open;
         self.settings_tab = tab;
     }

@@ -35,8 +35,10 @@ pub fn to_det_tensor(img: &RgbaImage, limit: u32) -> (Vec<f32>, u32, u32, f32, f
     for y in 0..fh {
         for x in 0..fw {
             let px = resized.get_pixel(x as u32, y as u32);
+            // PP-OCR (PaddleOCR) reads frames with OpenCV, i.e. BGR. Our frames
+            // are RGBA, so write the planes in BGR order (R↔B swapped).
             for c in 0..3 {
-                let v = px[c] as f32 / 255.0;
+                let v = px[2 - c] as f32 / 255.0;
                 data[c * fw * fh + y * fw + x] = (v - 0.5) / 0.5;
             }
         }
@@ -74,8 +76,11 @@ pub fn to_rec_batch(images: &[&RgbaImage], img_h: u32, net_w: u32) -> Vec<f32> {
         for y in 0..fh {
             for x in 0..width {
                 let px = resized.get_pixel(x as u32, y as u32);
+                // BGR-порядок каналов, как в PaddleOCR PP-OCRv3/v4 (вход был
+                // снят как RGBA); правая часть строки остаётся нулевой, т.е.
+                // нормализованным средне-серым padding-ом.
                 for c in 0..3 {
-                    let v = px[c] as f32 / 255.0;
+                    let v = px[2 - c] as f32 / 255.0;
                     data[base + c * fw * fh + y * fw + x] = (v - 0.5) / 0.5;
                 }
             }
@@ -136,5 +141,41 @@ mod tests {
         assert_eq!(rec_width(100, 25, 48, 640), 192);
         assert_eq!(rec_width(4000, 40, 48, 640), 640);
         assert_eq!(rec_width(1, 40, 48, 640), 8);
+    }
+
+    /// Тензор распознавателя: каналы идут в порядке BGR (как в PaddleOCR), а
+    /// значения нормализованы по схеме `(v/255 - 0.5) / 0.5`.
+    #[test]
+    fn rec_batch_uses_paddleocr_bgr_channel_order_and_normalisation() {
+        use image::Rgba;
+        // Чистый красный пиксель: B = 0 → -1.0, G = 0 → -1.0, R = 255 → +1.0.
+        let img = RgbaImage::from_pixel(8, 48, Rgba([255, 0, 0, 255]));
+        let net_w = rec_width(img.width(), img.height(), 48, 64);
+        let data = to_rec_batch(&[&img], 48, net_w);
+        let fw = net_w as usize;
+        let plane = fw * 48;
+        assert!((data[0] + 1.0).abs() < 1e-6, "B-плоскость = {}", data[0]);
+        assert!((data[plane] + 1.0).abs() < 1e-6, "G-плоскость = {}", data[plane]);
+        assert!(
+            (data[2 * plane] - 1.0).abs() < 1e-6,
+            "R-плоскость = {}",
+            data[2 * plane]
+        );
+    }
+
+    /// Узкая строка не растягивается и не сжимается: справа остаётся padding
+    /// (нормализованный 0 — средне-серый), пропорции сохраняются.
+    #[test]
+    fn rec_batch_pads_a_narrow_line_on_the_right() {
+        use image::Rgba;
+        let img = RgbaImage::from_pixel(4, 48, Rgba([0, 0, 0, 255]));
+        let net_w = 16u32;
+        let data = to_rec_batch(&[&img], 48, net_w);
+        let fw = net_w as usize;
+        // x = 10 попадает в padding (реальная ширина 4 px).
+        let padded = data[5 * fw + 10];
+        assert_eq!(padded, 0.0, "padding справа не нулевой: {padded}");
+        // Реальная часть — чёрная (B = 0 → -1.0).
+        assert!((data[5 * fw] + 1.0).abs() < 1e-6);
     }
 }

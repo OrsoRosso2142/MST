@@ -17,7 +17,7 @@ pub mod preprocess;
 pub mod rec;
 
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
@@ -25,6 +25,36 @@ use image::{imageops, RgbaImage};
 use ort::session::Session;
 
 use crate::shared::{Paragraph, Shared, TextLine};
+
+/// Process-wide ONNX Runtime environment.
+///
+/// `ort::init().build()` may succeed **only once per process**: a second call
+/// returns `only one environment is allowed per process`. The environment is
+/// therefore created lazily, exactly once, and shared by every [`OcrEngine`].
+/// Switching the OCR language / model (or retrying after an error) only rebuilds
+/// the [`Session`]s and never touches the global environment again.
+static ORT_ENV: OnceLock<ort::environment::Environment> = OnceLock::new();
+/// Serialises the one-time environment creation (and keeps a transient failure
+/// from being cached forever — the next OCR retry may succeed).
+static ORT_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The single ONNX Runtime environment of this process (created on first use).
+fn ort_env() -> Result<&'static ort::environment::Environment> {
+    if let Some(env) = ORT_ENV.get() {
+        return Ok(env);
+    }
+    // Only the OCR worker calls this, but a mutex makes the singleton correct
+    // even if a test or a future caller races with it.
+    let _guard = ORT_INIT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(env) = ORT_ENV.get() {
+        return Ok(env);
+    }
+    let env = ort::init().build().map_err(|e| anyhow!("ort init: {e}"))?;
+    let _ = ORT_ENV.set(env);
+    ORT_ENV
+        .get()
+        .ok_or_else(|| anyhow!("ort init: environment unavailable"))
+}
 
 /// Sender/receiver of cropped frames handed to the OCR worker.
 pub type FrameSender = SyncSender<Arc<RgbaImage>>;
@@ -113,7 +143,9 @@ impl OcrEngine {
             "loading OCR models"
         );
         let dict = load_dict(&paths.dict)?;
-        let env = ort::init().build().map_err(|e| anyhow!("ort init: {e}"))?;
+        // Окружение ort — одно на процесс (см. [`ort_env`]): смена языка или
+        // повторная инициализация после ошибки пересоздают только сессии.
+        let env = ort_env()?.clone();
         // Число потоков ONNX настраивается (`ocr.intra_threads`), по умолчанию —
         // по числу логических ядер CPU.
         let threads = settings.threads();
@@ -263,6 +295,10 @@ impl OcrEngine {
 const MAX_REC_BATCH: usize = 8;
 /// Recognition widths are bucketed to this many pixels.
 const REC_BUCKET: u32 = 32;
+/// Жёсткий порог уверенности: распознавания ниже него — мусор (шум, рамки,
+/// случайные штрихи) и отбрасываются ещё до склейки в абзацы. Это нижняя
+/// граница поверх настраиваемого `Settings::min_conf` (по умолчанию 0.55).
+const REC_MIN_CONF: f32 = 0.45;
 
 /// Bucket key of a recognition width (rounded up to [`REC_BUCKET`] px).
 fn rec_bucket(width: u32) -> u32 {
@@ -289,9 +325,13 @@ fn rec_batches(widths: &[u32], max_batch: usize) -> Vec<(u32, Vec<usize>)> {
     batches
 }
 
-/// Keep a decoded line when it is not empty.
+/// Keep a decoded line when it is not empty and confident enough.
+///
+/// The [`REC_MIN_CONF`] floor runs before paragraph merging, so noisy
+/// recognitions (`УОТОВO`, random strokes) never reach the UI even if the
+/// configurable `min_conf` were lowered.
 fn push_line(lines: &mut Vec<TextLine>, text: String, conf: f32, rect: [i32; 4]) {
-    if !text.is_empty() {
+    if !text.is_empty() && conf >= REC_MIN_CONF {
         lines.push(TextLine { text, conf, rect });
     }
 }
@@ -412,6 +452,9 @@ fn run_worker(
     // ограничителя частоты. Отправляется, как только истечёт `auto_interval_ms`,
     // поэтому перевод не теряется.
     let mut pending: Option<(crate::translate::worker::Payload, [u8; GRID_CELLS])> = None;
+    // Принудительный полный цикл (кнопка «Перевести сейчас»): распознать
+    // последний кадр заново и перевести его, даже если экран не менялся.
+    let mut force_cycle = false;
 
     loop {
         // Настройки читаются на каждой итерации, поэтому смена профиля
@@ -421,6 +464,14 @@ fn run_worker(
             || cfg.ocr.lang != lang
             || cfg.ocr.intra_threads != intra_threads;
         let retry_requested = shared.take_ocr_retry();
+        let force_requested = shared.take_ocr_force();
+        if force_requested {
+            // «Перевести сейчас»: гарантированный полный цикл захват → OCR →
+            // перевод, даже если кадр не менялся с прошлого раза.
+            force_cycle = true;
+            pending = None;
+            tracing::debug!("принудительный цикл OCR → перевод");
+        }
         if settings_changed || retry_requested {
             if settings_changed {
                 profile = cfg.ocr.model.clone();
@@ -476,11 +527,13 @@ fn run_worker(
             changed_at = Instant::now();
         }
 
-        if changed_at.elapsed() < stable {
+        if changed_at.elapsed() < stable && !force_cycle {
             continue;
         }
         // Skip dirty frames we already validated (prevents re-blanking loops).
-        if has_checked && !frame_changed(&checked, &cur) {
+        // Принудительный цикл это правило игнорирует: пользователь явно
+        // попросил перевести даже неизменившийся экран.
+        if !force_cycle && has_checked && !frame_changed(&checked, &cur) {
             continue;
         }
         if shared.is_paused() {
@@ -509,7 +562,12 @@ fn run_worker(
         }
         let clean_hash = luma_map(&clean);
 
-        if !has_done || frame_changed(&done, &clean_hash) {
+        // Принудительный цикл забираем здесь: он должен выполниться ровно один
+        // раз, пока модели загружены (если движок ещё не готов, флаг сохраняется
+        // и сработает на следующем кадре).
+        let forced = force_cycle;
+        force_cycle = false;
+        if forced || !has_done || frame_changed(&done, &clean_hash) {
             let mut deferred = false;
             let started = Instant::now();
             match engine.recognize(&clean) {
@@ -554,12 +612,19 @@ fn run_worker(
 
                         // Режим «вручную» / «по горячей клавише» не запускает
                         // перевод сам; «автоматически» — с ограничением частоты.
+                        // Принудительный цикл переводит сразу в любом режиме и
+                        // без ограничителя частоты.
                         let mode = TranslationMode::parse(&cfg.ui.translation_mode);
                         let payload = crate::translate::worker::Payload {
                             text: joined,
                             blocks,
                         };
-                        if mode != TranslationMode::Auto {
+                        if forced {
+                            last_auto = Some(Instant::now());
+                            pending = None;
+                            let _ =
+                                job_tx.send(crate::translate::worker::Job::Translate(payload));
+                        } else if mode != TranslationMode::Auto {
                             pending = None;
                         } else if auto_due(last_auto, cfg.ui.auto_interval_ms) {
                             last_auto = Some(Instant::now());
@@ -856,5 +921,39 @@ mod tests {
         assert_eq!(dict.last().map(String::as_str), Some(" "));
         assert!(dict.iter().all(|s| !s.contains('\r')));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Окружение ort — одно на процесс. Повторная инициализация при смене
+    /// языка / перезагрузке моделей переиспользует его и не падает с ошибкой
+    /// `only one environment is allowed per process`.
+    #[test]
+    fn ort_environment_is_a_process_singleton() {
+        let first = ort_env().expect("первая инициализация ort");
+        let second = ort_env().expect("повторная инициализация должна переиспользовать окружение");
+        assert!(
+            std::ptr::eq(first, second),
+            "окружение ort было пересоздано при повторной инициализации"
+        );
+        // Прямой повтор `ort::init().build()` запрещён именно той ошибкой,
+        // которая ломала смену языка; наш провайдер окружения не падает.
+        assert!(
+            ort::init().build().is_err(),
+            "ort неожиданно разрешил второе окружение в процессе"
+        );
+        assert!(ort_env().is_ok(), "повторный вызов ort_env сломался");
+    }
+
+    /// Жёсткий порог уверенности: мусорные распознавания (< 0.45) отсекаются
+    /// ещё до склейки в абзацы.
+    #[test]
+    fn low_confidence_recognitions_are_dropped_before_merging() {
+        let mut lines = Vec::new();
+        push_line(&mut lines, "УОТОВO".to_string(), 0.30, [0, 0, 60, 18]);
+        push_line(&mut lines, "I Hыйи".to_string(), 0.44, [0, 20, 60, 18]);
+        push_line(&mut lines, "Google".to_string(), 0.90, [0, 40, 60, 18]);
+        assert_eq!(lines.len(), 1, "мусор прошёл порог уверенности");
+        assert_eq!(lines[0].text, "Google");
+        // Порог — не ниже требуемых 0.45 (проверяется на этапе компиляции).
+        const { assert!(REC_MIN_CONF >= 0.45) };
     }
 }
