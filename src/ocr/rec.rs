@@ -96,6 +96,31 @@ mod tests {
         assert!((conf - 0.85).abs() < 1e-4, "conf={conf}");
     }
 
+    /// Класс 0 — CTC blank и никогда не попадает в текст; индексы за пределами
+    /// словаря игнорируются, а не паникуют (RapidOCR rec-выход).
+    #[test]
+    fn blank_class_zero_is_never_emitted() {
+        let dict = dict(); // blank(0) + a(1), b(2), c(3)
+        let classes = dict.len() + 1; // + CTC blank
+        let t_steps = 4;
+        let mut probs = vec![0.0f32; t_steps * classes];
+        probs[1] = 0.9; // t0: a
+        probs[classes] = 0.99; // t1: blank
+        probs[2 * classes + 3] = 0.95; // t2: c
+        probs[3 * classes] = 0.99; // t3: blank
+        let (text, conf) = ctc_decode(&probs, t_steps, classes, &dict);
+        assert_eq!(text, "ac");
+        assert!((conf - 0.925).abs() < 1e-3, "conf={conf}");
+
+        // Индекс, которого нет в словаре, безопасно пропускается.
+        let short_dict = vec!["a".to_string()];
+        let mut probs = vec![0.0f32; classes];
+        probs[3] = 0.9; // класс 3 → dict[2], а словарь короче
+        let (text, conf) = ctc_decode(&probs, 1, classes, &short_dict);
+        assert!(text.is_empty());
+        assert_eq!(conf, 0.0);
+    }
+
     #[test]
     fn separates_equal_chars_around_blank() {
         // "aa" must survive when separated by a blank.

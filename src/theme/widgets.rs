@@ -6,7 +6,7 @@ use eframe::egui::{
 };
 
 use super::*;
-use super::scroll::{SCROLL_TRACK, scroll_area};
+use super::scroll::scroll_area;
 
 /// Классическая двойная фаска: `raised = true` — выпуклая, `false` — вдавленная.
 pub fn bevel(painter: &egui::Painter, rect: Rect, raised: bool) {
@@ -111,14 +111,6 @@ fn paint_horizontal_arrow(
         color,
         Stroke::NONE,
     ));
-}
-
-/// Чёткая векторная стрелка вправо `->` вместо Unicode `→` (версия 0.82).
-///
-/// Tahoma не содержит U+2192, поэтому стрелка рисуется `egui::Painter`
-/// (линия + залитый треугольник) строго по целым пикселям.
-pub fn paint_right_arrow(painter: &egui::Painter, rect: Rect, color: Color32) {
-    paint_horizontal_arrow(painter, rect, color, true);
 }
 
 /// Две встречные стрелки `->` / `<-` для кнопки обмена языков (версия 0.82).
@@ -267,22 +259,6 @@ pub fn separator(ui: &mut egui::Ui) {
     );
     painter.rect_filled(
         Rect::from_min_max(pos2(rect.left(), rect.top() + 1.0), rect.right_bottom()),
-        CornerRadius::ZERO,
-        BEVEL_LIGHT,
-    );
-}
-
-/// Вертикальный разделитель для строк из горизонтальных элементов.
-pub fn separator_vertical(ui: &mut egui::Ui) {
-    let (rect, _) = ui.allocate_exact_size(vec2(2.0, 16.0), Sense::hover());
-    let painter = ui.painter();
-    painter.rect_filled(
-        Rect::from_min_max(rect.left_top(), pos2(rect.left() + 1.0, rect.bottom())),
-        CornerRadius::ZERO,
-        BEVEL_SHADOW,
-    );
-    painter.rect_filled(
-        Rect::from_min_max(pos2(rect.left() + 1.0, rect.top()), rect.right_bottom()),
         CornerRadius::ZERO,
         BEVEL_LIGHT,
     );
@@ -584,22 +560,6 @@ pub fn close_menu(ui: &mut egui::Ui) {
     ui.close();
 }
 
-/// Толщина невидимой рамки изменения размера окна (точек).
-///
-/// Окно без системных украшений (Windows 2000 рисуется самим приложением),
-/// поэтому края и углы приходится делать интерактивными вручную. 10 px —
-/// комфортная зона: курсор ловится у самой границы, даже если пользователь
-/// Вписать изображение `image_size` в `container` с сохранением пропорций и
-/// центрированием (поля letterbox по краям, картинка не обрезается).
-pub fn fit_rect(container: Rect, image_size: Vec2) -> Rect {
-    let cw = container.width().max(1.0);
-    let ch = container.height().max(1.0);
-    let iw = image_size.x.max(1.0);
-    let ih = image_size.y.max(1.0);
-    let scale = (cw / iw).min(ch / ih);
-    Rect::from_center_size(container.center(), vec2(iw * scale, ih * scale))
-}
-
 // ---------------------------------------------------------------------------
 // Индикаторы состояния и изменяемые по высоте панели (версия 0.63)
 // ---------------------------------------------------------------------------
@@ -626,121 +586,3 @@ pub fn status_dot(painter: &egui::Painter, center: Pos2, radius: f32, active: bo
     painter.circle_stroke(center, r, Stroke::new(1.0, BEVEL_DARK));
 }
 
-/// Высота интерактивного разделителя (сплиттера) панелей, точки.
-pub const SPLITTER_HEIGHT: f32 = 6.0;
-
-/// Чистый расчёт высот панелей «Перевод», «OCR» и «История».
-///
-/// На вход — доступная по высоте область `avail` (уже без учёта сплиттеров),
-/// «веса» панелей `weights` (пропорции, заданные пользователем) и минимальная
-/// высота одной панели `min_each`. Возвращает высоты панелей так, чтобы их
-/// сумма равнялась `avail`:
-/// * если места мало (`avail <= n · min_each`), все панели получают поровну —
-///   панели остаются видимыми, а переполнение уходит во внутренний скролл;
-/// * иначе веса масштабируются под `avail`, но ни одна панель не становится
-///   ниже `min_each` (излишек пропорционально снимается с самых высоких).
-///
-/// Функция детерминирована и покрыта тестами (расчёт высот панелей).
-pub fn layout_panel_heights(avail: f32, weights: &[f32], min_each: f32) -> Vec<f32> {
-    let n = weights.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    let min_each = min_each.max(1.0);
-    let avail = avail.max(0.0);
-    if avail <= min_each * n as f32 {
-        let share = (avail / n as f32).max(0.0);
-        return vec![share; n];
-    }
-    let mut w: Vec<f32> = weights
-        .iter()
-        .map(|value| {
-            if value.is_finite() && *value > 0.0 {
-                *value
-            } else {
-                1.0
-            }
-        })
-        .collect();
-    for value in &mut w {
-        *value = value.max(min_each);
-    }
-    let sum: f32 = w.iter().sum();
-    let scale = if sum > 0.0 { avail / sum } else { 1.0 };
-    let mut heights: Vec<f32> = w.iter().map(|value| value * scale).collect();
-
-    // Ни одна панель не ниже минимальной; дефицит снимаем с высоких.
-    let mut deficit = 0.0;
-    for height in &mut heights {
-        if *height < min_each {
-            deficit += min_each - *height;
-            *height = min_each;
-        }
-    }
-    if deficit > 0.0 {
-        let spare: f32 = heights.iter().map(|h| (h - min_each).max(0.0)).sum();
-        if spare > 0.0 {
-            let factor = (deficit / spare).min(1.0);
-            for height in &mut heights {
-                let above = (*height - min_each).max(0.0);
-                *height -= above * factor;
-            }
-        }
-    }
-
-    // Точная подгонка суммы к `avail` (излишек отдаём самой высокой панели).
-    let total: f32 = heights.iter().sum();
-    let diff = avail - total;
-    if let Some(max_index) = (0..n).max_by(|&a, &b| {
-        heights[a]
-            .partial_cmp(&heights[b])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    }) {
-        heights[max_index] = (heights[max_index] + diff).max(min_each);
-    }
-    heights
-}
-
-/// Горизонтальный интерактивный разделитель (сплиттер) панелей.
-///
-/// Занимает [`SPLITTER_HEIGHT`] точек по высоте и всю ширину; при наведении и
-/// перетаскивании показывает курсор [`egui::CursorIcon::ResizeVertical`].
-/// Возвращает вертикальную дельту перетаскивания (точек) только пока
-/// пользователь реально тянет разделитель.
-pub fn splitter(ui: &mut egui::Ui, id_salt: &str) -> Option<f32> {
-    ui.push_id(id_salt, |ui| {
-        let width = ui.available_width().max(1.0);
-        let (rect, response) =
-            ui.allocate_exact_size(vec2(width, SPLITTER_HEIGHT), Sense::click_and_drag());
-        let hovered = response.hovered() || response.dragged();
-        if hovered {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
-        }
-        let painter = ui.painter();
-        // Светлая «вдавленная» дорожка с двумя рельефными линиями по центру.
-        painter.rect_filled(rect, CornerRadius::ZERO, SCROLL_TRACK);
-        let mid_y = rect.center().y;
-        painter.rect_filled(
-            Rect::from_min_max(
-                pos2(rect.left() + 2.0, mid_y - 1.0),
-                pos2(rect.right() - 2.0, mid_y),
-            ),
-            CornerRadius::ZERO,
-            BEVEL_SHADOW,
-        );
-        painter.rect_filled(
-            Rect::from_min_max(
-                pos2(rect.left() + 2.0, mid_y),
-                pos2(rect.right() - 2.0, mid_y + 1.0),
-            ),
-            CornerRadius::ZERO,
-            BEVEL_LIGHT,
-        );
-        if response.dragged() {
-            Some(response.drag_delta().y)
-        } else {
-            None
-        }
-    })
-    .inner
-}

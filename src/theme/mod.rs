@@ -60,8 +60,6 @@ pub const FONT_PRIORITY: [&str; 4] = [
 ];
 
 /// Варианты кегля текста перевода из настроек.
-pub const FONT_SIZES: [f32; 4] = [11.0, 12.0, 14.0, 16.0];
-
 /// Базовый кегль элементов интерфейса (Tahoma, как в Windows 2000).
 pub const UI_FONT_SIZE: f32 = 13.0;
 
@@ -672,21 +670,6 @@ mod tests {
         });
     }
 
-    #[test]
-    fn fit_rect_centres_the_image_and_keeps_aspect_ratio() {
-        let container = Rect::from_min_size(pos2(10.0, 20.0), vec2(200.0, 100.0));
-        let fit = fit_rect(container, vec2(100.0, 100.0));
-        assert_eq!(fit.center(), container.center());
-        assert!((fit.width() - 100.0).abs() < 1e-3, "fit: {fit:?}");
-        assert!((fit.height() - 100.0).abs() < 1e-3, "fit: {fit:?}");
-        let wide = fit_rect(container, vec2(400.0, 100.0));
-        assert!((wide.width() - 200.0).abs() < 1e-3, "wide: {wide:?}");
-        assert!((wide.height() - 50.0).abs() < 1e-3, "wide: {wide:?}");
-        // Даже «пустой» размер не ломает раскладку.
-        let degenerate = fit_rect(container, Vec2::ZERO);
-        assert!(degenerate.width() > 0.0 && degenerate.height() > 0.0);
-    }
-
     /// Единая геометрия трёх кнопок заголовка: `_`, `□`, `×` справа, без
     /// перекрытий и выхода за границу (версия 0.64).
     #[test]
@@ -731,49 +714,14 @@ mod tests {
         });
     }
 
-    /// Расчёт высот панелей: сумма равна доступной области, панели не ниже
-    /// минимума, веса масштабируются пропорционально, при нехватке места —
-    /// поровну.
+    /// Индикатор состояния рисуется без окна и не паникует.
     #[test]
-    fn panel_heights_fill_available_space() {
-        // Веса масштабируются под доступную высоту: сумма == avail.
-        let heights = layout_panel_heights(300.0, &[100.0, 200.0], 40.0);
-        assert_eq!(heights.len(), 2);
-        let sum: f32 = heights.iter().sum();
-        assert!((sum - 300.0).abs() < 0.01, "sum = {sum}");
-        // Больший вес — большая панель.
-        assert!(heights[1] > heights[0], "heights = {heights:?}");
-
-        // Места хватает с запасом — растягиваются на всё свободное пространство.
-        let grown = layout_panel_heights(600.0, &[100.0, 200.0], 40.0);
-        let grown_sum: f32 = grown.iter().sum();
-        assert!((grown_sum - 600.0).abs() < 0.01, "sum = {grown_sum}");
-
-        // Слишком мало места — панели получают поровну и остаются видимыми.
-        let tiny = layout_panel_heights(80.0, &[100.0, 200.0, 150.0], 40.0);
-        assert_eq!(tiny.len(), 3);
-        let tiny_sum: f32 = tiny.iter().sum();
-        assert!((tiny_sum - 80.0).abs() < 0.01, "sum = {tiny_sum}");
-        for h in &tiny {
-            assert!(*h > 0.0, "панель исчезла: {tiny:?}");
-        }
-
-        // Ни одна панель не ниже минимума при достаточном месте.
-        let floored = layout_panel_heights(400.0, &[1.0, 1000.0], 50.0);
-        assert!(floored[0] >= 50.0 - 0.01, "heights = {floored:?}");
-        // Пустой список — пустой результат.
-        assert!(layout_panel_heights(100.0, &[], 40.0).is_empty());
-    }
-
-    /// Индикатор состояния и сплиттер рисуются без окна и не паникуют.
-    #[test]
-    fn status_dot_and_splitter_render_headless() {
+    fn status_dot_renders_headless() {
         egui::__run_test_ui(|ui| {
             apply(ui.ctx(), 13.0);
             let center = pos2(10.0, 10.0);
             status_dot(ui.painter(), center, 6.0, true);
             status_dot(ui.painter(), center, 6.0, false);
-            let _ = splitter(ui, "mst-test-splitter");
             assert_eq!(STATUS_DOT_GREEN, Color32::from_rgb(0x00, 0xA8, 0x00));
             assert_eq!(STATUS_DOT_RED, Color32::from_rgb(0xC8, 0x00, 0x00));
         });
@@ -943,7 +891,6 @@ mod tests {
     fn vector_arrows_render_headless() {
         egui::__run_test_ui(|ui| {
             let (rect, _) = ui.allocate_exact_size(vec2(16.0, 12.0), Sense::hover());
-            paint_right_arrow(ui.painter(), rect, TEXT);
             paint_swap_arrows(ui.painter(), rect, TEXT);
             let response = square_button(ui, 22.0, true);
             paint_swap_arrows(ui.painter(), response.rect.shrink(4.0), TEXT);

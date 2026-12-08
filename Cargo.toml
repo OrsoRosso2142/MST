@@ -1,9 +1,9 @@
 [package]
 name = "MST"
-version = "0.86.1"
+version = "0.9.0"
 edition = "2024"
 rust-version = "1.92"
-description = "MST — экранный переводчик (capture + OCR + translate + overlay)"
+description = "MST — экранный переводчик (Spectacle snip + RapidOCR + ручной переводчик)"
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
@@ -11,19 +11,14 @@ anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-# GUI / overlay (glow renderer for reliable transparent windows on Wayland).
+# GUI (glow renderer for reliable transparent windows on Wayland).
 # Pinned to 0.35: it is the newest egui/eframe release whose MSRV (1.92) is met
 # by the Ubuntu 26.04 toolchain (rustc 1.93.1). 0.36+ require rustc 1.95.
 eframe = { version = "0.35", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 egui = "0.35"
 
-# Wayland portals (screencast -> PipeWire fd + node id)
-ashpd = { version = "0.14", default-features = false, features = ["tokio", "screencast", "global_shortcuts"] }
-
-# PipeWire video capture
-gstreamer = "0.25"
-gstreamer-app = "0.25"
-gstreamer-video = "0.25"
+# XDG portals: Screenshot (резерв вместо Spectacle) + GlobalShortcuts.
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "screenshot", "global_shortcuts"] }
 
 # Config / cache in ~/.config/screen-translator/
 serde = { version = "1", features = ["derive"] }
@@ -75,6 +70,6 @@ strip = true
 # Скорость OCR и обработки кадров важнее минимального размера бинарника.
 opt-level = 3
 
-# Keep dev builds responsive for the interactive capture path
+# Keep dev builds responsive
 [profile.dev]
 opt-level = 1

@@ -1,10 +1,13 @@
 //! OCR model download & cache.
 //!
-//! Models live in `~/.local/share/mst/models/` and are fetched once
-//! on first use: the shared detector (`det.onnx`) plus the recogniser matching
-//! the selected OCR language — `rec.onnx`/`dict.txt` for the built-in PP-OCRv4
-//! set, `rec_<lang>.onnx`/`dict_<lang>.txt` for cyrillic / latin / japanese
-//! (RapidOCR PP-OCRv3/v4 multilingual models).
+//! Модели **RapidOCR** живут в `~/.local/share/mst/models/` и скачиваются один
+//! раз при первом использовании: общий детектор `ch_PP-OCRv4_det_infer.onnx`
+//! (`det.onnx`) плюс распознаватель под выбранный язык —
+//! `ch_PP-OCRv4_rec_infer.onnx` + `ppocr_keys_v1.txt` для латиницы и CJK либо
+//! `cyrillic_PP-OCRv3_rec_infer.onnx` + `dict_cyrillic.txt` (и аналогичные
+//! latin/japan) для остальных языков. Источники: RapidAI/RapidOCR (ModelScope
+//! v3.10.0) и зеркало SWHL/RapidOCR на Hugging Face; каждая ссылка закреплена
+//! за коммитом/тегом и проверяется по SHA-256.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -70,7 +73,7 @@ pub struct LangRec {
 /// Кириллица: русский, украинский, белорусский, болгарский, сербский и др.
 pub const CYRILLIC: LangRec = LangRec {
     id: "cyrillic",
-    label: "кириллица (PP-OCRv3 cyrillic)",
+    label: "кириллица (RapidOCR PP-OCRv3 cyrillic)",
     rec_file: "rec_cyrillic.onnx",
     dict_file: "dict_cyrillic.txt",
     rec_url: CYRILLIC_REC_URL,
@@ -82,7 +85,7 @@ pub const CYRILLIC: LangRec = LangRec {
 /// Латиница с диакритикой (немецкий, французский, испанский, …).
 pub const LATIN: LangRec = LangRec {
     id: "latin",
-    label: "латиница (PP-OCRv3 latin)",
+    label: "латиница (RapidOCR PP-OCRv3 latin)",
     rec_file: "rec_latin.onnx",
     dict_file: "dict_latin.txt",
     rec_url: LATIN_REC_URL,
@@ -94,7 +97,7 @@ pub const LATIN: LangRec = LangRec {
 /// Японский.
 pub const JAPAN: LangRec = LangRec {
     id: "japan",
-    label: "японский (PP-OCRv4 japan)",
+    label: "японский (RapidOCR PP-OCRv4 japan)",
     rec_file: "rec_japan.onnx",
     dict_file: "dict_japan.txt",
     rec_url: JAPAN_REC_URL,
@@ -119,7 +122,7 @@ pub fn lang_rec(lang: &str) -> Option<LangRec> {
 pub fn rec_label(lang: &str) -> &'static str {
     match lang_rec(lang) {
         Some(rec) => rec.label,
-        None => "PP-OCRv4 (латиница и китайский)",
+        None => "RapidOCR PP-OCRv4 (латиница и китайский)",
     }
 }
 
@@ -267,27 +270,6 @@ pub fn has_model_set(dir: &Path) -> bool {
     ["det.onnx", "rec.onnx", "dict.txt"]
         .iter()
         .all(|name| dir.join(name).is_file())
-}
-
-/// Доступные профили OCR: встроенный PP-OCRv4 и локальные подкаталоги.
-pub fn profiles() -> Vec<(String, String)> {
-    let mut out = vec![(
-        "ppocrv4".to_string(),
-        "PP-OCRv4 (встроенный)".to_string(),
-    )];
-    let base = models_dir();
-    if let Ok(entries) = fs::read_dir(&base) {
-        let mut names: Vec<String> = entries
-            .flatten()
-            .filter(|e| e.path().is_dir() && has_model_set(&e.path()))
-            .filter_map(|e| e.file_name().to_str().map(str::to_owned))
-            .collect();
-        names.sort();
-        for name in names {
-            out.push((name.clone(), format!("{name} (локальная)")));
-        }
-    }
-    out
 }
 
 /// Пути к файлам выбранного профиля (без скачивания).
@@ -523,13 +505,6 @@ mod tests {
     }
 
     #[test]
-    fn profiles_list_always_offers_the_builtin_set() {
-        let list = profiles();
-        assert_eq!(list[0].0, "ppocrv4");
-        assert!(list[0].1.contains("PP-OCRv4"));
-    }
-
-    #[test]
     fn has_model_set_requires_all_three_files() {
         let dir = std::env::temp_dir().join("mst-models-test");
         std::fs::create_dir_all(&dir).unwrap();
@@ -710,6 +685,28 @@ mod tests {
         assert!(checksum_matches("ABCD", "abcd"));
         assert!(!checksum_matches("abcd", "abce"));
         assert!(!checksum_matches("", ""));
+    }
+
+    /// Модели — из релизов RapidOCR: детектор и общий распознаватель
+    /// PP-OCRv4, кириллический распознаватель PP-OCRv3 со своим словарём.
+    #[test]
+    fn models_come_from_rapidocr_releases() {
+        assert!(DET_URL.contains("ch_PP-OCRv4_det_infer.onnx"), "{DET_URL}");
+        assert!(REC_URL.contains("ch_PP-OCRv4_rec_infer.onnx"), "{REC_URL}");
+        assert!(DICT_URL.contains("ppocr_keys_v1.txt"), "{DICT_URL}");
+        assert!(CYRILLIC.rec_url.contains("cyrillic"), "{}", CYRILLIC.rec_url);
+        assert!(CYRILLIC.rec_url.contains("PP-OCRv3_rec"), "{}", CYRILLIC.rec_url);
+        assert_eq!(CYRILLIC.dict_file, "dict_cyrillic.txt");
+        // Источник — RapidOCR (ModelScope) или его зеркало SWHL/RapidOCR.
+        for url in [DET_URL, REC_URL, CYRILLIC.rec_url, LATIN.rec_url, JAPAN.rec_url] {
+            assert!(
+                url.contains("RapidOCR") || url.contains("RapidAI"),
+                "не RapidOCR: {url}"
+            );
+        }
+        // Подписи явно называют RapidOCR.
+        assert!(rec_label("ru").contains("RapidOCR"));
+        assert!(rec_label("en").contains("RapidOCR"));
     }
 
     /// Все ссылки на модели закреплены за коммитом/тегом (не за веткой `main`)

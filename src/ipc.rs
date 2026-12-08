@@ -54,16 +54,16 @@ pub fn remove_stale_socket(path: &Path) -> bool {
 
 /// Send a command to the instance listening on `path`. Returns `true` if the
 /// command reached the socket (testable variant of [`send_command`]).
-pub fn send_command_at(path: &Path, cmd: Command) -> bool {
+pub fn send_command_at(path: &Path, cmd: &Command) -> bool {
     let Ok(mut stream) = UnixStream::connect(path) else {
         return false;
     };
-    let line = format!("{}\n", cmd.as_str());
+    let line = format!("{}\n", cmd.to_wire());
     stream.write_all(line.as_bytes()).is_ok()
 }
 
 /// Send a command to a running instance. Returns `true` if delivered.
-pub fn send_command(cmd: Command) -> bool {
+pub fn send_command(cmd: &Command) -> bool {
     send_command_at(&socket_path(), cmd)
 }
 
@@ -178,9 +178,9 @@ mod tests {
             buf
         });
 
-        assert!(send_command_at(&path, Command::TranslateNow));
+        assert!(send_command_at(&path, &Command::ShowHide));
         let received = server.join().expect("server thread");
-        assert_eq!(received.trim(), "translate-now");
+        assert_eq!(received.trim(), "toggle");
 
         let _ = fs::remove_file(&path);
         let _ = fs::remove_dir_all(path.parent().expect("dir"));
@@ -191,12 +191,12 @@ mod tests {
     fn command_to_a_dead_socket_returns_false() {
         let path = temp_socket("dead");
         let _ = fs::remove_file(&path);
-        assert!(!send_command_at(&path, Command::Quit));
+        assert!(!send_command_at(&path, &Command::Quit));
         let _ = fs::remove_dir_all(path.parent().expect("dir"));
     }
 
     /// IPC-команда разового перевода области уходит по сокету как
-    /// `snip-translate` (версия 0.83, флаг `--snip-translate`).
+    /// `snip-translate` (версия 0.9, флаг `--snip-translate`).
     #[test]
     fn snip_translate_command_reaches_the_socket() {
         let path = temp_socket("snip");
@@ -210,7 +210,7 @@ mod tests {
             buf
         });
 
-        assert!(send_command_at(&path, Command::SnipTranslate));
+        assert!(send_command_at(&path, &Command::SnipTranslate));
         let received = server.join().expect("server thread");
         assert_eq!(received.trim(), "snip-translate");
         assert_eq!(Command::parse(received.trim()), Some(Command::SnipTranslate));

@@ -59,8 +59,6 @@ pub fn title_buttons(area: Rect) -> (Rect, Rect, Rect) {
 pub fn show(ctx: &egui::Context, shared: Shared, store: Arc<Store>) {
     let cfg = store.snapshot();
     if !cfg.ui.translation_window {
-        // Окно скрыто — его экранная область не должна маскироваться в OCR.
-        shared.set_translation_window_rect(None);
         return;
     }
     let (width, height) = cfg.ui.translation_window_size.unwrap_or(DEFAULT_SIZE);
@@ -106,21 +104,7 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>) {
     // вычисляются экранные координаты окна для маскирования в OCR.
     let outer_rect = ui.max_rect();
 
-    // Экранный прямоугольник окна перевода (физические пиксели) — OCR-воркер
-    // закрашивает его, чтобы не распознавать собственный перевод по кругу.
-    let window_rect = ctx
-        .input(|i| {
-            let vp = i.viewport();
-            if vp.minimized.unwrap_or(false) {
-                None
-            } else {
-                vp.outer_rect
-            }
-        })
-        .map(|r| crate::shared::physical_rect(r, ctx.pixels_per_point()));
-    shared.set_translation_window_rect(window_rect);
-
-    // Серый фон Win2000 на всю область окна (с учётом прозрачности).
+        // Серый фон Win2000 на всю область окна (с учётом прозрачности).
     ui.painter().rect_filled(
         outer_rect,
         egui::CornerRadius::ZERO,

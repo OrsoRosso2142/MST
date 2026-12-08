@@ -7,7 +7,7 @@
 //!   регистрация пяти действий MST в один клик без открытия диалога портала.
 //!
 //! Команда запуска всегда указывает на текущий бинарник (`current_exe()`),
-//! поэтому после обновления на `MST_0.86.1` путь `command` в уже установленных
+//! поэтому после обновления на `MST_0.9` путь `command` в уже установленных
 //! записях GNOME обновляется автоматически при запуске
 //! ([`refresh_gnome_commands`]) — назначенная пользователем клавиша `binding`
 //! при этом не сбрасывается.
@@ -23,62 +23,63 @@ use crate::shared::{Command, Shared};
 ///
 /// `current_exe()` может вернуть путь через символическую ссылку или с
 /// относительными компонентами. GNOME запускает команду из собственного
-/// окружения, где относительный `./MST_0.86.1` не существует, поэтому в
+/// окружения, где относительный `./MST_0.9` не существует, поэтому в
 /// `gsettings` обязан попадать именно канонический абсолютный путь
-/// (`/home/mine/coding/MST/MST_0.86.1 --snip-translate`) — иначе системный
+/// (`/home/mine/coding/MST/MST_0.9 --snip-translate`) — иначе системный
 /// шорткат молча не срабатывает (версия 0.86).
 pub fn current_exe_path() -> Option<std::path::PathBuf> {
     let exe = std::env::current_exe().ok()?;
     Some(std::fs::canonicalize(&exe).unwrap_or(exe))
 }
 
-/// Строка команды для текущего бинарника (`"…/MST_0.86.1" --snip-translate`).
+/// Строка команды для текущего бинарника (`"…/MST_0.9" --snip-translate`).
 pub fn current_exe_command(flag: &str) -> String {
     let exe = current_exe_path()
         .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "MST_0.86.1".to_string());
+        .unwrap_or_else(|| "MST_0.9".to_string());
     format!("\"{exe}\" --{flag}")
 }
 
-/// Пять действий, для которых MST регистрирует системные сочетания.
+/// Действия, для которых MST регистрирует системные сочетания.
+///
+/// В версии 0.9 остались только две операции: снимок области экрана
+/// (Spectacle → RapidOCR → перевод) и показ/скрытие окна.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ShortcutAction {
     SnipTranslate,
-    TranslateNow,
     ToggleWindow,
-    Overlay,
-    Pause,
 }
 
 impl ShortcutAction {
-    /// Все действия в порядке приоритета (разовый перевод — первым).
-    pub const ALL: [ShortcutAction; 5] = [
+    /// Все действия в порядке приоритета (перевод области — первым).
+    pub const ALL: [ShortcutAction; 2] = [
         ShortcutAction::SnipTranslate,
-        ShortcutAction::TranslateNow,
         ShortcutAction::ToggleWindow,
-        ShortcutAction::Overlay,
-        ShortcutAction::Pause,
+    ];
+
+    /// Имена записей прежних версий (0.83–0.86.1): они остаются в gsettings
+    /// после обновления и должны корректно удаляться/перезаписываться.
+    pub const LEGACY_GNOME_KEYS: [&'static str; 5] = [
+        "mst-snip",
+        "mst-translate",
+        "mst-toggle",
+        "mst-overlay",
+        "mst-pause",
     ];
 
     /// Имя действия для пользователя.
     pub fn label(self) -> &'static str {
         match self {
-            Self::SnipTranslate => "Перевод области по запросу (разовый)",
-            Self::TranslateNow => "Перевести сейчас",
+            Self::SnipTranslate => "Перевести область экрана (разовый)",
             Self::ToggleWindow => "Показать/скрыть окно",
-            Self::Overlay => "Переключить оверлей",
-            Self::Pause => "Пауза/Старт",
         }
     }
 
     /// Имя системного шортката GNOME (`MST: …`).
     pub fn gnome_name(self) -> &'static str {
         match self {
-            Self::SnipTranslate => "MST: Перевести область по запросу",
-            Self::TranslateNow => "MST: Перевести сейчас",
+            Self::SnipTranslate => "MST: Перевести область экрана",
             Self::ToggleWindow => "MST: Показать/скрыть окно",
-            Self::Overlay => "MST: Переключить оверлей",
-            Self::Pause => "MST: Пауза/Старт",
         }
     }
 
@@ -86,10 +87,7 @@ impl ShortcutAction {
     pub fn gnome_key(self) -> &'static str {
         match self {
             Self::SnipTranslate => "mst-snip",
-            Self::TranslateNow => "mst-translate",
             Self::ToggleWindow => "mst-toggle",
-            Self::Overlay => "mst-overlay",
-            Self::Pause => "mst-pause",
         }
     }
 
@@ -105,10 +103,7 @@ impl ShortcutAction {
     pub fn cli_flag(self) -> &'static str {
         match self {
             Self::SnipTranslate => "snip-translate",
-            Self::TranslateNow => "translate-now",
             Self::ToggleWindow => "toggle",
-            Self::Overlay => "overlay",
-            Self::Pause => "pause",
         }
     }
 
@@ -116,10 +111,7 @@ impl ShortcutAction {
     pub fn binding(self, cfg: &HotkeysConfig) -> &str {
         match self {
             Self::SnipTranslate => &cfg.snip_translate,
-            Self::TranslateNow => &cfg.translate_now,
             Self::ToggleWindow => &cfg.show_hide,
-            Self::Overlay => &cfg.overlay,
-            Self::Pause => &cfg.pause,
         }
     }
 
@@ -128,7 +120,7 @@ impl ShortcutAction {
         format!("\"{exe}\" --{}", self.cli_flag())
     }
 
-    /// Команда для текущего исполняемого файла (или `MST_0.86.1`, если путь
+    /// Команда для текущего исполняемого файла (или `MST_0.9`, если путь
     /// недоступен — например, в очень ограниченной песочнице).
     pub fn current_command(self) -> String {
         current_exe_command(self.cli_flag())
@@ -138,10 +130,7 @@ impl ShortcutAction {
     pub fn portal_command(self) -> Command {
         match self {
             Self::SnipTranslate => Command::SnipTranslate,
-            Self::TranslateNow => Command::TranslateNow,
             Self::ToggleWindow => Command::ShowHide,
-            Self::Overlay => Command::ToggleOverlay,
-            Self::Pause => Command::PauseResume,
         }
     }
 }
@@ -219,15 +208,13 @@ pub fn merge_custom_keybindings(existing: &[String], mst_paths: &[String]) -> Ve
     merged
 }
 
-/// Путь принадлежит MST (`mst-snip/`, `mst-translate/`, …).
+/// Путь принадлежит MST (`mst-snip/`, `mst-toggle/` и записи прежних версий).
 pub fn is_mst_path(path: &str) -> bool {
     let path = path.trim();
     path.contains("/mst-")
-        && (path.ends_with("/mst-snip/")
-            || path.ends_with("/mst-translate/")
-            || path.ends_with("/mst-toggle/")
-            || path.ends_with("/mst-overlay/")
-            || path.ends_with("/mst-pause/"))
+        && ShortcutAction::LEGACY_GNOME_KEYS
+            .iter()
+            .any(|key| path.ends_with(&format!("/{key}/")))
 }
 
 /// Сериализовать массив путей в формат `gsettings`.
@@ -258,7 +245,7 @@ const GNOME_CUSTOM_SCHEMA: &str = "org.gnome.settings-daemon.plugins.media-keys.
 /// Зарегистрировать все пять действий MST в GNOME `gsettings`.
 pub fn install_gnome_shortcuts(cfg: &HotkeysConfig) -> Result<Vec<String>> {
     // Абсолютный канонический путь: GNOME запускает команду из своего
-    // окружения, поэтому относительный `./MST_0.86.1` там не работает.
+    // окружения, поэтому относительный `./MST_0.9` там не работает.
     let exe = current_exe_path()
         .map(|p| p.display().to_string())
         .context("не удалось определить путь к бинарнику MST")?;
@@ -332,8 +319,8 @@ pub fn parse_gsettings_string(output: &str) -> String {
     value.replace("\\'", "'")
 }
 
-/// Путь к бинарнику из строки команды (`"/opt/MST/MST_0.86.1" --snip-translate`
-/// или `/opt/MST/MST_0.86.1 --snip-translate`). `None` — команда пуста.
+/// Путь к бинарнику из строки команды (`"/opt/MST/MST_0.9" --snip-translate`
+/// или `/opt/MST/MST_0.9 --snip-translate`). `None` — команда пуста.
 pub fn command_executable(command: &str) -> Option<String> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
@@ -421,13 +408,10 @@ pub fn refresh_gnome_commands() -> Result<Vec<ShortcutAction>> {
 }
 
 /// Скомпилировать портальные шорткаты (ID совпадают с `Activated`).
-fn portal_shortcuts() -> [NewShortcut; 5] {
+fn portal_shortcuts() -> [NewShortcut; 2] {
     [
         NewShortcut::new("snip_translate", ShortcutAction::SnipTranslate.gnome_name()),
-        NewShortcut::new("translate_now", ShortcutAction::TranslateNow.gnome_name()),
         NewShortcut::new("show_hide", ShortcutAction::ToggleWindow.gnome_name()),
-        NewShortcut::new("overlay", ShortcutAction::Overlay.gnome_name()),
-        NewShortcut::new("pause", ShortcutAction::Pause.gnome_name()),
     ]
 }
 
@@ -499,10 +483,7 @@ async fn run(shared: Shared) -> Result<()> {
                 let Some(activated) = activated else { break };
                 let action = match activated.shortcut_id() {
                     "snip_translate" => ShortcutAction::SnipTranslate,
-                    "translate_now" => ShortcutAction::TranslateNow,
                     "show_hide" => ShortcutAction::ToggleWindow,
-                    "overlay" => ShortcutAction::Overlay,
-                    "pause" => ShortcutAction::Pause,
                     other => {
                         tracing::debug!(shortcut = other, "ignored shortcut");
                         continue;
@@ -552,13 +533,13 @@ mod tests {
         ];
         let ours = vec![
             ShortcutAction::SnipTranslate.gnome_path(),
-            ShortcutAction::Pause.gnome_path(),
+            ShortcutAction::ToggleWindow.gnome_path(),
         ];
         let merged = merge_custom_keybindings(&existing, &ours);
         assert!(merged.iter().any(|p| p.ends_with("/custom0/")));
         assert!(merged.iter().any(|p| p.ends_with("/custom1/")));
         assert!(merged.iter().any(|p| p.ends_with("/mst-snip/")));
-        assert!(merged.iter().any(|p| p.ends_with("/mst-pause/")));
+        assert!(merged.iter().any(|p| p.ends_with("/mst-toggle/")));
         // Запись MST не задваивается.
         assert_eq!(
             merged.iter().filter(|p| p.ends_with("/mst-snip/")).count(),
@@ -580,7 +561,7 @@ mod tests {
     fn actions_have_unique_paths_and_commands() {
         let cmds: Vec<String> = ShortcutAction::ALL
             .iter()
-            .map(|a| a.command("/opt/MST/MST_0.86.1"))
+            .map(|a| a.command("/opt/MST/MST_0.9"))
             .collect();
         assert!(cmds.iter().all(|c| c.contains("--")));
         assert!(cmds.iter().any(|c| c.ends_with("--snip-translate")));
@@ -592,7 +573,7 @@ mod tests {
 
     /// Команда системного шортката содержит **абсолютный канонический** путь
     /// к бинарнику (версия 0.86): GNOME запускает её из своего окружения, где
-    /// относительный `./MST_0.86.1` не существует.
+    /// относительный `./MST_0.9` не существует.
     #[test]
     fn shortcut_command_uses_the_canonical_absolute_path() {
         let exe = current_exe_path().expect("путь к тестовому бинарнику");
@@ -616,12 +597,12 @@ mod tests {
     #[test]
     fn command_executable_is_extracted() {
         assert_eq!(
-            command_executable("\"/home/mine/coding/MST/MST_0.86.1\" --snip-translate").as_deref(),
-            Some("/home/mine/coding/MST/MST_0.86.1")
+            command_executable("\"/home/mine/coding/MST/MST_0.9\" --snip-translate").as_deref(),
+            Some("/home/mine/coding/MST/MST_0.9")
         );
         assert_eq!(
-            command_executable("/opt/MST/MST_0.86.1 --translate-now").as_deref(),
-            Some("/opt/MST/MST_0.86.1")
+            command_executable("/opt/MST/MST_0.9 --snip-translate").as_deref(),
+            Some("/opt/MST/MST_0.9")
         );
         assert_eq!(command_executable("   "), None);
         assert_eq!(command_executable(""), None);
@@ -632,8 +613,8 @@ mod tests {
     #[test]
     fn gsettings_string_values_are_unquoted() {
         assert_eq!(
-            parse_gsettings_string("'/opt/MST/MST_0.86.1 --snip-translate'"),
-            "/opt/MST/MST_0.86.1 --snip-translate"
+            parse_gsettings_string("'/opt/MST/MST_0.9 --snip-translate'"),
+            "/opt/MST/MST_0.9 --snip-translate"
         );
         assert_eq!(parse_gsettings_string("@s ''"), "");
         assert_eq!(parse_gsettings_string("''"), "");

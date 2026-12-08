@@ -21,7 +21,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
-use image::{imageops, Rgba, RgbaImage};
+use image::{imageops, RgbaImage};
 use ort::session::Session;
 
 use crate::shared::{Paragraph, Shared, TextLine};
@@ -56,17 +56,12 @@ fn ort_env() -> Result<&'static ort::environment::Environment> {
         .ok_or_else(|| anyhow!("ort init: environment unavailable"))
 }
 
-/// Sender/receiver of cropped frames handed to the OCR worker.
-pub type FrameSender = SyncSender<Arc<RgbaImage>>;
-pub type FrameReceiver = Receiver<Arc<RgbaImage>>;
-
-/// Очередь кадров разового перевода области (версия 0.83).
+/// Очередь снимков области (Spectacle / портал) для OCR-воркера.
 ///
-/// Capture-поток вырезает ровно запрошенный пользователем прямоугольник и
-/// отправляет его сюда; OCR-воркер распознаёт кадр даже на паузе, не включая
-/// постоянное фоновое считывание.
-pub type OneShotFrameSender = SyncSender<Arc<RgbaImage>>;
-pub type OneShotFrameReceiver = Receiver<Arc<RgbaImage>>;
+/// В версии 0.9 постоянного видеопотока нет: capture-поток MST отсутствует,
+/// поэтому воркер получает только готовые PNG-снимки выделенной области.
+pub type SnipFrameSender = SyncSender<Arc<RgbaImage>>;
+pub type SnipFrameReceiver = Receiver<Arc<RgbaImage>>;
 
 /// Tunable OCR parameters.
 #[derive(Clone, Copy)]
@@ -468,81 +463,52 @@ fn init_engine(
 }
 
 /// Spawn the OCR worker thread that consumes cropped frames.
+/// Spawn the OCR worker thread that consumes screenshots of the selected area.
 pub fn spawn(
     shared: Shared,
     store: Arc<crate::config::Store>,
     secrets: Arc<crate::secrets::Secrets>,
-    rx: FrameReceiver,
-    one_shot_rx: OneShotFrameReceiver,
+    rx: SnipFrameReceiver,
     job_tx: crate::translate::worker::JobSender,
 ) {
     let worker_shared = shared.clone();
     let builder = std::thread::Builder::new()
         .name("ocr".to_owned())
-        .spawn(move || run_worker(shared, store, secrets, rx, one_shot_rx, job_tx));
+        .spawn(move || run_worker(shared, store, secrets, rx, job_tx));
     if let Err(e) = builder {
         tracing::error!("не удалось запустить поток OCR: {e}");
         worker_shared.set_ocr_status(format!("OCR: не удалось запустить поток: {e}"));
     }
 }
 
+/// Цикл OCR-воркера: ждёт снимок области, распознаёт его и отправляет текст
+/// на перевод (версия 0.9 — без постоянного видеопотока и детектора изменений).
 fn run_worker(
     shared: Shared,
     store: Arc<crate::config::Store>,
     secrets: Arc<crate::secrets::Secrets>,
-    rx: FrameReceiver,
-    one_shot_rx: OneShotFrameReceiver,
+    rx: SnipFrameReceiver,
     job_tx: crate::translate::worker::JobSender,
 ) {
-    use crate::config::TranslationMode;
-
     let cfg0 = store.snapshot();
     let mut profile = cfg0.ocr.model;
     let mut lang = cfg0.ocr.lang;
     let mut intra_threads = cfg0.ocr.intra_threads;
-    // Сбой загрузки моделей (например, нет интернета при первом запуске) не
-    // завершает поток: статус ошибки виден в UI, попытка повторяется с
-    // растущим интервалом, а также по кнопке «Повторить» / смене настроек.
+    // Модели загружаются при первом снимке: запуск программы мгновенный, а
+    // скачивание RapidOCR не мешает работе ручного переводчика.
     let mut engine: Option<OcrEngine> = None;
     let mut retry_at = Instant::now();
     let mut backoff = OCR_RETRY_MIN;
-    shared.set_ocr_status("загрузка моделей OCR…");
-
-    let stable = Duration::from_millis(350);
-    let mut last = [0u8; GRID_CELLS];
-    let mut done = [0u8; GRID_CELLS];
-    let mut has_done = false;
-    let mut checked = [0u8; GRID_CELLS];
-    let mut has_checked = false;
-    let mut changed_at = Instant::now();
-    let mut last_auto: Option<Instant> = None;
-    // Отложенный автоперевод: текст, распознанный во время действия
-    // ограничителя частоты. Отправляется, как только истечёт `auto_interval_ms`,
-    // поэтому перевод не теряется.
-    let mut pending: Option<(crate::translate::worker::Payload, [u8; GRID_CELLS])> = None;
-    // Принудительный полный цикл (кнопка «Перевести сейчас»): распознать
-    // последний кадр заново и перевести его, даже если экран не менялся.
-    let mut force_cycle = false;
-    // Последний кадр разового перевода области, ожидающий загрузки моделей OCR
-    // (версия 0.83): не теряем запрос, если модели ещё инициализируются.
-    let mut pending_one_shot: Option<Arc<RgbaImage>> = None;
+    // Снимок, ожидающий загрузки моделей: запрос пользователя не теряется.
+    let mut pending: Option<Arc<RgbaImage>> = None;
+    shared.set_ocr_status("модели загружаются при первом снимке области");
 
     loop {
-        // Настройки читаются на каждой итерации, поэтому смена профиля
-        // модели или режима перевода применяется без перезапуска.
         let cfg = store.snapshot();
         let settings_changed = cfg.ocr.model != profile
             || cfg.ocr.lang != lang
             || cfg.ocr.intra_threads != intra_threads;
         let retry_requested = shared.take_ocr_retry();
-        let force_requested = shared.take_ocr_force();
-        if force_requested {
-            // «Перевести сейчас»: гарантированный полный цикл захват → OCR →
-            // перевод, даже если кадр не менялся с прошлого раза.
-            force_cycle = true;
-            pending = None;
-            tracing::debug!("принудительный цикл OCR → перевод");
-        }
         if settings_changed || retry_requested {
             if settings_changed {
                 profile = cfg.ocr.model.clone();
@@ -554,387 +520,55 @@ fn run_worker(
                     intra_threads,
                     "настройки OCR изменены — перезагрузка моделей"
                 );
+                shared.set_ocr_status("настройки OCR изменены — модели перезагружаются…");
             }
             engine = None;
             retry_at = Instant::now();
             backoff = OCR_RETRY_MIN;
         }
-        // Инициализация/скачивание моделей: ошибка не завершает поток, а
-        // планирует повтор с растущим интервалом.
-        if engine.is_none() && Instant::now() >= retry_at {
+
+        // Новые снимки области (последний важнее предыдущих).
+        while let Ok(frame) = rx.try_recv() {
+            pending = Some(frame);
+        }
+
+        if pending.is_some() && engine.is_none() && Instant::now() >= retry_at {
             engine = init_engine(&shared, &store, &secrets, &profile, &lang);
             if engine.is_some() {
                 backoff = OCR_RETRY_MIN;
             } else {
                 retry_at = Instant::now() + backoff;
-                tracing::warn!(retry_in = ?backoff, "инициализация OCR повторится позже");
                 backoff = grow_backoff(backoff);
             }
         }
 
-        // Разовый перевод произвольной области (версия 0.83): кадр приходит из
-        // capture-потока отдельной очередью и обрабатывается независимо от
-        // паузы и выбранного режима перевода. Постоянный `region` не меняется.
-        while let Ok(frame) = one_shot_rx.try_recv() {
-            pending_one_shot = Some(frame);
-        }
-        if engine.is_some()
-            && let Some(frame) = pending_one_shot.take()
+        if let Some(frame) = pending.clone()
+            && let Some(engine) = engine.as_mut()
         {
-            recognize_one_shot(engine.as_mut(), &shared, &job_tx, &frame);
-        } else if pending_one_shot.is_some() {
-            shared.set_ocr_status("разовый перевод области: модели OCR ещё загружаются…");
-        }
-
-        // Ограничитель частоты: отложенный текст уходит на перевод сразу, как
-        // только истёк `auto_interval_ms` — даже если новых кадров нет.
-        let mode_now = TranslationMode::parse(&cfg.ui.translation_mode);
-        if mode_now != TranslationMode::Auto {
             pending = None;
-        } else if auto_due(last_auto, cfg.ui.auto_interval_ms)
-            && let Some((payload, hash)) = pending.take()
-        {
-            last_auto = Some(Instant::now());
-            done = hash;
-            has_done = true;
-            if job_tx
-                .send(crate::translate::worker::Job::Translate(payload))
-                .is_err()
-            {
-                tracing::warn!("OCR: канал перевода закрыт — результат не отправлен");
-            }
+            shared.set_ocr_status("распознавание снимка области…");
+            recognize_and_translate(engine, &shared, &job_tx, &frame);
+            shared.wake_ui();
         }
 
-        let frame = match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(frame) => frame,
-            Err(RecvTimeoutError::Timeout) => continue,
+        match rx.recv_timeout(Duration::from_millis(100)) {
+            Ok(frame) => pending = Some(frame),
+            Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
-        };
-
-        let cur = luma_map(&frame);
-        if frame_changed(&last, &cur) {
-            last = cur;
-            changed_at = Instant::now();
-            // Экран изменился: немедленно возвращаем захват к 8–10 FPS.
-            shared.request_fast_capture(Duration::from_secs(3));
         }
-
-        if changed_at.elapsed() < stable && !force_cycle {
-            continue;
-        }
-        // Skip dirty frames we already validated (prevents re-blanking loops).
-        // Принудительный цикл это правило игнорирует: пользователь явно
-        // попросил перевести даже неизменившийся экран.
-        if !force_cycle && has_checked && !frame_changed(&checked, &cur) {
-            continue;
-        }
-        // Пауза останавливает автозахват, но принудительный цикл «Перевести
-        // сейчас» должен работать в любой момент — даже на паузе.
-        if shared.is_paused() && !force_cycle {
-            continue;
-        }
-
-        // Модели ещё не загружены — кадр отбрасываем, но воркер остаётся живым
-        // и продолжает попытки инициализации (см. retry/backoff выше).
-        let Some(engine) = engine.as_mut() else {
-            checked = cur;
-            has_checked = true;
-            continue;
-        };
-
-        // Fallback anti-self-recognition: blank the overlay and OCR a frame
-        // captured while it is transparent.
-        shared.blank_overlay_for(Duration::from_millis(300));
-        let deadline = Instant::now() + Duration::from_millis(200);
-        let mut clean = frame;
-        while Instant::now() < deadline {
-            match rx.recv_timeout(Duration::from_millis(30)) {
-                Ok(next) => clean = next,
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => break,
-            }
-        }
-        let clean_hash = luma_map(&clean);
-
-        // Принудительный цикл забираем здесь: он должен выполниться ровно один
-        // раз, пока модели загружены (если движок ещё не готов, флаг сохраняется
-        // и сработает на следующем кадре).
-        let forced = force_cycle;
-        force_cycle = false;
-        if forced || !has_done || frame_changed(&done, &clean_hash) {
-            let mut deferred = false;
-            let started = Instant::now();
-            // Защита от чтения собственного интерфейса: закрашиваем в копии
-            // кадра области, занятые окнами MST (главным и окном перевода).
-            // Кадр клонируется только если есть реальное пересечение.
-            let windows = shared.mst_windows();
-            let masked_frame;
-            let ocr_ref: &RgbaImage = if windows.is_empty() {
-                clean.as_ref()
-            } else {
-                let (spx, spy) = cfg.stream_position.unwrap_or((0, 0));
-                let (rx, ry) = cfg
-                    .region
-                    .map(|r| (r.x.max(0), r.y.max(0)))
-                    .unwrap_or((0, 0));
-                let origin = (spx + rx, spy + ry);
-                let overlaps = windows
-                    .iter()
-                    .any(|w| window_intersection(clean.dimensions(), origin, *w, MST_MASK_PADDING).is_some());
-                if overlaps {
-                    let mut img = (*clean).clone();
-                    mask_mst_windows(&mut img, origin, &windows, MST_MASK_PADDING);
-                    masked_frame = img;
-                    &masked_frame
-                } else {
-                    clean.as_ref()
-                }
-            };
-            match engine.recognize(ocr_ref) {
-                Ok((lines, paragraphs)) => {
-                    let preview: String = paragraphs
-                        .iter()
-                        .map(|p| p.text.as_str())
-                        .collect::<Vec<_>>()
-                        .join(" | ");
-                    let preview: String = preview.chars().take(240).collect();
-                    tracing::info!(
-                        ms = started.elapsed().as_millis() as u64,
-                        lines = lines.len(),
-                        paragraphs = paragraphs.len(),
-                        text = %preview,
-                        "OCR result"
-                    );
-                    shared.set_ocr_status(format!(
-                        "прогон за {:.0} мс · строк: {} · абзацев: {}",
-                        started.elapsed().as_millis(),
-                        lines.len(),
-                        paragraphs.len()
-                    ));
-                    let joined: String = paragraphs
-                        .iter()
-                        .map(|p| p.text.as_str())
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    if !joined.trim().is_empty() {
-                        let mut blocks: Vec<crate::shared::OverlayItem> = paragraphs
-                            .iter()
-                            .map(|p| crate::shared::OverlayItem {
-                                rect: p.rect,
-                                text: p.text.clone(),
-                                source: p.text.clone(),
-                            })
-                            .collect();
-                        blocks.sort_by_key(|b| {
-                            std::cmp::Reverse(b.rect[2] as i64 * b.rect[3] as i64)
-                        });
-                        blocks.truncate(10);
-
-                        // Режим «вручную» / «по горячей клавише» не запускает
-                        // перевод сам; «автоматически» — с ограничением частоты.
-                        // Принудительный цикл переводит сразу в любом режиме и
-                        // без ограничителя частоты.
-                        let mode = TranslationMode::parse(&cfg.ui.translation_mode);
-                        let payload = crate::translate::worker::Payload {
-                            text: joined,
-                            blocks,
-                        };
-                        if forced {
-                            last_auto = Some(Instant::now());
-                            pending = None;
-                            let _ =
-                                job_tx.send(crate::translate::worker::Job::Translate(payload));
-                        } else if mode != TranslationMode::Auto {
-                            pending = None;
-                        } else if auto_due(last_auto, cfg.ui.auto_interval_ms) {
-                            last_auto = Some(Instant::now());
-                            pending = None;
-                            let _ =
-                                job_tx.send(crate::translate::worker::Job::Translate(payload));
-                        } else {
-                            // Ограничитель частоты сработал: не теряем результат,
-                            // а держим его до истечения `auto_interval_ms`.
-                            pending = Some((payload, clean_hash));
-                            deferred = true;
-                        }
-                    } else {
-                        pending = None;
-                    }
-                    shared.set_ocr_result(lines, paragraphs);
-                }
-                Err(e) => {
-                    tracing::warn!("OCR run failed: {e:#}");
-                    shared.set_ocr_status(format!("OCR ошибка: {e:#}"));
-                }
-            }
-            if !deferred {
-                done = clean_hash;
-                has_done = true;
-            }
-        }
-        checked = cur;
-        has_checked = true;
     }
 }
 
-/// Сторона сетки детектора изменений: 32×32 ячейки (не реже требуемых 32×32).
-const GRID_SIDE: usize = 32;
-/// Число ячеек сетки.
-const GRID_CELLS: usize = GRID_SIDE * GRID_SIDE;
-/// Сколько точек внутри ячейки усредняется (выборка 4×4 на ячейку).
-const CELL_SAMPLES: u32 = 4;
-/// Средняя разница яркости ячейки, начиная с которой она считается изменившейся.
-const CELL_DIFF_THRESHOLD: u32 = 10;
-/// Сильное изменение одной ячейки: этого достаточно, чтобы кадр считался новым.
-const STRONG_CELL_DIFF: u32 = 28;
-/// Доля изменившихся ячеек (в процентах), при которой кадр считается изменившимся.
-const CHANGED_CELLS_PERCENT: usize = 4;
-
-/// Карта средней яркости по сетке 32×32.
+/// Распознать снимок области и сразу отправить текст на перевод.
 ///
-/// Каждая ячейка — средняя luma по выборке 4×4 внутри неё, а не яркость одной
-/// точки: мелкий шум сжатия усредняется и не выглядит как изменение кадра,
-/// а строка текста затрагивает сразу несколько ячеек.
-fn luma_map(img: &RgbaImage) -> [u8; GRID_CELLS] {
-    let (w, h) = img.dimensions();
-    let mut map = [0u8; GRID_CELLS];
-    if w == 0 || h == 0 {
-        return map;
-    }
-    for gy in 0..GRID_SIDE {
-        let y0 = (gy as u32 * h / GRID_SIDE as u32).min(h - 1);
-        let y1 = (((gy as u32 + 1) * h / GRID_SIDE as u32).max(y0 + 1)).min(h);
-        for gx in 0..GRID_SIDE {
-            let x0 = (gx as u32 * w / GRID_SIDE as u32).min(w - 1);
-            let x1 = (((gx as u32 + 1) * w / GRID_SIDE as u32).max(x0 + 1)).min(w);
-            let step_x = ((x1 - x0) / CELL_SAMPLES).max(1);
-            let step_y = ((y1 - y0) / CELL_SAMPLES).max(1);
-            let mut sum = 0u32;
-            let mut n = 0u32;
-            for sy in 0..CELL_SAMPLES {
-                let y = (y0 + sy * step_y).min(y1 - 1);
-                for sx in 0..CELL_SAMPLES {
-                    let x = (x0 + sx * step_x).min(x1 - 1);
-                    let p = img.get_pixel(x, y);
-                    sum += (p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114) / 1000;
-                    n += 1;
-                }
-            }
-            map[gy * GRID_SIDE + gx] = (sum / n.max(1)) as u8;
-        }
-    }
-    map
-}
-
-/// Разница двух карт: `(число изменившихся ячеек, максимальная разница ячейки)`.
-fn diff_cells(a: &[u8; GRID_CELLS], b: &[u8; GRID_CELLS]) -> (usize, u32) {
-    let mut changed = 0usize;
-    let mut max_diff = 0u32;
-    for (x, y) in a.iter().zip(b.iter()) {
-        let diff = (*x as i32 - *y as i32).unsigned_abs();
-        if diff > CELL_DIFF_THRESHOLD {
-            changed += 1;
-        }
-        max_diff = max_diff.max(diff);
-    }
-    (changed, max_diff)
-}
-
-/// Изменился ли кадр: хотя бы одна ячейка изменилась сильнее [`STRONG_CELL_DIFF`]
-/// либо доля изменившихся ячеек превышает [`CHANGED_CELLS_PERCENT`] %.
-fn frame_changed(a: &[u8; GRID_CELLS], b: &[u8; GRID_CELLS]) -> bool {
-    let (changed, max_diff) = diff_cells(a, b);
-    max_diff > STRONG_CELL_DIFF || changed * 100 >= GRID_CELLS * CHANGED_CELLS_PERCENT
-}
-
-/// Истёк ли интервал автоперевода после прошлой отправки.
-fn auto_due(last_auto: Option<Instant>, interval_ms: u64) -> bool {
-    last_auto
-        .map(|at| at.elapsed().as_millis() as u64 >= interval_ms)
-        .unwrap_or(true)
-}
-
-/// Нейтральный серый цвет, которым закрашиваются окна MST в кадре OCR.
-const MST_MASK_COLOR: [u8; 4] = [0x80, 0x80, 0x80, 0xFF];
-/// Дополнительный запас вокруг окна MST при маскировании, px (2–4 по ТЗ).
-const MST_MASK_PADDING: i32 = 3;
-
-/// Пересечение прямоугольника окна с кадром в локальных координатах кадра.
-///
-/// `frame_size` — размеры кадра `(w, h)`, `origin` — экранная (физическая)
-/// координата пикселя `(0, 0)` кадра, `window` — окно `[x, y, w, h]` в тех же
-/// физических координатах рабочего стола, `padding` — запас вокруг окна.
-/// Возвращает локальный прямоугольник `[x, y, w, h]` или `None`, если окно не
-/// пересекается с кадром.
-fn window_intersection(
-    frame_size: (u32, u32),
-    origin: (i32, i32),
-    window: [i32; 4],
-    padding: i32,
-) -> Option<[u32; 4]> {
-    let (fw, fh) = (frame_size.0 as i32, frame_size.1 as i32);
-    if window[2] <= 0 || window[3] <= 0 || fw <= 0 || fh <= 0 {
-        return None;
-    }
-    // Окно в координатах кадра (пиксель кадра (0,0) — экранная точка `origin`).
-    let wx = window[0] - origin.0;
-    let wy = window[1] - origin.1;
-    let x0 = (wx - padding).max(0);
-    let y0 = (wy - padding).max(0);
-    let x1 = (wx + window[2] + padding).min(fw);
-    let y1 = (wy + window[3] + padding).min(fh);
-    if x1 <= x0 || y1 <= y0 {
-        return None;
-    }
-    Some([x0 as u32, y0 as u32, (x1 - x0) as u32, (y1 - y0) as u32])
-}
-
-/// Закрасить в кадре области, закрытые окнами MST, нейтральным серым, чтобы
-/// детектор и распознаватель полностью игнорировали текст внутри интерфейса
-/// приложения (и не переводили собственный перевод по кругу).
-///
-/// Возвращает количество окон, которые действительно пересеклись с кадром.
-fn mask_mst_windows(
-    frame: &mut RgbaImage,
-    origin: (i32, i32),
-    windows: &[[i32; 4]],
-    padding: i32,
-) -> usize {
-    let size = frame.dimensions();
-    let mut masked = 0;
-    for &window in windows {
-        let Some([x, y, w, h]) = window_intersection(size, origin, window, padding) else {
-            continue;
-        };
-        masked += 1;
-        for yy in y..y + h {
-            for xx in x..x + w {
-                frame.put_pixel(xx, yy, Rgba(MST_MASK_COLOR));
-            }
-        }
-    }
-    masked
-}
-
-/// Распознать кадр разового перевода области и сразу отправить его на перевод.
-///
-/// Вызывается OCR-воркером для кадров из [`OneShotFrameReceiver`] **до** любых
-/// проверок паузы и режима перевода: пользователь явно попросил перевести
-/// именно этот прямоугольник. Сохранённая область (`region`) и состояние
-/// `paused` не меняются, поэтому после разового перевода постоянный мониторинг
-/// не включается.
-fn recognize_one_shot(
-    engine: Option<&mut OcrEngine>,
+/// Результат попадает в общее поле перевода главного окна
+/// (`manual_result`), а исходный текст — в поле ввода и блок «Исходный текст».
+fn recognize_and_translate(
+    engine: &mut OcrEngine,
     shared: &Shared,
     job_tx: &crate::translate::worker::JobSender,
     frame: &RgbaImage,
 ) {
-    let Some(engine) = engine else {
-        shared.set_ocr_status(
-            "разовый перевод области: модели OCR ещё загружаются — повторите запрос",
-        );
-        return;
-    };
     let started = Instant::now();
     match engine.recognize(frame) {
         Ok((lines, paragraphs)) => {
@@ -949,87 +583,49 @@ fn recognize_one_shot(
                 lines = lines.len(),
                 paragraphs = paragraphs.len(),
                 text = %preview,
-                "OCR result (snip-and-translate)"
+                "OCR result (snip)"
             );
-            shared.set_ocr_status(format!(
-                "разовый перевод области: распознано за {:.0} мс · строк: {} · абзацев: {}",
-                started.elapsed().as_millis(),
-                lines.len(),
-                paragraphs.len()
-            ));
-            let mut blocks: Vec<crate::shared::OverlayItem> = paragraphs
-                .iter()
-                .map(|p| crate::shared::OverlayItem {
-                    rect: p.rect,
-                    text: p.text.clone(),
-                    source: p.text.clone(),
-                })
-                .collect();
-            blocks.sort_by_key(|b| std::cmp::Reverse(b.rect[2] as i64 * b.rect[3] as i64));
-            blocks.truncate(10);
+            let line_count = lines.len();
+            let paragraph_count = paragraphs.len();
             shared.set_ocr_result(lines, paragraphs);
+            shared.set_ocr_status(format!(
+                "распознано за {:.0} мс · строк: {line_count} · абзацев: {paragraph_count}",
+                started.elapsed().as_millis()
+            ));
             if joined.trim().is_empty() {
-                shared.set_translation_status("разовый перевод области: текст не распознан");
+                shared.set_manual_status("текст не распознан");
+                shared.set_status("На снимке области не найден текст");
                 return;
             }
-            shared.set_translation_status("разовый перевод области: перевод…");
+            {
+                let mut s = shared.lock();
+                s.manual_source = joined.clone();
+                // Тот же текст не должен уходить повторно как автоперевод.
+                s.manual_last_request = Some(joined.trim().to_string());
+                s.manual_last_edit = None;
+            }
+            shared.set_manual_status("перевод…");
+            shared.set_status("Текст распознан — перевод…");
             if job_tx
-                .send(crate::translate::worker::Job::Translate(
-                    crate::translate::worker::Payload {
-                        text: joined,
-                        blocks,
-                    },
-                ))
+                .send(crate::translate::worker::Job::TranslateText(joined))
                 .is_err()
             {
-                tracing::warn!("OCR: канал перевода закрыт — разовый перевод не отправлен");
+                tracing::warn!("OCR: канал перевода закрыт — результат не отправлен");
+                shared.set_manual_error("канал перевода закрыт");
             }
         }
         Err(e) => {
-            tracing::warn!("разовый OCR области не удался: {e:#}");
-            shared.set_ocr_status(format!("разовый OCR области: ошибка: {e:#}"));
+            tracing::warn!("OCR снимка не удался: {e:#}");
+            shared.set_ocr_status(format!("OCR ошибка: {e:#}"));
+            shared.set_status("Распознавание не удалось");
         }
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use image::Rgba;
 
-
-    fn solid(w: u32, h: u32, luma: u8) -> RgbaImage {
-        RgbaImage::from_pixel(w, h, Rgba([luma, luma, luma, 255]))
-    }
-
-    /// Горизонтальная «строка текста» на однотонном фоне.
-    fn with_text_line(mut img: RgbaImage) -> RgbaImage {
-        let (w, _h) = img.dimensions();
-        for y in 140..165 {
-            for x in 40..w.saturating_sub(40) {
-                img.put_pixel(x, y, Rgba([20, 20, 20, 255]));
-            }
-        }
-        img
-    }
-
-    /// Детерминированный «шум сжатия»: ±2 к каждому каналу каждого пикселя.
-    fn with_compression_noise(img: &RgbaImage) -> RgbaImage {
-        let mut out = img.clone();
-        let mut seed = 0x2545_F491_4F6C_DD1Du64;
-        for px in out.pixels_mut() {
-            seed = seed
-                .wrapping_mul(6_364_136_223_846_793_005)
-                .wrapping_add(1_442_695_040_888_963_407);
-            let delta = ((seed >> 33) % 5) as i32 - 2;
-            for c in 0..3 {
-                let v = px[c] as i32 + delta;
-                px[c] = v.clamp(0, 255) as u8;
-            }
-        }
-        out
-    }
 
     /// Режим «Авто» не забирает все ядра: ONNX получает не больше 4 потоков
     /// (и не ноль), чтобы OCR не мешал GUI и остальной системе.
@@ -1044,59 +640,6 @@ mod tests {
             "потоков ONNX: {}",
             default_threads()
         );
-    }
-
-    #[test]
-    fn grid_is_at_least_32_by_32_cells() {
-        let map = luma_map(&solid(64, 64, 128));
-        assert_eq!(map.len(), GRID_CELLS);
-        assert_eq!(GRID_CELLS, 32 * 32);
-    }
-
-    #[test]
-    fn luma_map_averages_pixels_inside_a_cell() {
-        // Левая половина чёрная, правая белая: ячейки левого столбца тёмные.
-        let mut img = solid(320, 320, 255);
-        for y in 0..320 {
-            for x in 0..160 {
-                img.put_pixel(x, y, Rgba([0, 0, 0, 255]));
-            }
-        }
-        let map = luma_map(&img);
-        let left = map[GRID_SIDE / 2 * GRID_SIDE];
-        let right = map[GRID_SIDE / 2 * GRID_SIDE + GRID_SIDE - 1];
-        assert!(left < 20, "left={left}");
-        assert!(right > 235, "right={right}");
-    }
-
-    #[test]
-    fn changed_text_line_is_detected() {
-        let base = solid(640, 360, 240);
-        let text = with_text_line(base.clone());
-        let before = luma_map(&base);
-        let after = luma_map(&text);
-        assert!(!frame_changed(&before, &before));
-        assert!(frame_changed(&before, &after));
-    }
-
-    #[test]
-    fn compression_noise_is_ignored() {
-        let base = solid(640, 360, 240);
-        let noisy = with_compression_noise(&base);
-        let before = luma_map(&base);
-        let after = luma_map(&noisy);
-        let (changed, max_diff) = diff_cells(&before, &after);
-        assert!(max_diff <= CELL_DIFF_THRESHOLD, "max_diff={max_diff}");
-        assert!(!frame_changed(&before, &after), "changed={changed}");
-    }
-
-    #[test]
-    fn auto_interval_gate_defers_then_releases() {
-        assert!(auto_due(None, 500));
-        let now = Instant::now();
-        assert!(!auto_due(Some(now), 500));
-        let past = now.checked_sub(Duration::from_millis(600)).expect("instant");
-        assert!(auto_due(Some(past), 500));
     }
 
     /// Батчинг распознавателя: похожие ширины попадают в один прогон, каждая
@@ -1293,58 +836,4 @@ mod tests {
         const { assert!(REC_MIN_CONF >= 0.45) };
     }
 
-    /// Пересечение прямоугольника окна с кадром считается в локальных
-    /// координатах кадра и обрезается по его границам.
-    #[test]
-    fn window_intersection_is_clamped_to_the_frame() {
-        // Окно целиком внутри кадра (origin кадра — (100, 100)).
-        assert_eq!(
-            window_intersection((200, 200), (100, 100), [120, 130, 40, 30], 0),
-            Some([20, 30, 40, 30])
-        );
-        // Запас расширяет область, но не выходит за край кадра.
-        assert_eq!(
-            window_intersection((200, 200), (0, 0), [0, 0, 40, 30], 3),
-            Some([0, 0, 43, 33])
-        );
-        // Окно, прижатое к правому нижнему краю, обрезается по кадру.
-        assert_eq!(
-            window_intersection((200, 200), (0, 0), [180, 190, 100, 100], 3),
-            Some([177, 187, 23, 13])
-        );
-        // Окно вне кадра — пересечения нет.
-        assert_eq!(
-            window_intersection((200, 200), (0, 0), [500, 500, 40, 40], 0),
-            None
-        );
-        // Нулевые/отрицательные размеры окна игнорируются.
-        assert_eq!(
-            window_intersection((200, 200), (0, 0), [10, 10, 0, 40], 0),
-            None
-        );
-    }
-
-    /// Маскирование закрашивает пересекающуюся часть кадра нейтральным серым, а
-    /// фон вокруг неё остаётся нетронутым (детектор эти окна уже не увидит).
-    #[test]
-    fn mask_blanks_the_overlapping_window_region() {
-        let mut frame = solid(100, 80, 0xFF);
-        let masked = mask_mst_windows(&mut frame, (0, 0), &[[20, 10, 40, 30]], 0);
-        assert_eq!(masked, 1);
-        // Внутри окна — серый 0x80.
-        assert_eq!(frame.get_pixel(30, 20).0, MST_MASK_COLOR);
-        assert_eq!(frame.get_pixel(59, 39).0, MST_MASK_COLOR);
-        // За пределами окна фон не изменился.
-        assert_eq!(frame.get_pixel(10, 5).0, [0xFF, 0xFF, 0xFF, 0xFF]);
-        assert_eq!(frame.get_pixel(70, 60).0, [0xFF, 0xFF, 0xFF, 0xFF]);
-    }
-
-    /// Окно вне кадра ничего не маскирует и не портит кадр.
-    #[test]
-    fn mask_skips_windows_outside_the_frame() {
-        let mut frame = solid(64, 64, 0x20);
-        let masked = mask_mst_windows(&mut frame, (1000, 1000), &[[10, 10, 40, 40]], 3);
-        assert_eq!(masked, 0);
-        assert!(frame.pixels().all(|p| p.0 == [0x20, 0x20, 0x20, 0xFF]));
-    }
 }

@@ -21,8 +21,15 @@ pub fn det_input_size(width: u32, height: u32, limit: u32) -> (u32, u32) {
     (nw.max(32), nh.max(32))
 }
 
-/// Build a normalised NCHW `f32` detection tensor plus the scale factors that
-/// map a detected box back to the original image coordinates.
+/// Нормализация детектора: ImageNet mean/std, как в PaddleOCR/RapidOCR.
+///
+/// Порядок каналов — BGR (кадр читается как в OpenCV), поэтому средние и
+/// разбросы применяются к плоскостям B, G, R именно в этом порядке.
+pub const DET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
+pub const DET_STD: [f32; 3] = [0.229, 0.224, 0.225];
+
+/// Normalised NCHW `f32` detection tensor plus the scale factors that map a
+/// detected box back to the original image coordinates.
 ///
 /// Returns `(data, net_w, net_h, scale_x, scale_y)`.
 pub fn to_det_tensor(img: &RgbaImage, limit: u32) -> (Vec<f32>, u32, u32, f32, f32) {
@@ -35,11 +42,12 @@ pub fn to_det_tensor(img: &RgbaImage, limit: u32) -> (Vec<f32>, u32, u32, f32, f
     for y in 0..fh {
         for x in 0..fw {
             let px = resized.get_pixel(x as u32, y as u32);
-            // PP-OCR (PaddleOCR) reads frames with OpenCV, i.e. BGR. Our frames
-            // are RGBA, so write the planes in BGR order (R↔B swapped).
+            // PP-OCR (PaddleOCR) читает кадры через OpenCV, то есть BGR: наши
+            // кадры RGBA, поэтому плоскости пишутся в порядке BGR (R↔B).
             for c in 0..3 {
                 let v = px[2 - c] as f32 / 255.0;
-                data[c * fw * fh + y * fw + x] = (v - 0.5) / 0.5;
+                // ImageNet-нормализация детектора: (v - mean) / std.
+                data[c * fw * fh + y * fw + x] = (v - DET_MEAN[c]) / DET_STD[c];
             }
         }
     }
@@ -114,6 +122,26 @@ mod tests {
         let img = RgbaImage::new(200, 100);
         let (data, nw, nh, _sx, _sy) = to_det_tensor(&img, 960);
         assert_eq!(data.len(), (3 * nw * nh) as usize);
+    }
+
+    /// Детектор нормализуется по ImageNet (mean/std), как RapidOCR/PaddleOCR:
+    /// для чистого красного пикселя каналы B и G дают (0 - mean)/std,
+    /// а R — (1 - mean)/std.
+    #[test]
+    fn det_tensor_uses_imagenet_normalisation() {
+        use image::Rgba;
+        let img = RgbaImage::from_pixel(64, 64, Rgba([255, 0, 0, 255]));
+        let (data, nw, nh, _sx, _sy) = to_det_tensor(&img, 64);
+        let plane = (nw * nh) as usize;
+        let b = data[0];
+        let g = data[plane];
+        let r = data[2 * plane];
+        assert!((b - (0.0 - DET_MEAN[0]) / DET_STD[0]).abs() < 1e-5, "B = {b}");
+        assert!((g - (0.0 - DET_MEAN[1]) / DET_STD[1]).abs() < 1e-5, "G = {g}");
+        assert!((r - (1.0 - DET_MEAN[2]) / DET_STD[2]).abs() < 1e-5, "R = {r}");
+        // Значения ImageNet, а не «(v - 0.5) / 0.5».
+        assert!((b - (-2.117_904)).abs() < 1e-3, "B = {b}");
+        assert!((r - 2.64).abs() < 0.01, "R = {r}");
     }
 
     /// Батч распознавателя: `N` плоскостей в одном тензоре (ТЗ, задача 18.1).

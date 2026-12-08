@@ -53,12 +53,6 @@ pub fn normalize_text(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Есть ли в тексте что переводить: пустые строки и строки только из знаков
-/// препинания/пробелов пропускаются (экономия запросов и памяти кэша).
-pub fn is_translatable(text: &str) -> bool {
-    text.chars().any(char::is_alphanumeric)
-}
-
 /// Build the cache key for one piece of text.
 ///
 /// Текст в ключе нормализован ([`normalize_text`]), поэтому лишний пробел от
@@ -204,17 +198,6 @@ mod tests {
         assert_eq!(c.get(&spaced).as_deref(), Some("Привет\n\nмир"));
     }
 
-    /// Пустые строки и строки только из знаков препинания не переводятся.
-    #[test]
-    fn punctuation_only_text_is_not_translatable() {
-        assert!(!is_translatable(""));
-        assert!(!is_translatable("   \n\t "));
-        assert!(!is_translatable("... — !! ??"));
-        assert!(is_translatable("Hello"));
-        assert!(is_translatable("Привет"));
-        assert!(is_translatable("日本語"));
-        assert!(is_translatable("42"));
-    }
 
     #[test]
     fn key_changes_when_glossary_changes() {

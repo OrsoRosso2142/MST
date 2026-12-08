@@ -35,18 +35,15 @@ impl Tray for TrayHandler {
             StandardItem {
                 label: label.to_string(),
                 activate: Box::new(move |this: &mut TrayHandler| {
-                    this.shared.push_command(cmd);
+                    this.shared.push_command(cmd.clone());
                 }),
                 ..Default::default()
             }
             .into()
         };
         vec![
+            item("Перевести область экрана…", Command::SnipTranslate),
             item("Показать/Скрыть окно", Command::ShowHide),
-            item("Выбрать область", Command::SelectArea),
-            item("Перевести сейчас", Command::TranslateNow),
-            item("Режим наложения", Command::ToggleOverlay),
-            item("Пауза/Старт", Command::PauseResume),
             MenuItem::Separator,
             item("Выход", Command::Quit),
         ]

@@ -1,12 +1,9 @@
-//! Async translation worker: consumes OCR text, serves from an LRU cache,
-//! cancels stale requests via `CancellationToken`, retries with exponential
-//! backoff and publishes results to the shared state.
+//! Async translation worker: consumes text (OCR области или ручной ввод),
+//! serves from an LRU cache, cancels stale requests via `CancellationToken`,
+//! retries with exponential backoff and publishes results to the shared state.
 //!
 //! The worker keeps **one HTTP client and one engine per session**: they are
 //! rebuilt only when the engine, the proxy settings or the API keys change.
-//! Overlay blocks are translated with a single batched request (a numbered list
-//! for LLM engines, a sentinel separator for the others) and not translated at
-//! all while the overlay is hidden.
 
 use std::sync::mpsc::Receiver;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -22,23 +19,14 @@ use super::{
 };
 use crate::config::{Config, ProxyConfig, Store, TranslateConfig};
 use crate::secrets::Secrets;
-use crate::shared::{OverlayItem, Shared};
-
-/// Text to translate plus the boxes to fill the overlay with.
-pub struct Payload {
-    /// Joined text of all paragraphs (result window + history).
-    pub text: String,
-    /// Up to a handful of paragraphs with their source boxes, for the overlay.
-    pub blocks: Vec<crate::shared::OverlayItem>,
-}
+use crate::shared::Shared;
 
 /// A job for the worker.
 pub enum Job {
-    /// Translate text (and produce overlay blocks).
-    Translate(Payload),
-    /// Перевести произвольный текст из окна ручного перевода (без OCR и
-    /// оверлея); результат пишется в поля окна ручного перевода.
-    TranslateManual(String),
+    /// Перевести текст: распознанный со снимка области (`--snip-translate`) или
+    /// введённый вручную. Результат пишется в общее поле перевода
+    /// ([`crate::shared::State::manual_result`]) и в историю.
+    TranslateText(String),
     /// "Проверить подключение".
     Check,
     /// "Проверить прокси".
@@ -209,20 +197,6 @@ fn end_manual_translating(shared: &Shared, task: u64) {
     }
 }
 
-/// True while `task` is still the newest main translation task.
-///
-/// Cancellation of the `CancellationToken` is the first line of defence; this
-/// generation check closes the race where a cancelled task resumes between the
-/// cancellation and the next write to [`Shared`].
-fn current_translation_task(shared: &Shared, task: u64) -> bool {
-    if shared.lock().translation_generation == task {
-        true
-    } else {
-        tracing::debug!(task, "результат устаревшей задачи перевода проигнорирован");
-        false
-    }
-}
-
 /// True while `task` is still the newest manual translation task.
 fn current_manual_task(shared: &Shared, task: u64) -> bool {
     if shared.lock().manual_generation == task {
@@ -233,47 +207,31 @@ fn current_manual_task(shared: &Shared, task: u64) -> bool {
     }
 }
 
-/// Publish a main translation result only if `task` still owns the generation.
+/// Publish a translation result only if `task` still owns the generation.
 ///
 /// Проверка поколения и запись выполняются под одним мьютексом, поэтому
 /// устаревшая задача не может перезаписать более новый перевод даже в гонке.
-fn publish_translation_result(
-    shared: &Shared,
-    task: u64,
-    text: String,
-    engine: String,
-    cached: bool,
-) -> bool {
-    let mut state = shared.lock();
-    if state.translation_generation != task {
-        tracing::debug!(task, "результат устаревшей задачи перевода проигнорирован");
-        return false;
-    }
-    state.translation = Some(text);
-    state.translation_engine = engine;
-    state.translation_status = if cached {
-        "из кэша".to_owned()
-    } else {
-        "готово".to_owned()
-    };
-    state.translation_error = None;
-    true
-}
-
-/// Publish a manual translation result only if `task` still owns the generation.
+/// Результат попадает и в поле перевода (`manual_result`), и в «последний
+/// перевод» (`translation`) для окна результата, а `result_ready` просит UI
+/// показать это окно, если главное окно скрыто в трее.
 fn publish_manual_result(shared: &Shared, task: u64, text: String, engine: String) -> bool {
     let mut state = shared.lock();
     if state.manual_generation != task {
-        tracing::debug!(task, "результат устаревшей ручной задачи проигнорирован");
+        tracing::debug!(task, "результат устаревшей задачи перевода проигнорирован");
         return false;
     }
-    state.manual_result = Some(text);
+    state.manual_result = Some(text.clone());
     state.manual_status = if engine.is_empty() {
         "готово".to_owned()
     } else {
         format!("готово · {engine}")
     };
     state.manual_error = None;
+    state.translation = Some(text);
+    state.translation_engine = engine;
+    state.translation_status = "готово".to_owned();
+    state.translation_error = None;
+    state.result_ready = true;
     true
 }
 
@@ -313,16 +271,10 @@ pub fn spawn(shared: Shared, store: Arc<Store>, secrets: Arc<Secrets>, rx: Recei
                 let ctx = ctx.clone();
                 // Поколение задачи выдаётся атомарно: более новая задача
                 // отменяет право старых записывать результат в Shared.
-                let task = match job {
-                    Job::TranslateManual(_) => ctx.shared.next_manual_task(),
-                    _ => ctx.shared.next_translation_task(),
-                };
+                let task = ctx.shared.next_manual_task();
                 match job {
-                    Job::Translate(payload) => {
-                        rt.spawn(translate_job(ctx, payload, token, task));
-                    }
-                    Job::TranslateManual(text) => {
-                        rt.spawn(translate_manual_job(ctx, text, token, task));
+                    Job::TranslateText(text) => {
+                        rt.spawn(translate_text_job(ctx, text, token, task));
                     }
                     Job::Check => {
                         rt.spawn(check_job(ctx, token, task));
@@ -339,153 +291,6 @@ pub fn spawn(shared: Shared, store: Arc<Store>, secrets: Arc<Secrets>, rx: Recei
     }
 }
 
-async fn translate_job(ctx: Ctx, payload: Payload, token: CancellationToken, task: u64) {
-    let text = payload.text.trim().to_string();
-    if text.is_empty() {
-        return;
-    }
-    // Задача могла устареть ещё до первого запроса (новый текст/разовый
-    // перевод пришёл раньше) — ничего не публикуем и не шлём в сеть.
-    if !ctx.shared.is_current_translation_task(task) || !current_translation_task(&ctx.shared, task) {
-        return;
-    }
-    let snapshot = ctx.store.snapshot();
-    let source_lang = crate::config::effective_source(&snapshot).to_owned();
-    let cfg = snapshot.translate;
-    if glossary::is_ignored(&text, &cfg.ignore) {
-        if current_translation_task(&ctx.shared, task) {
-            ctx.shared.set_translation_status("строка в игнор-листе");
-        }
-        return;
-    }
-    // Язык оригинала совпадает с языком перевода: движку нечего переводить,
-    // в кэш ничего не пишем (иначе «ru → ru» навсегда занял бы ключ).
-    if crate::config::same_language(&source_lang, &cfg.target_lang) {
-        if current_translation_task(&ctx.shared, task) {
-            ctx.shared
-                .set_translation_status("язык оригинала совпадает с языком перевода");
-        }
-        return;
-    }
-
-    let password = ctx.secrets.get("proxy_password").unwrap_or_default();
-    let keys = ApiKeys::resolve(&cfg, &ctx.secrets);
-    let engine = {
-        let mut slot = ctx
-            .session
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match ensure_session(
-            &mut slot,
-            &cfg,
-            &snapshot.proxy,
-            &password,
-            &keys,
-            &ctx.secrets,
-        ) {
-            Ok(engine) => engine,
-            Err(e) => {
-                ctx.shared.set_translation_error(format!("HTTP-клиент: {e:#}"));
-                return;
-            }
-        }
-    };
-    let glossary_hash = cache::glossary_hash(&cfg.glossary);
-    let key = cache::key(
-        &cfg.engine,
-        &source_lang,
-        &cfg.target_lang,
-        &glossary_hash,
-        &text,
-    );
-
-    if let Some(hit) = ctx
-        .cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&key)
-    {
-        if publish_translation_result(
-            &ctx.shared,
-            task,
-            hit.clone(),
-            engine.name().to_string(),
-            true,
-        ) {
-            ctx.shared
-                .push_history(text.clone(), hit, engine.name().to_string(), true);
-        }
-    } else {
-        let prepared = glossary::apply(&text, &cfg.glossary);
-        if !current_translation_task(&ctx.shared, task) {
-            return;
-        }
-        begin_translating(&ctx.shared, task);
-        if current_translation_task(&ctx.shared, task) {
-            ctx.shared
-                .set_translation_status(format!("перевод через {}…", engine.name()));
-        }
-        let result = translate_with_retry(
-            engine.as_ref(),
-            &prepared,
-            &cfg,
-            &source_lang,
-            &token,
-        )
-        .await;
-        end_translating(&ctx.shared, task);
-        match result {
-            Ok(tr) => {
-                tracing::info!(engine = %tr.engine, detected = ?tr.detected, "translation ok");
-                let final_text = glossary::apply(&tr.text, &cfg.glossary);
-                ctx.cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .put(key, final_text.clone());
-                if publish_translation_result(
-                    &ctx.shared,
-                    task,
-                    final_text.clone(),
-                    engine.name().to_string(),
-                    false,
-                ) {
-                    ctx.shared.push_history(
-                        text.clone(),
-                        final_text,
-                        engine.name().to_string(),
-                        false,
-                    );
-                }
-            }
-            Err(_) if token.is_cancelled() => {
-                if current_translation_task(&ctx.shared, task) {
-                    ctx.shared
-                        .set_translation_status("запрос отменён (появился новый текст)");
-                }
-            }
-            Err(e) => {
-                // Сырой HTML от Google (HTTP 429) в интерфейс не выводится.
-                if current_translation_task(&ctx.shared, task) {
-                    ctx.shared
-                        .set_translation_error(sanitize_error(&format!("{e:#}")));
-                }
-            }
-        }
-    }
-
-    // Overlay blocks: one batched request at most.
-    let blocks = BlockCtx {
-        shared: &ctx.shared,
-        cache: &ctx.cache,
-        engine: engine.as_ref(),
-        cfg: &cfg,
-        source_lang: &source_lang,
-        glossary_hash: &glossary_hash,
-        numbered: EngineKind::parse(&cfg.engine) == EngineKind::OpenRouter,
-        task,
-    };
-    translate_blocks(&blocks, &payload.blocks, &token).await;
-}
 
 /// Перевести текст из окна ручного перевода.
 ///
@@ -493,7 +298,7 @@ async fn translate_job(ctx: Ctx, payload: Payload, token: CancellationToken, tas
 /// LRU‑кэш, глоссарий и игнор‑лист), но результат публикуется в поля
 /// [`crate::shared::State::manual_result`] / `manual_status` и не затрагивает
 /// оверлей и основной результат распознавания экрана.
-async fn translate_manual_job(ctx: Ctx, text: String, token: CancellationToken, task: u64) {
+async fn translate_text_job(ctx: Ctx, text: String, token: CancellationToken, task: u64) {
     let text = text.trim().to_string();
     if text.is_empty() {
         if current_manual_task(&ctx.shared, task) {
@@ -611,289 +416,6 @@ async fn manual_translate_core(
     Ok((final_text, engine.name().to_string(), false))
 }
 
-/// Separator for batched block requests to non-LLM engines.
-///
-/// `␞` (U+241E, "symbol for record separator") is passed through machine
-/// translation services unchanged, unlike a run of ordinary punctuation.
-const BLOCK_SEPARATOR: &str = "\n\u{241e}\n";
-
-/// Maximum number of overlay blocks translated in one request.
-const MAX_BATCH_BLOCKS: usize = 10;
-
-/// One overlay block on its way through the cache/engine.
-struct Block {
-    rect: [i32; 4],
-    /// Original OCR text (kept for "Показывать исходный текст").
-    source: String,
-    /// Source text after the source-side glossary pass.
-    prepared: String,
-    key: String,
-    translated: Option<String>,
-}
-
-/// Borrowed inputs shared by the block helpers.
-struct BlockCtx<'a> {
-    shared: &'a Shared,
-    cache: &'a Arc<Mutex<LruCache>>,
-    engine: &'a dyn Translator,
-    cfg: &'a TranslateConfig,
-    source_lang: &'a str,
-    glossary_hash: &'a str,
-    /// LLM engines get a numbered list, everything else a sentinel separator.
-    numbered: bool,
-    /// Поколение задачи: устаревшая задача не публикует блоки оверлея.
-    task: u64,
-}
-
-/// Translate overlay blocks and publish the plates.
-///
-/// Cached blocks cost nothing; the remaining ones are translated with **one**
-/// batched request. Only if that reply cannot be split back into the expected
-/// number of blocks are they translated one by one (each with retries). While
-/// the overlay is hidden nothing is translated at all.
-async fn translate_blocks(ctx: &BlockCtx<'_>, blocks: &[OverlayItem], token: &CancellationToken) {
-    if blocks.is_empty()
-        || token.is_cancelled()
-        || !ctx.shared.is_current_translation_task(ctx.task)
-        || !current_translation_task(ctx.shared, ctx.task)
-    {
-        return;
-    }
-    // Оверлей не показан — по отдельным блокам переводить нечего.
-    if !ctx.shared.overlay_enabled() {
-        return;
-    }
-
-    let mut items: Vec<Block> = Vec::new();
-    for block in blocks.iter().take(MAX_BATCH_BLOCKS) {
-        if token.is_cancelled() || !current_translation_task(ctx.shared, ctx.task) {
-            break;
-        }
-        let src = block.text.trim();
-        if !super::cache::is_translatable(src) {
-            continue;
-        }
-        let prepared = glossary::apply(src, &ctx.cfg.glossary);
-        let key = cache::key(
-            &ctx.cfg.engine,
-            ctx.source_lang,
-            &ctx.cfg.target_lang,
-            ctx.glossary_hash,
-            src,
-        );
-        let translated = ctx
-            .cache
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get(&key);
-        items.push(Block {
-            rect: block.rect,
-            source: block.source.clone(),
-            prepared,
-            key,
-            translated,
-        });
-    }
-
-    let missing: Vec<usize> = items
-        .iter()
-        .enumerate()
-        .filter(|(_, block)| block.translated.is_none())
-        .map(|(idx, _)| idx)
-        .collect();
-
-    if !missing.is_empty() {
-        let batch = if missing.len() > 1 {
-            translate_batch(ctx, &items, &missing, token).await
-        } else {
-            None
-        };
-        match batch {
-            Some(translations) => {
-                for (&idx, text) in missing.iter().zip(translations) {
-                    store_block(ctx, &mut items[idx], text);
-                }
-            }
-            None => {
-                // Один блок или неразборчивый пакетный ответ: переводим по
-                // одному, с повторами и нарастающей задержкой.
-                for &idx in &missing {
-                    if token.is_cancelled() {
-                        break;
-                    }
-                    if let Some(text) = translate_block(ctx, &items[idx].prepared, token).await {
-                        store_block(ctx, &mut items[idx], text);
-                    }
-                }
-            }
-        }
-    }
-
-    let overlay: Vec<OverlayItem> = items
-        .iter()
-        .filter_map(|block| {
-            block.translated.as_ref().map(|text| OverlayItem {
-                rect: block.rect,
-                text: text.clone(),
-                source: block.source.clone(),
-            })
-        })
-        .collect();
-    if !overlay.is_empty() {
-        let mut state = ctx.shared.lock();
-        if state.translation_generation != ctx.task {
-            return;
-        }
-        tracing::info!(blocks = overlay.len(), "overlay updated");
-        state.overlay_items = overlay;
-    }
-}
-
-/// Translate a single block (retries included); `None` on failure/cancel.
-async fn translate_block(
-    ctx: &BlockCtx<'_>,
-    text: &str,
-    token: &CancellationToken,
-) -> Option<String> {
-    translate_with_retry(ctx.engine, text, ctx.cfg, ctx.source_lang, token)
-        .await
-        .ok()
-        .map(|tr| tr.text)
-}
-
-/// Translate all missing blocks in one request.
-///
-/// Returns `None` when the request failed, was cancelled, or the reply cannot be
-/// split back into the same number of blocks.
-async fn translate_batch(
-    ctx: &BlockCtx<'_>,
-    blocks: &[Block],
-    missing: &[usize],
-    token: &CancellationToken,
-) -> Option<Vec<String>> {
-    let batch: Vec<&Block> = missing.iter().map(|&idx| &blocks[idx]).collect();
-    let request = if ctx.numbered {
-        numbered_list(&batch)
-    } else {
-        separated_list(&batch)
-    };
-    let reply = translate_with_retry(ctx.engine, &request, ctx.cfg, ctx.source_lang, token)
-        .await
-        .ok()?
-        .text;
-    if ctx.numbered {
-        parse_numbered(&reply, batch.len())
-    } else {
-        parse_separated(&reply, batch.len())
-    }
-}
-
-/// Apply the target-side glossary pass, cache the result and keep it.
-fn store_block(ctx: &BlockCtx<'_>, block: &mut Block, translated: String) {
-    let final_text = glossary::apply(&translated, &ctx.cfg.glossary);
-    ctx.cache
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .put(block.key.clone(), final_text.clone());
-    block.translated = Some(final_text);
-}
-
-/// `1. first\n2. second` — an ordered list survives most LLM replies intact.
-fn numbered_list(blocks: &[&Block]) -> String {
-    blocks
-        .iter()
-        .enumerate()
-        .map(|(i, block)| format!("{}. {}", i + 1, block.prepared))
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// `first\n␞\nsecond` — sentinel-separated batch for non-LLM engines.
-fn separated_list(blocks: &[&Block]) -> String {
-    blocks
-        .iter()
-        .map(|block| block.prepared.as_str())
-        .collect::<Vec<_>>()
-        .join(BLOCK_SEPARATOR)
-}
-
-/// Split a numbered-list reply back into `expected` translations.
-///
-/// Маркером нового элемента считается только номер, строго равный следующему
-/// ожидаемому по порядку (`1`, затем `2`, …). Любая другая строка с числом —
-/// повтор номера, номер из текста, пункт вне порядка — продолжение текущего
-/// элемента, поэтому подписи блоков никогда не «съезжают». Если найдены не все
-/// элементы или хотя бы один пуст, возвращается `None` (вызывающий переводит
-/// блоки по одному).
-fn parse_numbered(reply: &str, expected: usize) -> Option<Vec<String>> {
-    if expected == 0 {
-        return None;
-    }
-    let mut out: Vec<String> = vec![String::new(); expected];
-    let mut next = 1usize;
-    let mut current: Option<usize> = None;
-    for line in reply.lines() {
-        let trimmed = line.trim();
-        if let Some((number, rest)) = split_number(trimmed)
-            && number == next
-            && next <= expected
-        {
-            let idx = number - 1;
-            push_piece(&mut out[idx], rest);
-            current = Some(idx);
-            next += 1;
-            continue;
-        }
-        if let Some(idx) = current {
-            push_piece(&mut out[idx], trimmed);
-        }
-    }
-    if next > expected && out.iter().all(|text| !text.is_empty()) {
-        Some(out)
-    } else {
-        None
-    }
-}
-
-/// `"12. text"` / `"12) text"` → `(12, "text")`.
-fn split_number(line: &str) -> Option<(usize, &str)> {
-    let digits: String = line.chars().take_while(char::is_ascii_digit).collect();
-    let rest = line.get(digits.len()..)?;
-    let rest = rest.strip_prefix('.').or_else(|| rest.strip_prefix(')'))?;
-    Some((digits.parse().ok()?, rest))
-}
-
-/// Split a sentinel-separated reply back into `expected` translations.
-fn parse_separated(reply: &str, expected: usize) -> Option<Vec<String>> {
-    let parts: Vec<String> = reply.split('\u{241e}').map(tidy).collect();
-    if parts.len() == expected && parts.iter().all(|part| !part.is_empty()) {
-        Some(parts)
-    } else {
-        None
-    }
-}
-
-/// Append `piece` to `out`, separating non-empty pieces with a space.
-fn push_piece(out: &mut String, piece: &str) {
-    let piece = tidy(piece);
-    if piece.is_empty() {
-        return;
-    }
-    if !out.is_empty() {
-        out.push(' ');
-    }
-    out.push_str(&piece);
-}
-
-/// Strip the markdown emphasis LLMs sometimes wrap a whole line in.
-fn tidy(text: &str) -> String {
-    text.trim()
-        .trim_matches('*')
-        .trim_matches('`')
-        .trim()
-        .to_string()
-}
-
 async fn check_job(ctx: Ctx, token: CancellationToken, task: u64) {
     let snapshot = ctx.store.snapshot();
     let source_lang = crate::config::effective_source(&snapshot).to_owned();
@@ -925,7 +447,7 @@ async fn check_job(ctx: Ctx, token: CancellationToken, task: u64) {
         .set_translation_status(format!("проверка подключения ({})…", engine.name()));
     let result = engine.check(&source_lang, &cfg.target_lang, &token).await;
     end_translating(&ctx.shared, task);
-    if !current_translation_task(&ctx.shared, task) {
+    if !current_manual_task(&ctx.shared, task) {
         return;
     }
     match result {
@@ -959,7 +481,7 @@ async fn check_proxy_job(ctx: Ctx, token: CancellationToken, task: u64) {
         } => r,
     };
     end_translating(&ctx.shared, task);
-    if !current_translation_task(&ctx.shared, task) {
+    if !current_manual_task(&ctx.shared, task) {
         return;
     }
     match result {
@@ -1179,14 +701,6 @@ mod tests {
             attempts: 3,
             initial: Duration::from_millis(1),
             factor: 2,
-        }
-    }
-
-    fn overlay_block(text: &str, y: i32) -> OverlayItem {
-        OverlayItem {
-            rect: [0, y, 100, 20],
-            text: text.to_string(),
-            source: text.to_string(),
         }
     }
 
@@ -1465,258 +979,6 @@ mod tests {
         assert_ne!(base, session_key(&cfg, &proxy, "hunter2", &keys));
     }
 
-    /// Оверлей выключен — блоки не переводятся вовсе (ТЗ, задача 13.2).
-    #[tokio::test]
-    async fn blocks_are_skipped_while_the_overlay_is_hidden() {
-        let shared = Shared::new();
-        let lru = Arc::new(Mutex::new(LruCache::new(8)));
-        let engine = Fake::new(0);
-        let cfg = TranslateConfig::default();
-        let hash = cache::glossary_hash(&cfg.glossary);
-        let ctx = BlockCtx {
-            shared: &shared,
-            cache: &lru,
-            engine: &engine,
-            cfg: &cfg,
-            source_lang: "en",
-            glossary_hash: &hash,
-            numbered: false,
-            task: 0,
-        };
-        let token = CancellationToken::new();
-        let blocks = vec![overlay_block("hello", 0), overlay_block("world", 40)];
-        translate_blocks(&ctx, &blocks, &token).await;
-
-        assert_eq!(engine.calls(), 0, "блоки переведены при скрытом оверлее");
-        assert!(shared.lock().overlay_items.is_empty());
-    }
-
-    /// Включённый оверлей: несколько блоков — один пакетный запрос.
-    #[tokio::test]
-    async fn blocks_are_translated_in_one_batched_request() {
-        let shared = Shared::new();
-        shared.set_overlay_enabled(true);
-        let lru = Arc::new(Mutex::new(LruCache::new(8)));
-        let engine = Fake::new(0);
-        let cfg = TranslateConfig::default();
-        let hash = cache::glossary_hash(&cfg.glossary);
-        let ctx = BlockCtx {
-            shared: &shared,
-            cache: &lru,
-            engine: &engine,
-            cfg: &cfg,
-            source_lang: "en",
-            glossary_hash: &hash,
-            numbered: false,
-            task: 0,
-        };
-        let token = CancellationToken::new();
-        let blocks = vec![
-            overlay_block("hello", 0),
-            overlay_block("world", 40),
-            overlay_block("again", 80),
-        ];
-        translate_blocks(&ctx, &blocks, &token).await;
-
-        assert_eq!(engine.calls(), 1, "ожидался один пакетный запрос");
-        let items = shared.lock().overlay_items.clone();
-        assert_eq!(items.len(), 3);
-        assert_eq!(items[0].rect, [0, 0, 100, 20]);
-        assert_eq!(items[0].source, "hello");
-    }
-
-    /// Второй прогон блоков обслуживается кэшем (без сети).
-    #[tokio::test]
-    async fn cached_blocks_do_not_hit_the_network_again() {
-        let shared = Shared::new();
-        shared.set_overlay_enabled(true);
-        let lru = Arc::new(Mutex::new(LruCache::new(8)));
-        let engine = Fake::new(0);
-        let cfg = TranslateConfig::default();
-        let hash = cache::glossary_hash(&cfg.glossary);
-        let ctx = BlockCtx {
-            shared: &shared,
-            cache: &lru,
-            engine: &engine,
-            cfg: &cfg,
-            source_lang: "en",
-            glossary_hash: &hash,
-            numbered: false,
-            task: 0,
-        };
-        let token = CancellationToken::new();
-        let blocks = vec![overlay_block("hello", 0), overlay_block("world", 40)];
-        translate_blocks(&ctx, &blocks, &token).await;
-        assert_eq!(engine.calls(), 1);
-        translate_blocks(&ctx, &blocks, &token).await;
-        assert_eq!(engine.calls(), 1, "кэш не сработал");
-    }
-
-    /// Пакетная отправка: нумерованный список для LLM и разделитель для
-    /// остальных движков.
-    #[test]
-    fn batch_requests_use_numbering_or_a_separator() {
-        let blocks = [
-            Block {
-                rect: [0, 0, 10, 10],
-                source: "a".to_string(),
-                prepared: "first".to_string(),
-                key: "k1".to_string(),
-                translated: None,
-            },
-            Block {
-                rect: [0, 20, 10, 10],
-                source: "b".to_string(),
-                prepared: "second".to_string(),
-                key: "k2".to_string(),
-                translated: None,
-            },
-        ];
-        let refs: Vec<&Block> = blocks.iter().collect();
-        assert_eq!(numbered_list(&refs), "1. first\n2. second");
-        assert_eq!(
-            separated_list(&refs),
-            format!("first{BLOCK_SEPARATOR}second")
-        );
-    }
-
-    /// Ответ LLM в виде нумерованного списка разбирается обратно по блокам.
-    #[test]
-    fn numbered_reply_is_split_back_into_blocks() {
-        let reply = "1. Привет\n2. **Мир**\nпродолжение\n3) Конец";
-        let parts = parse_numbered(reply, 3).expect("ответ должен разобраться");
-        assert_eq!(parts, ["Привет", "Мир продолжение", "Конец"]);
-    }
-
-    /// Пропущенный пункт — сигнал переводить блоки по одному.
-    #[test]
-    fn numbered_reply_with_a_missing_item_is_rejected() {
-        assert!(parse_numbered("1. one\n3. three", 3).is_none());
-    }
-
-    /// Ответ с разделителем разбирается обратно по блокам.
-    #[test]
-    fn separated_reply_is_split_back_into_blocks() {
-        let reply = format!("один{BLOCK_SEPARATOR}два{BLOCK_SEPARATOR}три");
-        let parts = parse_separated(&reply, 3).expect("ответ должен разобраться");
-        assert_eq!(parts, ["один", "два", "три"]);
-        assert!(parse_separated("один", 2).is_none());
-    }
-
-    /// Несовпадение числа разделителей (или пустая часть) — сигнал переводить
-    /// блоки по одному.
-    #[test]
-    fn separated_reply_with_a_wrong_part_count_is_rejected() {
-        let reply = format!("один{BLOCK_SEPARATOR}два{BLOCK_SEPARATOR}три");
-        assert!(parse_separated(&reply, 2).is_none(), "лишняя часть принята");
-        assert!(parse_separated(&reply, 4).is_none(), "недостача принята");
-        let empty_part = format!("один{BLOCK_SEPARATOR}   ");
-        assert!(parse_separated(&empty_part, 2).is_none(), "пустая часть принята");
-    }
-
-    /// Корректный список из трёх пунктов разбирается целиком.
-    #[test]
-    fn numbered_reply_with_three_items_is_parsed() {
-        let parts = parse_numbered("1. один\n2. два\n3. три", 3).expect("ответ должен разобраться");
-        assert_eq!(parts, ["один", "два", "три"]);
-    }
-
-    /// Многострочный пункт склеивается, а не превращается в новый элемент.
-    #[test]
-    fn numbered_reply_keeps_a_multiline_item() {
-        let reply = "1. первая строка\nвторая строка\n2. второй пункт";
-        let parts = parse_numbered(reply, 2).expect("ответ должен разобраться");
-        assert_eq!(parts, ["первая строка вторая строка", "второй пункт"]);
-    }
-
-    /// Строка «2. текст» внутри первого элемента — продолжение, а не маркер:
-    /// второго пункта не ожидается, поэтому нумерация не «съезжает».
-    #[test]
-    fn numbered_line_inside_an_item_is_a_continuation() {
-        let parts = parse_numbered("1. Первый\n2. текст внутри первого", 1)
-            .expect("ответ должен разобраться");
-        assert_eq!(parts, ["Первый 2. текст внутри первого"]);
-    }
-
-    /// Номер вне порядка (пропуск, повтор) не становится маркером; неполный
-    /// список отвергается целиком.
-    #[test]
-    fn out_of_order_number_is_not_a_marker() {
-        // «3.» раньше «2.» — продолжение первого элемента, пункт 2 потерян.
-        assert!(parse_numbered("1. один\n3. три\n2. два", 3).is_none());
-        // Повтор номера — продолжение второго элемента.
-        let parts = parse_numbered("1. один\n2. два\n2. ещё\n3. три", 3)
-            .expect("ответ должен разобраться");
-        assert_eq!(parts, ["один", "два 2. ещё", "три"]);
-    }
-
-    /// Неразборчивый пакетный ответ LLM → откат на поштучный перевод каждого
-    /// блока (с повторами), а не потеря перевода.
-    #[tokio::test]
-    async fn unparsable_numbered_reply_falls_back_to_single_blocks() {
-        let shared = Shared::new();
-        shared.set_overlay_enabled(true);
-        let lru = Arc::new(Mutex::new(LruCache::new(8)));
-        let engine = Fake::new(0);
-        let cfg = TranslateConfig::default();
-        let hash = cache::glossary_hash(&cfg.glossary);
-        let ctx = BlockCtx {
-            shared: &shared,
-            cache: &lru,
-            engine: &engine,
-            cfg: &cfg,
-            source_lang: "en",
-            glossary_hash: &hash,
-            numbered: true,
-            task: 0,
-        };
-        let token = CancellationToken::new();
-        let blocks = vec![overlay_block("hello", 0), overlay_block("world", 40)];
-        translate_blocks(&ctx, &blocks, &token).await;
-
-        // Один пакетный запрос («[1. hello / 2. world]» не разбирается) + два
-        // поштучных.
-        assert_eq!(engine.calls(), 3, "нет отката на поштучный перевод");
-        let items = shared.lock().overlay_items.clone();
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].text, "[hello]");
-        assert_eq!(items[1].text, "[world]");
-    }
-
-    /// Устаревшая задача перевода не перезаписывает результат более новой.
-    #[test]
-    fn stale_translation_task_cannot_overwrite_result() {
-        let shared = Shared::new();
-        let stale = shared.next_translation_task();
-        assert!(publish_translation_result(
-            &shared,
-            stale,
-            "актуальный".to_string(),
-            "engine".to_string(),
-            false
-        ));
-        let current = shared.next_translation_task();
-        assert!(
-            !publish_translation_result(
-                &shared,
-                stale,
-                "устаревший".to_string(),
-                "engine".to_string(),
-                false
-            ),
-            "устаревшая задача опубликовала результат"
-        );
-        assert_eq!(shared.lock().translation.as_deref(), Some("актуальный"));
-        assert!(publish_translation_result(
-            &shared,
-            current,
-            "новый".to_string(),
-            "engine".to_string(),
-            false
-        ));
-        assert_eq!(shared.lock().translation.as_deref(), Some("новый"));
-    }
-
     /// Устаревшая ручная задача также не перезаписывает результат.
     #[test]
     fn stale_manual_task_cannot_overwrite_result() {
@@ -1745,52 +1007,8 @@ mod tests {
         assert_eq!(shared.lock().manual_result.as_deref(), Some("новый"));
     }
 
-    /// `ru → ru`: движок не вызывается, в кэш и историю ничего не пишется, а
-    /// статус — информационный, не ошибка.
-    #[tokio::test]
-    async fn translate_job_skips_identical_source_and_target() {
-        use crate::config::Config;
-
-        let mut cfg = Config::default();
-        cfg.translate.source_lang = "ru".to_string();
-        cfg.translate.target_lang = "ru".to_string();
-        let shared = Shared::new();
-        let lru = Arc::new(Mutex::new(LruCache::new(8)));
-        let ctx = Ctx {
-            shared: shared.clone(),
-            store: Arc::new(Store::ephemeral(cfg)),
-            cache: lru.clone(),
-            secrets: Arc::new(Secrets::empty()),
-            session: Arc::new(Mutex::new(None)),
-        };
-        let payload = Payload {
-            text: "Привет, мир".to_string(),
-            blocks: vec![overlay_block("Привет", 0)],
-        };
-        translate_job(ctx, payload, CancellationToken::new(), 0).await;
-
-        let state = shared.lock();
-        assert_eq!(
-            state.translation_status,
-            "язык оригинала совпадает с языком перевода"
-        );
-        assert!(state.translation.is_none(), "движок всё-таки вызван");
-        assert!(state.translation_error.is_none(), "статус выставлен как ошибка");
-        assert!(state.history.is_empty());
-        assert!(state.overlay_items.is_empty());
-        drop(state);
-        // Ни пакетный, ни основной перевод в кэш не попали.
-        assert_eq!(
-            lru.lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .len(),
-            0,
-            "в кэш записан перевод «ru → ru»"
-        );
-    }
-
     /// Ручной перевод с совпадающими языками не вызывает движок и пишет
-    /// информационный статус в поля окна ручного перевода.
+    /// информационный статус в поле перевода.
     #[tokio::test]
     async fn manual_job_skips_identical_source_and_target() {
         use crate::config::Config;
@@ -1807,7 +1025,7 @@ mod tests {
             secrets: Arc::new(Secrets::empty()),
             session: Arc::new(Mutex::new(None)),
         };
-        translate_manual_job(ctx, "Привет, мир".to_string(), CancellationToken::new(), 0).await;
+        translate_text_job(ctx, "Привет, мир".to_string(), CancellationToken::new(), 0).await;
 
         let state = shared.lock();
         assert_eq!(
@@ -1841,7 +1059,7 @@ mod tests {
             secrets: Arc::new(Secrets::empty()),
             session: Arc::new(Mutex::new(None)),
         };
-        translate_manual_job(ctx, "   ".to_string(), CancellationToken::new(), 0).await;
+        translate_text_job(ctx, "   ".to_string(), CancellationToken::new(), 0).await;
         assert_eq!(shared.lock().manual_status, "введите текст для перевода");
         assert!(shared.lock().manual_result.is_none());
     }
