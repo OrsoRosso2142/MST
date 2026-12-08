@@ -1,21 +1,31 @@
 //! Системные горячие клавиши MST (KDE Plasma).
 //!
-//! MST 0.91 поддерживает только KDE Plasma (Wayland / X11). Системные
-//! сочетания назначаются двумя способами:
+//! MST 0.92 поддерживает только KDE Plasma (Wayland / X11). Системные
+//! сочетания назначаются тремя способами:
+//! * **в один клик из настроек** — блок «Системный шорткат KDE Plasma» на
+//!   вкладке «Горячие клавиши»: MST сам создаёт `.desktop`-действие
+//!   `~/.local/share/applications/mst-snip.desktop`, прописывает комбинацию в
+//!   `~/.config/kglobalshortcutsrc` и уведомляет демон `kglobalaccel`
+//!   ([`install_kde_shortcut`]);
 //! * **XDG GlobalShortcuts Portal** (`ashpd::desktop::global_shortcuts`) —
 //!   нативно поддерживается в KDE Plasma 6 Wayland: сочетания назначаются
 //!   системным диалогом портала, команды доходят до MST, даже когда окно
 //!   скрыто в трее;
 //! * **Параметры системы → Клавиатура → Сочетания клавиш** — пользователь
-//!   вставляет готовую команду `/полный/путь/к/MST_0.91 --snip-translate`
+//!   вставляет готовую команду `/полный/путь/к/MST_0.92 --snip-translate`
 //!   (или `--toggle`), скопированную кнопкой «Скопировать команду» на вкладке
 //!   «Настройки → Горячие клавиши».
 //!
 //! Команда запуска всегда указывает на текущий бинарник (`current_exe()`),
-//! поэтому после обновления на `MST_0.91` в системных настройках достаточно
-//! заново скопировать команду — путь в ней уже актуальный.
+//! поэтому после обновления на `MST_0.92` путь `Exec=` в уже установленном
+//! `.desktop`-файле обновляется автоматически при запуске
+//! ([`refresh_kde_shortcut_exe`]).
 
-use anyhow::{Context, Result};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+
+use anyhow::{anyhow, Context, Result};
 use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut};
 use futures_util::StreamExt;
 
@@ -26,24 +36,395 @@ use crate::shared::{Command, Shared};
 ///
 /// `current_exe()` может вернуть путь через символическую ссылку или с
 /// относительными компонентами. KDE запускает команду системного сочетания из
-/// собственного окружения, где относительный `./MST_0.91` не существует,
+/// собственного окружения, где относительный `./MST_0.92` не существует,
 /// поэтому в настройки клавиатуры обязан попадать именно канонический
-/// абсолютный путь (`/home/mine/coding/MST/MST_0.91 --snip-translate`).
+/// абсолютный путь (`/home/mine/coding/MST/MST_0.92 --snip-translate`).
 pub fn current_exe_path() -> Option<std::path::PathBuf> {
     let exe = std::env::current_exe().ok()?;
     Some(std::fs::canonicalize(&exe).unwrap_or(exe))
 }
 
-/// Абсолютный путь к текущему бинарнику в виде строки (или `MST_0.91`).
+/// Абсолютный путь к текущему бинарнику в виде строки (или `MST_0.92`).
 fn current_exe_string() -> String {
     current_exe_path()
         .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "MST_0.91".to_string())
+        .unwrap_or_else(|| "MST_0.92".to_string())
+}
+
+/// Идентификатор `.desktop`-файла действия в KDE GlobalAccel.
+pub const KDE_DESKTOP_ID: &str = "mst-snip.desktop";
+
+/// Имя действия в `.desktop`-файле и в KDE GlobalAccel.
+pub const KDE_SHORTCUT_NAME: &str = "MST: Перевести область экрана";
+
+/// Ключ действия в `kglobalshortcutsrc` (`[mst-snip.desktop] _launch=…`).
+pub const KDE_ACTION_KEY: &str = "_launch";
+
+/// Действие, на которое ставится системный шорткат KDE (перевод области).
+const KDE_ACTION_FLAG: &str = "--snip-translate";
+
+/// `~/.local/share/applications/mst-snip.desktop`.
+///
+/// Именно этот файл KDE GlobalAccel превращает в действие `mst-snip.desktop`:
+/// `X-KDE-GlobalAccel-CommandShortcut=true` разрешает повесить на него
+/// сочетание клавиш на уровне всей системы.
+pub fn kde_desktop_path() -> PathBuf {
+    dirs::data_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("applications")
+        .join(KDE_DESKTOP_ID)
+}
+
+/// `~/.config/kglobalshortcutsrc` — файл сочетаний KDE Plasma.
+pub fn kglobalshortcuts_path() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("kglobalshortcutsrc")
+}
+
+/// Привести комбинацию к нотации KDE: `Ctrl+Alt+Shift+Meta+Клавиша`.
+///
+/// Регистр и порядок модификаторов не важны (`shift+ctrl+x` → `Ctrl+Shift+X`),
+/// `print` распознаётся как `Print`. `None` — если клавиши нет вовсе
+/// (`""`, `"Ctrl+"`).
+pub fn kde_shortcut(shortcut: &str) -> Option<String> {
+    let (mut ctrl, mut alt, mut shift, mut meta) = (false, false, false, false);
+    let mut key = String::new();
+    for part in shortcut.split('+') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        match part.to_ascii_lowercase().as_str() {
+            "ctrl" | "control" => ctrl = true,
+            "alt" => alt = true,
+            "shift" => shift = true,
+            "meta" | "super" | "win" | "cmd" | "command" => meta = true,
+            _ => key = kde_key_name(part),
+        }
+    }
+    if key.is_empty() {
+        return None;
+    }
+    let mut combo = String::new();
+    for (enabled, name) in [
+        (ctrl, "Ctrl"),
+        (alt, "Alt"),
+        (shift, "Shift"),
+        (meta, "Meta"),
+    ] {
+        if enabled {
+            combo.push_str(name);
+            combo.push('+');
+        }
+    }
+    combo.push_str(&key);
+    Some(combo)
+}
+
+/// Имя клавиши в нотации Qt/KDE (`print` → `Print`, `q` → `Q`, `f1` → `F1`).
+fn kde_key_name(part: &str) -> String {
+    match part.to_ascii_lowercase().as_str() {
+        "print" | "prtsc" | "printscreen" | "sysrq" => "Print".to_owned(),
+        "esc" | "escape" => "Escape".to_owned(),
+        "space" => "Space".to_owned(),
+        "del" | "delete" => "Delete".to_owned(),
+        "ins" | "insert" => "Insert".to_owned(),
+        "pgup" | "pageup" => "PageUp".to_owned(),
+        "pgdown" | "pagedown" => "PageDown".to_owned(),
+        "return" | "enter" => "Return".to_owned(),
+        _ => {
+            let mut chars = part.chars();
+            match (chars.next(), chars.next()) {
+                // Одиночная буква/цифра — в верхнем регистре (`q` → `Q`).
+                (Some(c), None) => c.to_ascii_uppercase().to_string(),
+                // `F1`, `Home`, `F12` — как есть.
+                _ => part.to_owned(),
+            }
+        }
+    }
+}
+
+/// Аргумент `Exec=` в нотации `.desktop` (пробелы — в кавычках).
+fn exec_arg(exe: &Path) -> String {
+    let path = exe.display().to_string();
+    if path.contains(' ') {
+        format!("\"{path}\"")
+    } else {
+        path
+    }
+}
+
+/// Содержимое `mst-snip.desktop` — действия «Перевести область экрана».
+pub fn kde_desktop_entry(exe: &Path) -> String {
+    format!(
+        "[Desktop Entry]\n\
+         Type=Application\n\
+         Name={name}\n\
+         Exec={exec} {flag}\n\
+         Icon=mst\n\
+         NoDisplay=true\n\
+         X-KDE-GlobalAccel-CommandShortcut=true\n",
+        name = KDE_SHORTCUT_NAME,
+        exec = exec_arg(exe),
+        flag = KDE_ACTION_FLAG
+    )
+}
+
+/// Записать `key=value` в секцию `section` INI-файла (создать при отсутствии).
+///
+/// Секция передаётся **без** квадратных скобок (`mst-snip.desktop`,
+/// `services][mst-snip.desktop`). Существующая строка ключа заменяется,
+/// отсутствующая — добавляется в конец секции, отсутствующая секция — в конец
+/// файла. Так `kglobalshortcutsrc` правится без потери остальных сочетаний KDE.
+pub fn ini_set(contents: &str, section: &str, key: &str, value: &str) -> String {
+    let header = format!("[{section}]");
+    let mut out: Vec<String> = Vec::new();
+    let mut in_section = false;
+    let mut written = false;
+
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        let is_header = trimmed.starts_with('[') && trimmed.ends_with(']');
+        if is_header {
+            if in_section && !written {
+                out.push(format!("{key}={value}"));
+                written = true;
+            }
+            in_section = trimmed == header;
+        } else if in_section && !written {
+            if trimmed
+                .split_once('=')
+                .is_some_and(|(existing, _)| existing.trim() == key)
+            {
+                out.push(format!("{key}={value}"));
+                written = true;
+                continue;
+            }
+        }
+        out.push(line.to_string());
+    }
+
+    if !written {
+        if in_section {
+            out.push(format!("{key}={value}"));
+        } else {
+            if out.last().is_some_and(|line| !line.trim().is_empty()) {
+                out.push(String::new());
+            }
+            out.push(header);
+            out.push(format!("{key}={value}"));
+        }
+    }
+
+    let mut text = out.join("\n");
+    text.push('\n');
+    text
+}
+
+/// Прочитать значение `key` из секции `section` INI-файла.
+pub fn ini_get(contents: &str, section: &str, key: &str) -> Option<String> {
+    let header = format!("[{section}]");
+    let mut in_section = false;
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            in_section = trimmed == header;
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if let Some((existing, value)) = trimmed.split_once('=')
+            && existing.trim() == key
+        {
+            return Some(value.trim().to_string());
+        }
+    }
+    None
+}
+
+/// Удалить секцию `section` из INI-файла вместе со всеми её ключами.
+pub fn ini_remove_section(contents: &str, section: &str) -> String {
+    let header = format!("[{section}]");
+    let mut out: Vec<String> = Vec::new();
+    let mut skipping = false;
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            skipping = trimmed == header;
+            if skipping {
+                continue;
+            }
+        }
+        if skipping {
+            continue;
+        }
+        out.push(line.to_string());
+    }
+    let mut text = out.join("\n");
+    if !text.is_empty() {
+        text.push('\n');
+    }
+    text
+}
+
+/// Установить системный шорткат KDE Plasma в один клик.
+///
+/// 1. Создаёт/обновляет `.desktop`-действие
+///    `~/.local/share/applications/mst-snip.desktop` с абсолютным `Exec=`;
+/// 2. записывает комбинацию в `~/.config/kglobalshortcutsrc` в секциях
+///    `[mst-snip.desktop]` и `[services][mst-snip.desktop]`;
+/// 3. best-effort уведомляет KDE (`kbuildsycoca6/5`, перезапуск
+///    `plasma-kglobalaccel.service`), чтобы сочетание заработало сразу.
+pub fn install_kde_shortcut(shortcut: &str, exe_path: &Path) -> Result<()> {
+    install_kde_shortcut_at(
+        shortcut,
+        exe_path,
+        &kde_desktop_path(),
+        &kglobalshortcuts_path(),
+    )?;
+    notify_kde_globalaccel();
+    Ok(())
+}
+
+/// [`install_kde_shortcut`] с явными путями (используется в юнит-тестах).
+pub fn install_kde_shortcut_at(
+    shortcut: &str,
+    exe_path: &Path,
+    desktop_path: &Path,
+    rc_path: &Path,
+) -> Result<()> {
+    let combo = kde_shortcut(shortcut)
+        .ok_or_else(|| anyhow!("не удалось распознать комбинацию «{shortcut}»"))?;
+    if let Some(dir) = desktop_path.parent() {
+        fs::create_dir_all(dir).with_context(|| format!("create {dir:?}"))?;
+    }
+    fs::write(desktop_path, kde_desktop_entry(exe_path))
+        .with_context(|| format!("write {desktop_path:?}"))?;
+
+    let value = format!("{combo},none,{KDE_SHORTCUT_NAME}");
+    let mut rc = fs::read_to_string(rc_path).unwrap_or_default();
+    rc = ini_set(&rc, KDE_DESKTOP_ID, KDE_ACTION_KEY, &value);
+    // Новые версии KDE Plasma держат действия служб в составной секции
+    // `[services][<desktop id>]` — пишем обе, чтобы сочетание подхватилось.
+    let service_section = format!("services][{KDE_DESKTOP_ID}");
+    rc = ini_set(&rc, &service_section, KDE_ACTION_KEY, &value);
+    if let Some(dir) = rc_path.parent() {
+        fs::create_dir_all(dir).with_context(|| format!("create {dir:?}"))?;
+    }
+    fs::write(rc_path, rc).with_context(|| format!("write {rc_path:?}"))?;
+    Ok(())
+}
+
+/// Удалить системный шорткат KDE (файл действия и обе секции конфигурации).
+pub fn remove_kde_shortcut() -> Result<()> {
+    remove_kde_shortcut_at(&kde_desktop_path(), &kglobalshortcuts_path())?;
+    notify_kde_globalaccel();
+    Ok(())
+}
+
+/// [`remove_kde_shortcut`] с явными путями (используется в юнит-тестах).
+pub fn remove_kde_shortcut_at(desktop_path: &Path, rc_path: &Path) -> Result<()> {
+    match fs::remove_file(desktop_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(anyhow::Error::new(e).context(format!("remove {desktop_path:?}"))),
+    }
+    if rc_path.is_file() {
+        let rc = fs::read_to_string(rc_path).with_context(|| format!("read {rc_path:?}"))?;
+        let service_section = format!("services][{KDE_DESKTOP_ID}");
+        let rc = ini_remove_section(&rc, KDE_DESKTOP_ID);
+        let rc = ini_remove_section(&rc, &service_section);
+        fs::write(rc_path, rc).with_context(|| format!("write {rc_path:?}"))?;
+    }
+    Ok(())
+}
+
+/// Комбинация, установленная в KDE (`Установлен в KDE: Alt+Q`), или `None`.
+pub fn installed_kde_shortcut() -> Option<String> {
+    installed_kde_shortcut_at(&kglobalshortcuts_path())
+}
+
+/// [`installed_kde_shortcut`] с явным путём к `kglobalshortcutsrc`.
+pub fn installed_kde_shortcut_at(rc_path: &Path) -> Option<String> {
+    let rc = fs::read_to_string(rc_path).ok()?;
+    let service_section = format!("services][{KDE_DESKTOP_ID}");
+    let value = ini_get(&rc, KDE_DESKTOP_ID, KDE_ACTION_KEY)
+        .or_else(|| ini_get(&rc, &service_section, KDE_ACTION_KEY))?;
+    // Формат значения KDE: `<сочетание>,<сочетание по умолчанию>,<имя>`.
+    let combo = value.split(',').next().unwrap_or("").trim().to_string();
+    if combo.is_empty() || combo.eq_ignore_ascii_case("none") {
+        None
+    } else {
+        Some(combo)
+    }
+}
+
+/// Обновить `Exec=` в уже установленном `mst-snip.desktop` на текущий бинарник.
+///
+/// Вызывается при запуске новой версии: установленный ранее шорткат KDE
+/// продолжает работать, даже если файл бинарника переименован (`MST_0.91` →
+/// `MST_0.92`). Возвращает `true`, если файл действия был обновлён.
+pub fn refresh_kde_shortcut_exe(exe_path: &Path) -> bool {
+    let path = kde_desktop_path();
+    if !path.is_file() {
+        return false;
+    }
+    match fs::write(&path, kde_desktop_entry(exe_path)) {
+        Ok(()) => {
+            tracing::info!(path = %path.display(), "путь шортката KDE обновлён");
+            true
+        }
+        Err(e) => {
+            tracing::warn!("не удалось обновить {}: {e}", path.display());
+            false
+        }
+    }
+}
+
+/// Запустить инструмент KDE (best-effort): `true`, если он есть и успешен.
+fn run_tool(bin: &str, args: &[&str]) -> bool {
+    match std::process::Command::new(bin)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        Ok(status) => status.success(),
+        Err(e) => {
+            tracing::debug!(bin, "инструмент KDE недоступен: {e}");
+            false
+        }
+    }
+}
+
+/// Уведомить KDE о новом сочетании: кэш служб + демон глобальных клавиш.
+///
+/// `kbuildsycoca6/5` пересобирает кэш `.desktop`-файлов (без него GlobalAccel не
+/// видит `mst-snip.desktop`), перезапуск `plasma-kglobalaccel.service`
+/// заставляет демон перечитать `kglobalshortcutsrc`. Обе операции —
+/// best-effort: при их отсутствии сочетание подхватится после входа в сеанс.
+fn notify_kde_globalaccel() {
+    for bin in ["kbuildsycoca6", "kbuildsycoca5"] {
+        if run_tool(bin, &["--noincremental"]) {
+            break;
+        }
+    }
+    if !run_tool(
+        "systemctl",
+        &["--user", "restart", "plasma-kglobalaccel.service"],
+    ) {
+        tracing::debug!(
+            "plasma-kglobalaccel не перезапущен — KDE применит сочетание после входа в сеанс"
+        );
+    }
 }
 
 /// Действия, для которых MST регистрирует системные сочетания.
 ///
-/// В версии 0.91 остались только две операции: снимок области экрана
+/// В версии 0.92 остались только две операции: снимок области экрана
 /// (Spectacle → RapidOCR → перевод) и показ/скрытие окна.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ShortcutAction {
@@ -95,7 +476,7 @@ impl ShortcutAction {
         format!("\"{exe}\" --{}", self.cli_flag())
     }
 
-    /// Команда для текущего исполняемого файла (или `MST_0.91`, если путь
+    /// Команда для текущего исполняемого файла (или `MST_0.92`, если путь
     /// недоступен — например, в очень ограниченной песочнице).
     pub fn current_command(self) -> String {
         self.command(&current_exe_string())
@@ -196,7 +577,7 @@ mod tests {
     fn actions_have_unique_flags_and_portal_names() {
         let cmds: Vec<String> = ShortcutAction::ALL
             .iter()
-            .map(|a| a.command("/opt/MST/MST_0.91"))
+            .map(|a| a.command("/opt/MST/MST_0.92"))
             .collect();
         assert!(cmds.iter().all(|c| c.contains("--")));
         assert!(cmds.iter().any(|c| c.ends_with("--snip-translate")));
@@ -231,7 +612,7 @@ mod tests {
 
     /// Команда системного шортката содержит **абсолютный канонический** путь
     /// к бинарнику: KDE запускает её из своего окружения, где относительный
-    /// `./MST_0.91` не существует.
+    /// `./MST_0.92` не существует.
     #[test]
     fn shortcut_command_uses_the_canonical_absolute_path() {
         let exe = current_exe_path().expect("путь к тестовому бинарнику");
@@ -254,5 +635,162 @@ mod tests {
             cfg.snip_translate
         );
         assert_eq!(ShortcutAction::ToggleWindow.binding(&cfg), cfg.show_hide);
+    }
+
+    /// Комбинации форматируются в нотацию KDE: порядок модификаторов
+    /// фиксирован (`Ctrl+Alt+Shift+Meta+Клавиша`), регистр не важен.
+    #[test]
+    fn kde_shortcut_combinations_are_formatted_for_kde() {
+        assert_eq!(kde_shortcut("Alt+Q").as_deref(), Some("Alt+Q"));
+        assert_eq!(kde_shortcut("alt+q").as_deref(), Some("Alt+Q"));
+        assert_eq!(kde_shortcut("shift+ctrl+x").as_deref(), Some("Ctrl+Shift+X"));
+        assert_eq!(
+            kde_shortcut("Ctrl+Shift+X").as_deref(),
+            Some("Ctrl+Shift+X")
+        );
+        assert_eq!(
+            kde_shortcut("meta+shift+s").as_deref(),
+            Some("Shift+Meta+S")
+        );
+        // Print — системное имя KDE для клавиши Print Screen.
+        assert_eq!(kde_shortcut("Print").as_deref(), Some("Print"));
+        assert_eq!(kde_shortcut("prtsc").as_deref(), Some("Print"));
+        // Пустая комбинация и одни модификаторы недопустимы.
+        assert_eq!(kde_shortcut(""), None);
+        assert_eq!(kde_shortcut("Ctrl+"), None);
+        assert_eq!(kde_shortcut("Ctrl+Alt+Shift"), None);
+    }
+
+    /// `.desktop`-файл действия: скрытый запуск `--snip-translate` текущего
+    /// бинарника с `Icon=mst` и разрешением GlobalAccel.
+    #[test]
+    fn kde_desktop_entry_runs_the_snip_action() {
+        let entry = kde_desktop_entry(Path::new("/opt/MST/MST_0.92"));
+        assert!(entry.starts_with("[Desktop Entry]\n"), "entry: {entry}");
+        assert!(entry.contains("Type=Application"));
+        assert!(entry.contains(&format!("Name={KDE_SHORTCUT_NAME}")));
+        assert!(
+            entry.contains("Exec=/opt/MST/MST_0.92 --snip-translate"),
+            "entry: {entry}"
+        );
+        assert!(entry.contains("Icon=mst"));
+        assert!(entry.contains("NoDisplay=true"));
+        assert!(entry.contains("X-KDE-GlobalAccel-CommandShortcut=true"));
+        // Путь с пробелом экранируется кавычками (требование .desktop).
+        let spaced = kde_desktop_entry(Path::new("/opt/MST build/MST_0.92"));
+        assert!(
+            spaced.contains("Exec=\"/opt/MST build/MST_0.92\" --snip-translate"),
+            "entry: {spaced}"
+        );
+    }
+
+    /// INI-правка `kglobalshortcutsrc`: ключ добавляется, заменяется и удаляется
+    /// вместе с секцией, остальные сочетания KDE не теряются.
+    #[test]
+    fn ini_helpers_update_kglobalshortcutsrc() {
+        let base = "[services][org.kde.konsole.desktop]\n_new_tab=Ctrl+Shift+T,none,New Tab\n\n\
+                    [org.kde.konsole.desktop]\n_new_tab=Ctrl+Shift+T,none,New Tab\n";
+        let value = format!("Alt+Q,none,{KDE_SHORTCUT_NAME}");
+        let updated = ini_set(base, KDE_DESKTOP_ID, KDE_ACTION_KEY, &value);
+        assert_eq!(
+            ini_get(&updated, KDE_DESKTOP_ID, KDE_ACTION_KEY).as_deref(),
+            Some(value.as_str())
+        );
+        // Чужие сочетания сохранились.
+        assert_eq!(
+            ini_get(&updated, "org.kde.konsole.desktop", "_new_tab").as_deref(),
+            Some("Ctrl+Shift+T,none,New Tab")
+        );
+        // Повторная запись заменяет значение, а не дублирует ключ.
+        let replaced = ini_set(&updated, KDE_DESKTOP_ID, KDE_ACTION_KEY, "Print,none,Ответ");
+        assert_eq!(
+            replaced.matches(&format!("{KDE_ACTION_KEY}=")).count(),
+            1,
+            "ключ задвоен: {replaced}"
+        );
+        assert_eq!(
+            ini_get(&replaced, KDE_DESKTOP_ID, KDE_ACTION_KEY).as_deref(),
+            Some("Print,none,Ответ")
+        );
+        // Удаление секции убирает и ключ, и заголовок.
+        let removed = ini_remove_section(&replaced, KDE_DESKTOP_ID);
+        assert!(!removed.contains(&format!("[{KDE_DESKTOP_ID}]")));
+        assert!(removed.contains("[org.kde.konsole.desktop]"));
+        assert!(ini_get(&removed, KDE_DESKTOP_ID, KDE_ACTION_KEY).is_none());
+    }
+
+    /// Установка шортката: создаётся `.desktop`, комбинация попадает в обе
+    /// секции `kglobalshortcutsrc`, статус читается обратно, удаление чистит всё.
+    #[test]
+    fn kde_shortcut_install_and_remove_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("mst-kde-hotkey-{}", std::process::id()));
+        let apps = dir.join("applications");
+        let desktop = apps.join(KDE_DESKTOP_ID);
+        let rc = dir.join("kglobalshortcutsrc");
+        std::fs::create_dir_all(&apps).unwrap();
+        std::fs::write(
+            &rc,
+            "[services][org.kde.konsole.desktop]\n_new_tab=Ctrl+Shift+T,none,Tab\n",
+        )
+        .unwrap();
+
+        install_kde_shortcut_at("Ctrl+Shift+X", Path::new("/opt/MST/MST_0.92"), &desktop, &rc)
+            .expect("шорткат устанавливается");
+        assert!(desktop.is_file(), "не создан {}", desktop.display());
+        let entry = std::fs::read_to_string(&desktop).unwrap();
+        assert!(entry.contains("Exec=/opt/MST/MST_0.92 --snip-translate"));
+        assert_eq!(
+            installed_kde_shortcut_at(&rc).as_deref(),
+            Some("Ctrl+Shift+X")
+        );
+
+        let rc_text = std::fs::read_to_string(&rc).unwrap();
+        let expected = format!("Ctrl+Shift+X,none,{KDE_SHORTCUT_NAME}");
+        for section in [KDE_DESKTOP_ID, "services][mst-snip.desktop"] {
+            assert_eq!(
+                ini_get(&rc_text, section, KDE_ACTION_KEY).as_deref(),
+                Some(expected.as_str()),
+                "секция {section}"
+            );
+        }
+        // Остальные сочетания KDE не пострадали.
+        assert!(rc_text.contains("_new_tab=Ctrl+Shift+T,none,Tab"));
+
+        // Повторная установка обновляет путь и комбинацию.
+        install_kde_shortcut_at("Alt+W", Path::new("/usr/local/MST_0.92"), &desktop, &rc)
+            .expect("шорткат обновляется");
+        assert_eq!(installed_kde_shortcut_at(&rc).as_deref(), Some("Alt+W"));
+        let entry = std::fs::read_to_string(&desktop).unwrap();
+        assert!(entry.contains("Exec=/usr/local/MST_0.92 --snip-translate"));
+
+        remove_kde_shortcut_at(&desktop, &rc).expect("шорткат удаляется");
+        assert!(!desktop.exists(), "файл действия не удалён");
+        assert_eq!(installed_kde_shortcut_at(&rc), None);
+        // Повторное удаление — не ошибка.
+        remove_kde_shortcut_at(&desktop, &rc).expect("повторное удаление безопасно");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Значение `none` в `kglobalshortcutsrc` означает «сочетание не назначено».
+    #[test]
+    fn kde_installed_shortcut_ignores_none() {
+        let dir = std::env::temp_dir().join(format!("mst-kde-none-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rc = dir.join("kglobalshortcutsrc");
+        std::fs::write(
+            &rc,
+            format!("[{KDE_DESKTOP_ID}]\n{KDE_ACTION_KEY}=none,none,{KDE_SHORTCUT_NAME}\n"),
+        )
+        .unwrap();
+        assert_eq!(installed_kde_shortcut_at(&rc), None);
+        std::fs::write(
+            &rc,
+            format!(
+                "[services][{KDE_DESKTOP_ID}]\n{KDE_ACTION_KEY}=Alt+Q,none,{KDE_SHORTCUT_NAME}\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(installed_kde_shortcut_at(&rc).as_deref(), Some("Alt+Q"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

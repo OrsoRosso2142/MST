@@ -100,6 +100,17 @@ pub fn to_rec_batch(images: &[&RgbaImage], img_h: u32, net_w: u32) -> Vec<f32> {
 /// Множитель увеличения игрового снимка перед распознаванием (2×).
 pub const GAME_SCALE: f32 = 2.0;
 
+/// Белая рамка вокруг подготовленного игрового снимка (px с каждой стороны).
+///
+/// Детектор `det` не находит буквы, прижатые к самой границе выделенной
+/// области, поэтому вокруг подготовленного кадра добавляется белое поле
+/// `16 px`: крайние символы строки получают «воздух» и не обрезаются.
+pub const GAME_PADDING: u32 = 16;
+
+/// Доля пикселей, отсекаемая при мягком контрастном растяжении с каждой
+/// стороны гистограммы (2 % тёмных и 2 % светлых).
+pub const CONTRAST_CLIP: f64 = 0.02;
+
 /// Средняя яркость, ниже которой кадр считается «тёмным» (светлый текст на
 /// тёмной полупрозрачной плашке) и инвертируется.
 pub const DARK_MEAN_THRESHOLD: f64 = 128.0;
@@ -187,6 +198,59 @@ pub fn binarize_in_place(gray: &mut GrayImage, threshold: u8) {
     }
 }
 
+/// Процентиль яркости (`fraction` в `0.0..=1.0`) по 256-корзинной гистограмме.
+///
+/// Используется для мягкого контрастного растяжения: 2 % самых тёмных и 2 %
+/// самых светлых пикселей отсекаются как выбросы. Пустая гистограмма даёт `0`.
+pub fn luma_percentile(hist: &[u64; 256], fraction: f64) -> u8 {
+    let total: u64 = hist.iter().sum();
+    if total == 0 {
+        return 0;
+    }
+    let target = (total as f64 * fraction.clamp(0.0, 1.0)).ceil() as u64;
+    let mut acc = 0u64;
+    for (level, &count) in hist.iter().enumerate() {
+        acc += count;
+        if acc >= target.max(1) {
+            return level as u8;
+        }
+    }
+    255
+}
+
+/// Мягкое контрастное растяжение гистограммы (contrast stretch).
+///
+/// Значения ниже `low` становятся `0`, выше `high` — `255`, между ними
+/// яркость растягивается линейно. В отличие от жёсткой бинаризации Оцу
+/// антиалиасинг букв сохраняется: пиксельные шрифты не утолщаются, а пробелы
+/// между словами не «зарастают». При `high <= low` изображение не меняется.
+pub fn contrast_stretch_in_place(gray: &mut GrayImage, low: u8, high: u8) {
+    if high <= low {
+        return;
+    }
+    let scale = 255.0 / (high as f32 - low as f32);
+    for pixel in gray.pixels_mut() {
+        let v = (pixel[0] as f32 - low as f32) * scale;
+        pixel[0] = v.clamp(0.0, 255.0) as u8;
+    }
+}
+
+/// Добавить белую рамку `pad` px со всех четырёх сторон RGB-изображения.
+///
+/// Белое поле не даёт детектору обрезать крайние буквы строки, прижатые к
+/// границе выделенной области.
+pub fn with_white_padding(rgb: &RgbImage, pad: u32) -> RgbImage {
+    if pad == 0 {
+        return rgb.clone();
+    }
+    let (w, h) = rgb.dimensions();
+    let mut padded = RgbImage::from_pixel(w + 2 * pad, h + 2 * pad, image::Rgb([255, 255, 255]));
+    for (x, y, pixel) in rgb.enumerate_pixels() {
+        padded.put_pixel(x + pad, y + pad, *pixel);
+    }
+    padded
+}
+
 /// Расширить изображение в оттенках серого до трёх каналов (R = G = B).
 pub fn gray_to_rgb(gray: &GrayImage) -> RgbImage {
     let (w, h) = gray.dimensions();
@@ -198,31 +262,57 @@ pub fn gray_to_rgb(gray: &GrayImage) -> RgbImage {
     rgb
 }
 
-/// Игровая предобработка снимка области (версия 0.91).
+/// Игровая предобработка снимка области (версия 0.92).
 ///
-/// Порядок шагов повторяет эталонный скрипт пользователя:
-/// 1. **2× увеличение** методом [`FilterType::CatmullRom`] (аналог
-///    `INTER_CUBIC` в OpenCV) — мелкий игровой текст становится вдвое крупнее;
+/// Порядок шагов:
+/// 1. **2× увеличение** методом [`FilterType::Triangle`] (билинейный). Кубическая
+///    интерполяция (`CatmullRom`) на пиксельном шрифте «раздувала» буквы и
+///    съедала пробелы между словами — билинейная оставляет края чёткими;
 /// 2. **оттенки серого** (`grayscale`);
 /// 3. **автоинверсия тёмного фона**: если средняя яркость `mean < 128`
 ///    (светлые буквы на тёмной плашке), каждый пиксель заменяется на `255 - v`,
-///    чтобы текст стал чёрным на белом;
-/// 4. **бинаризация Оцу**: порог по гистограмме яркости, чисто чёрный текст
-///    (`0`) на чисто белом фоне (`255`);
-/// 5. конвертация в **3-канальный RGB** для подачи в `det` и `rec`.
+///    чтобы текст стал тёмным на светлом;
+/// 4. **мягкое контрастное растяжение** гистограммы (2 %..98 % процентили):
+///    жёсткая бинаризация Оцу утолщала сглаженные буквы и склеивала соседние
+///    слова, поэтому по умолчанию она заменена на постепенное растяжение
+///    контраста (см. [`preprocess_game_image_with`] для жёсткого режима);
+/// 5. конвертация в **3-канальный RGB** и **белая рамка [`GAME_PADDING`] px**
+///    со всех сторон, чтобы крайние буквы у границ выделения не обрезались.
 ///
 /// Всё реализовано на чистом Rust поверх крейта `image` — без OpenCV и Python.
+///
+/// Вариант без аргументов (мягкое растяжение контраста) используется в тестах и
+/// как документированная точка входа; рабочий OCR-воркер вызывает
+/// [`preprocess_game_image_with`], потому что режим бинаризации настраивается.
+#[cfg(test)]
 pub fn preprocess_game_image(img: &DynamicImage) -> DynamicImage {
+    preprocess_game_image_with(img, false)
+}
+
+/// Игровая предобработка с опциональной **жёсткой бинаризацией Оцу**.
+///
+/// `hard_binarize = true` включает прежний режим 0.91 (чисто чёрный текст на
+/// чисто белом фоне) — отдельная галочка «Жёсткая бинаризация Оцу» в настройках
+/// OCR, по умолчанию выключенная: на сглаженных игровых шрифтах она утолщает
+/// буквы и склеивает слова.
+pub fn preprocess_game_image_with(img: &DynamicImage, hard_binarize: bool) -> DynamicImage {
     let width = ((img.width() as f32) * GAME_SCALE).round().max(1.0) as u32;
     let height = ((img.height() as f32) * GAME_SCALE).round().max(1.0) as u32;
-    let scaled = img.resize_exact(width, height, FilterType::CatmullRom);
+    let scaled = img.resize_exact(width, height, FilterType::Triangle);
     let mut gray = scaled.to_luma8();
     if mean_luma(&gray) < DARK_MEAN_THRESHOLD {
         invert_in_place(&mut gray);
     }
-    let threshold = otsu_threshold(&gray);
-    binarize_in_place(&mut gray, threshold);
-    DynamicImage::ImageRgb8(gray_to_rgb(&gray))
+    if hard_binarize {
+        let threshold = otsu_threshold(&gray);
+        binarize_in_place(&mut gray, threshold);
+    } else {
+        let hist = luma_histogram(&gray);
+        let low = luma_percentile(&hist, CONTRAST_CLIP);
+        let high = luma_percentile(&hist, 1.0 - CONTRAST_CLIP);
+        contrast_stretch_in_place(&mut gray, low, high);
+    }
+    DynamicImage::ImageRgb8(with_white_padding(&gray_to_rgb(&gray), GAME_PADDING))
 }
 
 /// Ключ сортировки бокса: номер строки `(y / 20).round()`, затем `x`.
@@ -373,10 +463,11 @@ mod tests {
         assert_eq!(otsu_threshold_from_histogram(&[0u64; 256]), 127);
     }
 
-    /// Тёмный кадр (mean < 128) инвертируется: фон становится белым (255),
-    /// светлый текст — чёрным (0) после бинаризации Оцу.
+    /// Тёмный кадр (mean < 128) инвертируется: после мягкого контрастного
+    /// растяжения фон становится светлым, текст — тёмным, а вокруг содержимого
+    /// лежит белая рамка [`GAME_PADDING`] px.
     #[test]
-    fn dark_frame_is_inverted_and_binarised() {
+    fn dark_frame_is_inverted_and_stretched() {
         // Тёмная плашка (30) со светлой надписью (200) в центре.
         let mut img = RgbaImage::from_pixel(16, 16, image::Rgba([30, 30, 30, 255]));
         for y in 6..10 {
@@ -393,19 +484,27 @@ mod tests {
         );
 
         let prepared = preprocess_game_image(&dynamic);
-        // Результат — 3-канальный RGB.
+        // Результат — 3-канальный RGB и белая рамка вокруг содержимого.
         assert_eq!(prepared.color(), image::ColorType::Rgb8);
         let rgb = prepared.to_rgb8();
-        // Фон — чисто белый, текст — чисто чёрный.
-        assert_eq!(rgb.get_pixel(0, 0)[0], 255, "фон должен стать белым");
-        assert_eq!(rgb.get_pixel(0, 0)[1], 255);
-        assert_eq!(rgb.get_pixel(0, 0)[2], 255);
+        let (w, h) = rgb.dimensions();
+        assert_eq!(w, 32 + 2 * GAME_PADDING, "ширина: 2× + рамка");
+        assert_eq!(h, 32 + 2 * GAME_PADDING, "высота: 2× + рамка");
+        assert_eq!(*rgb.get_pixel(0, 0), image::Rgb([255, 255, 255]), "рамка белая");
         assert_eq!(
-            rgb.get_pixel(31, 31)[0],
-            255,
-            "инверсия: тёмный фон → белый"
+            *rgb.get_pixel(w - 1, h - 1),
+            image::Rgb([255, 255, 255]),
+            "рамка белая со всех сторон"
         );
-        assert_eq!(rgb.get_pixel(16, 16)[0], 0, "светлый текст → чёрный");
+        // Фон содержимого — светлый, текст — тёмный (автоинверсия + растяжение).
+        assert!(
+            rgb.get_pixel(GAME_PADDING + 2, GAME_PADDING + 2)[0] >= 250,
+            "инверсия: тёмный фон → светлый"
+        );
+        assert!(
+            rgb.get_pixel(GAME_PADDING + 16, GAME_PADDING + 16)[0] <= 5,
+            "светлый текст → тёмный"
+        );
         // Автоинверсия применяется только к тёмным кадрам.
         let bright = DynamicImage::ImageRgba8(RgbaImage::from_pixel(
             8,
@@ -413,16 +512,119 @@ mod tests {
             image::Rgba([220, 220, 220, 255]),
         ));
         assert!(mean_luma(&bright.to_luma8()) >= DARK_MEAN_THRESHOLD);
-        assert_eq!(preprocess_game_image(&bright).to_rgb8().get_pixel(0, 0)[0], 255);
+        let bright_rgb = preprocess_game_image(&bright).to_rgb8();
+        assert_eq!(
+            bright_rgb.get_pixel(GAME_PADDING, GAME_PADDING)[0],
+            220,
+            "светлый кадр не инвертируется"
+        );
     }
 
-    /// 2× увеличение (CatmullRom) и сортировка боксов по строкам `(y / 20)`.
+    /// Мягкая нормализация тёмно-бирюзового игрового фона: буквы становятся
+    /// тёмными на светлом, но антиалиасинг (промежуточные яркости) сохраняется —
+    /// жёсткая бинаризация Оцу утолщала буквы и склеивала слова.
+    #[test]
+    fn soft_stretch_normalises_a_dark_teal_game_background() {
+        // Тёмно-бирюзовая плашка Caves of Qud со светлой строкой текста.
+        let mut img = RgbaImage::from_pixel(24, 12, image::Rgba([12, 60, 70, 255]));
+        for y in 4..8 {
+            for x in 6..18 {
+                img.put_pixel(x, y, image::Rgba([235, 240, 235, 255]));
+            }
+        }
+        // Пиксель сглаженного края буквы — промежуточная яркость.
+        img.put_pixel(18, 5, image::Rgba([120, 150, 150, 255]));
+        let dynamic = DynamicImage::ImageRgba8(img);
+        assert!(
+            mean_luma(&dynamic.to_luma8()) < DARK_MEAN_THRESHOLD,
+            "тёмно-бирюзовый фон должен считаться тёмным"
+        );
+
+        let prepared = preprocess_game_image(&dynamic);
+        let rgb = prepared.to_rgb8();
+        // Края рамки — чисто белые (padding 16 px со всех сторон).
+        assert_eq!(*rgb.get_pixel(0, 0), image::Rgb([255, 255, 255]));
+        assert_eq!(*rgb.get_pixel(rgb.width() - 1, 0), image::Rgb([255, 255, 255]));
+        // Фон содержимого светлый, буквы тёмные.
+        assert!(rgb.get_pixel(GAME_PADDING + 2, GAME_PADDING + 2)[0] >= 250);
+        let darkest = rgb.pixels().map(|p| p[0]).min().expect("изображение не пустое");
+        let brightest = rgb.pixels().map(|p| p[0]).max().expect("изображение не пустое");
+        assert!(darkest <= 5, "буквы должны стать тёмными: {darkest}");
+        assert!(brightest >= 250, "фон должен стать светлым: {brightest}");
+        // Мягкость: промежуточные яркости не «схлопнулись» в 0/255.
+        assert!(
+            rgb.pixels().any(|p| (40..=215).contains(&p[0])),
+            "антиалиасинг потерян — это уже жёсткая бинаризация"
+        );
+    }
+
+    /// Жёсткая бинаризация Оцу — отдельная опция, даёт только 0 и 255.
+    #[test]
+    fn hard_binarize_option_makes_pure_black_and_white() {
+        let mut img = RgbaImage::from_pixel(16, 16, image::Rgba([30, 30, 30, 255]));
+        for y in 6..10 {
+            for x in 6..10 {
+                img.put_pixel(x, y, image::Rgba([200, 200, 200, 255]));
+            }
+        }
+        let prepared = preprocess_game_image_with(&DynamicImage::ImageRgba8(img), true);
+        let rgb = prepared.to_rgb8();
+        for pixel in rgb.pixels() {
+            assert!(
+                pixel[0] == 0 || pixel[0] == 255,
+                "жёсткая бинаризация дала {}",
+                pixel[0]
+            );
+        }
+    }
+
+    /// Процентили гистограммы и мягкое контрастное растяжение.
+    #[test]
+    fn contrast_stretch_helpers() {
+        let mut hist = [0u64; 256];
+        hist[20] = 900; // тёмный текст
+        hist[230] = 100; // светлый фон
+        // 2 % от 1000 = 20 пикселей — это ещё уровень 20.
+        assert_eq!(luma_percentile(&hist, 0.02), 20);
+        assert_eq!(luma_percentile(&hist, 0.98), 230);
+        assert_eq!(luma_percentile(&[0u64; 256], 0.02), 0);
+
+        let mut gray = GrayImage::from_pixel(4, 1, image::Luma([120u8]));
+        gray.put_pixel(0, 0, image::Luma([40]));
+        gray.put_pixel(3, 0, image::Luma([220]));
+        contrast_stretch_in_place(&mut gray, 40, 220);
+        assert_eq!(gray.get_pixel(0, 0)[0], 0, "низ → 0");
+        assert_eq!(gray.get_pixel(3, 0)[0], 255, "верх → 255");
+        // (120 − 40) * 255 / (220 − 40) = 113 — середина остаётся средней.
+        assert_eq!(gray.get_pixel(1, 0)[0], 113, "середина остаётся средней");
+
+        // Пустой диапазон не портит изображение.
+        let mut flat = GrayImage::from_pixel(2, 1, image::Luma([90u8]));
+        contrast_stretch_in_place(&mut flat, 90, 90);
+        assert_eq!(flat.get_pixel(0, 0)[0], 90);
+    }
+
+    /// 2× увеличение (Triangle) + белая рамка, сортировка боксов по строкам.
     #[test]
     fn game_image_is_scaled_twice_and_rows_are_sorted() {
         let img = RgbaImage::from_pixel(40, 20, image::Rgba([40, 40, 40, 255]));
         let prepared = preprocess_game_image(&DynamicImage::ImageRgba8(img));
-        assert_eq!(prepared.width(), 80, "ширина должна вырасти вдвое");
-        assert_eq!(prepared.height(), 40, "высота должна вырасти вдвое");
+        assert_eq!(
+            prepared.width(),
+            80 + 2 * GAME_PADDING,
+            "ширина: 2× плюс белая рамка"
+        );
+        assert_eq!(
+            prepared.height(),
+            40 + 2 * GAME_PADDING,
+            "высота: 2× плюс белая рамка"
+        );
+        // Содержимое начинается после рамки: равномерно тёмный кадр (40)
+        // инвертируется в 215, растягивать в нём нечего (low == high).
+        assert_eq!(
+            prepared.to_rgb8().get_pixel(GAME_PADDING, GAME_PADDING)[0],
+            215
+        );
 
         // Слова одной строки идут строго слева направо, строки — сверху вниз.
         let line = |text: &str, x: i32, y: i32| crate::shared::TextLine {

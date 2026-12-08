@@ -105,10 +105,18 @@ pub struct OcrConfig {
     /// Потоки ONNX Runtime на сессию (`0` — авто: не больше 4, чтобы OCR не
     /// занимал все ядра процессора).
     pub intra_threads: usize,
-    /// Игровая предобработка снимка: 2× увеличение (CatmullRom) → grayscale →
-    /// автоинверсия тёмного фона → бинаризация методом Оцу (версия 0.91).
+    /// Игровая предобработка снимка: 2× увеличение (Triangle) → grayscale →
+    /// автоинверсия тёмного фона → мягкое контрастное растяжение и белая рамка
+    /// 16 px (версия 0.92).
     #[serde(default = "default_true")]
     pub game_preprocess: bool,
+    /// Жёсткая бинаризация Оцу поверх игровой предобработки (версия 0.92).
+    ///
+    /// По умолчанию **выключена**: на сглаженных пиксельных шрифтах Оцу утолщает
+    /// буквы и съедает пробелы между словами. Вместо неё применяется мягкое
+    /// контрастное растяжение гистограммы.
+    #[serde(default)]
+    pub hard_binarize: bool,
 }
 
 impl Default for OcrConfig {
@@ -118,6 +126,7 @@ impl Default for OcrConfig {
             model: "ppocrv4".to_string(),
             intra_threads: 0,
             game_preprocess: true,
+            hard_binarize: false,
         }
     }
 }

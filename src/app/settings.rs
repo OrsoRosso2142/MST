@@ -105,27 +105,39 @@ impl TranslatorApp {
                 }
             });
             // Игровая предобработка: мелкий светлый текст на тёмной плашке
-            // распознаётся чисто (2× увеличение → grayscale → автоинверсия →
-            // бинаризация Оцу).
+            // распознаётся без склеивания слов (2× Triangle → grayscale →
+            // автоинверсия → мягкое контрастное растяжение → белая рамка).
             let mut game = cfg.ocr.game_preprocess;
             if theme::tooltip(
                 theme::checkbox(
                     ui,
                     &mut game,
-                    "Игровая предобработка (2× + Оцу + автоинверсия)",
+                    "Игровая предобработка (2× + автоинверсия + растяжение контраста)",
                 ),
-                "Увеличить снимок вдвое (CatmullRom), перевести в оттенки серого, \
-                 автоинвертировать тёмный фон и бинаризовать методом Оцу — для мелкого \
-                 светлого текста на тёмной полупрозрачной плашке в играх",
+                "Увеличить снимок вдвое (билинейно), перевести в оттенки серого, \
+                 автоинвертировать тёмный фон, мягко растянуть контраст и добавить белую \
+                 рамку 16 px — для мелкого светлого текста на тёмной плашке в играх",
             )
             .changed()
             {
                 self.save_ocr(|c| c.game_preprocess = game);
             }
             if game {
+                let mut hard = cfg.ocr.hard_binarize;
+                if theme::tooltip(
+                    theme::checkbox(ui, &mut hard, "Жёсткая бинаризация Оцу"),
+                    "Чисто чёрный текст на чисто белом фоне (режим 0.91). На сглаженных \
+                     игровых шрифтах утолщает буквы и склеивает слова — включайте только \
+                     для очень чёткого пиксельного текста",
+                )
+                .changed()
+                {
+                    self.save_ocr(|c| c.hard_binarize = hard);
+                }
                 ui.label(
-                    "Порог Оцу и автоинверсия (mean < 128) выполняются на чистом Rust; \
-                     детектор работает с limit_side_len = 1920.",
+                    "Мягкое растяжение контраста (2–98 % процентили), автоинверсия \
+                     (mean < 128) и белая рамка 16 px выполняются на чистом Rust; \
+                     детектор работает с limit_side_len = 1920, unclip = 1.8.",
                 );
             }
             let (ocr_status, runs) = {
@@ -310,9 +322,10 @@ impl TranslatorApp {
 
 
 impl TranslatorApp {
-    /// Вкладка «Горячие клавиши»: два действия и настройка системного
-    /// сочетания в KDE Plasma (плюс XDG GlobalShortcuts Portal).
+    /// Вкладка «Горячие клавиши»: установка системного шортката KDE Plasma в
+    /// один клик, два действия и настройка через XDG GlobalShortcuts Portal.
     fn settings_hotkeys(&mut self, ui: &mut egui::Ui, cfg: &Config) {
+        self.settings_kde_shortcut(ui, cfg);
         theme::group_box(ui, "Горячие клавиши (KDE Plasma)", |ui| {
             ui.label(
                 "Комбинации работают глобально, даже когда окно MST скрыто в трее. \
@@ -379,6 +392,146 @@ impl TranslatorApp {
                  системным диалогом, а команды доходят до MST, даже когда окно скрыто в трее.",
             );
         });
+    }
+
+    /// Блок «Системный шорткат KDE Plasma»: захват комбинации и установка в KDE
+    /// одним нажатием кнопки «Установить шорткат в KDE».
+    fn settings_kde_shortcut(&mut self, ui: &mut egui::Ui, cfg: &Config) {
+        if self.hotkey_candidate.is_empty() {
+            self.hotkey_candidate = cfg.hotkeys.snip_translate.clone();
+        }
+        theme::group_box(ui, "Системный шорткат KDE Plasma", |ui| {
+            ui.label(
+                "Нажмите сочетание клавиш и кнопку «Установить шорткат в KDE» — MST сам \
+                 создаст действие mst-snip.desktop и пропишет комбинацию в kglobalshortcutsrc. \
+                 Сочетание работает во всей системе KDE Plasma, поверх игр и любых окон.",
+            );
+            // Захват нажатия: одна клавиша с модификаторами (Esc — отмена).
+            if self.hotkey_capture
+                && let Some(combo) = capture_hotkey_combo(ui.ctx())
+            {
+                self.hotkey_capture = false;
+                if !combo.is_empty() {
+                    self.hotkey_candidate = combo;
+                }
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Сочетание:");
+                let mut candidate = self.hotkey_candidate.clone();
+                if theme::text_edit(ui, &mut candidate, 130.0, false, "Alt+Q").changed() {
+                    self.hotkey_candidate = candidate;
+                }
+                let label = if self.hotkey_capture {
+                    "Нажмите сочетание… (Esc — отмена)"
+                } else {
+                    "Нажать сочетание…"
+                };
+                if theme::tooltip(
+                    theme::button(ui, label),
+                    "Нажмите кнопку, затем нужную комбинацию на клавиатуре \
+                     (например, Alt+Q или Ctrl+Shift+X)",
+                )
+                .clicked()
+                {
+                    self.hotkey_capture = true;
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Готовые комбинации:");
+                for preset in HOTKEY_PRESETS {
+                    if theme::button(ui, preset).clicked() {
+                        self.hotkey_candidate = preset.to_string();
+                        self.hotkey_capture = false;
+                    }
+                }
+            });
+            // Статус установки в KDE.
+            match crate::hotkeys::installed_kde_shortcut() {
+                Some(combo) => {
+                    ui.label(format!("Установлен в KDE: {combo}"));
+                }
+                None => {
+                    ui.label("В KDE сочетание ещё не установлено.");
+                }
+            }
+            ui.horizontal_wrapped(|ui| {
+                if theme::tooltip(
+                    theme::button(ui, "Установить шорткат в KDE"),
+                    "Создать действие mst-snip.desktop и прописать сочетание в \
+                     kglobalshortcutsrc — сочетание сразу заработает во всей системе",
+                )
+                .clicked()
+                {
+                    let combo = self.hotkey_candidate.clone();
+                    self.install_kde_hotkey(&combo);
+                }
+                let installed = crate::hotkeys::installed_kde_shortcut().is_some();
+                if theme::tooltip(
+                    theme::button_enabled(ui, "Удалить из KDE", installed),
+                    "Убрать действие mst-snip.desktop и сочетание из настроек KDE",
+                )
+                .clicked()
+                {
+                    self.remove_kde_hotkey();
+                }
+                if theme::tooltip(
+                    theme::button(ui, "Скопировать команду"),
+                    "Запасной путь: скопировать команду запуска и вставить её вручную \
+                     в «Параметры системы → Клавиатура → Сочетания клавиш»",
+                )
+                .clicked()
+                {
+                    let command = ShortcutAction::SnipTranslate.current_command();
+                    ui.ctx().copy_text(command.clone());
+                    self.shared
+                        .set_status(format!("Команда скопирована: {command}"));
+                }
+            });
+            ui.label(format!(
+                "Файлы KDE: {} и {}",
+                crate::hotkeys::kde_desktop_path().display(),
+                crate::hotkeys::kglobalshortcuts_path().display()
+            ));
+        });
+    }
+
+    /// Установить системный шорткат KDE и синхронизировать комбинацию в конфиге.
+    fn install_kde_hotkey(&mut self, combo: &str) {
+        let Some(exe) = crate::hotkeys::current_exe_path() else {
+            self.shared
+                .set_status("Шорткат KDE не установлен: не найден путь к бинарнику MST");
+            return;
+        };
+        match crate::hotkeys::install_kde_shortcut(combo, &exe) {
+            Ok(()) => {
+                let kde = crate::hotkeys::kde_shortcut(combo).unwrap_or_else(|| combo.to_string());
+                self.set_hotkey(ShortcutAction::SnipTranslate, kde.clone());
+                tracing::info!(shortcut = %kde, "системный шорткат KDE установлен");
+                self.shared
+                    .set_status(format!("Системный шорткат KDE установлен: {kde}"));
+            }
+            Err(e) => {
+                tracing::warn!("шорткат KDE не установлен: {e:#}");
+                self.shared
+                    .set_status(format!("Шорткат KDE не установлен: {e}"));
+            }
+        }
+    }
+
+    /// Удалить системный шорткат KDE.
+    fn remove_kde_hotkey(&mut self) {
+        match crate::hotkeys::remove_kde_shortcut() {
+            Ok(()) => {
+                tracing::info!("системный шорткат KDE удалён");
+                self.shared
+                    .set_status("Системный шорткат KDE удалён (mst-snip.desktop)");
+            }
+            Err(e) => {
+                tracing::warn!("шорткат KDE не удалён: {e:#}");
+                self.shared
+                    .set_status(format!("Не удалось удалить шорткат KDE: {e}"));
+            }
+        }
     }
 
     /// Сохранить комбинацию одного системного действия.
@@ -476,6 +629,95 @@ impl TranslatorApp {
                 self.quit_now(ctx);
             }
         });
+    }
+}
+
+/// Готовые комбинации для системного шортката KDE (популярные и свободные).
+const HOTKEY_PRESETS: [&str; 4] = ["Alt+Q", "Alt+W", "Ctrl+Shift+X", "Print"];
+
+/// Считать нажатую в этом кадре комбинацию в нотации `Ctrl+Shift+X`.
+///
+/// Возвращает `None`, если клавиш не нажимали, и `Some("")` при `Esc` — так
+/// интерактивный захват отменяется.
+fn capture_hotkey_combo(ctx: &egui::Context) -> Option<String> {
+    let events = ctx.input(|i| i.events.clone());
+    for event in events {
+        if let egui::Event::Key {
+            key,
+            pressed: true,
+            modifiers,
+            ..
+        } = event
+        {
+            if key == egui::Key::Escape {
+                return Some(String::new());
+            }
+            return Some(combo_from_key(key, modifiers));
+        }
+    }
+    None
+}
+
+/// Комбинация клавиш в нотации MST/KDE для нажатия egui.
+fn combo_from_key(key: egui::Key, modifiers: egui::Modifiers) -> String {
+    let mut combo = String::new();
+    for (enabled, name) in [
+        (modifiers.ctrl, "Ctrl"),
+        (modifiers.alt, "Alt"),
+        (modifiers.shift, "Shift"),
+        (modifiers.mac_cmd, "Meta"),
+    ] {
+        if enabled {
+            combo.push_str(name);
+            combo.push('+');
+        }
+    }
+    combo.push_str(key.name());
+    combo
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Захват клавиш собирает комбинацию ровно в формате KDE.
+    #[test]
+    fn hotkey_capture_formats_the_pressed_combination() {
+        assert_eq!(
+            combo_from_key(egui::Key::Q, egui::Modifiers::ALT),
+            "Alt+Q"
+        );
+        assert_eq!(
+            combo_from_key(
+                egui::Key::X,
+                egui::Modifiers::CTRL.plus(egui::Modifiers::SHIFT)
+            ),
+            "Ctrl+Shift+X"
+        );
+        assert_eq!(
+            combo_from_key(
+                egui::Key::S,
+                egui::Modifiers::SHIFT.plus(egui::Modifiers::MAC_CMD)
+            ),
+            "Shift+Meta+S"
+        );
+        assert_eq!(combo_from_key(egui::Key::F5, egui::Modifiers::NONE), "F5");
+    }
+
+    /// Готовые комбинации — валидные для KDE и уникальные.
+    #[test]
+    fn hotkey_presets_are_valid_kde_combinations() {
+        let mut names: Vec<String> = Vec::new();
+        for preset in HOTKEY_PRESETS {
+            let combo = crate::hotkeys::kde_shortcut(preset)
+                .unwrap_or_else(|| panic!("пресет {preset} не форматируется"));
+            names.push(combo);
+        }
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), HOTKEY_PRESETS.len(), "пресеты повторяются");
+        assert!(HOTKEY_PRESETS.contains(&"Alt+Q"));
+        assert!(HOTKEY_PRESETS.contains(&"Print"));
     }
 }
 

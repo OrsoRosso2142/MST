@@ -142,4 +142,29 @@ mod tests {
         let boxes = postprocess(&m, w, h, 1.0, 1.0, 0.3, 0.5, 1.5, 3);
         assert_eq!(boxes.len(), 2);
     }
+
+    /// Порог `unclip` версии 0.92 (`1.8`) расширяет бокс, но **не склеивает**
+    /// соседние слова: два близких компонента остаются двумя боксами.
+    #[test]
+    fn larger_unclip_keeps_neighbouring_words_separate() {
+        let (w, h) = (60usize, 20usize);
+        // Два слова с зазором 4 px.
+        let mut m = map_with_rect(w, h, 2, 4, 8, 8);
+        for y in 4..12 {
+            for x in 14..22 {
+                m[y * w + x] = 0.9;
+            }
+        }
+        let loose = postprocess(&m, w, h, 1.0, 1.0, 0.3, 0.5, 1.5, 3);
+        let tight = postprocess(&m, w, h, 1.0, 1.0, 0.3, 0.5, 1.8, 3);
+        assert_eq!(loose.len(), 2);
+        assert_eq!(tight.len(), 2, "unclip 1.8 не должен склеивать слова");
+        // Больший unclip даёт более широкие боксы (запас вокруг букв).
+        let loose_w = loose[0][2];
+        let tight_w = tight[0][2];
+        assert!(
+            tight_w >= loose_w,
+            "unclip 1.8 ({tight_w}) уже, чем 1.5 ({loose_w})"
+        );
+    }
 }

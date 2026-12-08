@@ -1,6 +1,6 @@
-//! MST 0.91 — Mishenkin Screen Translator.
+//! MST 0.92 — Mishenkin Screen Translator.
 //!
-//! Архитектура 0.91 (без постоянного захвата экрана):
+//! Архитектура 0.92 (без постоянного захвата экрана):
 //! * **перевод области** — снимок выделения через KDE Spectacle
 //!   (`--region --background --nonotify --output /tmp/mst-snip.png`) или
 //!   резервный XDG Screenshot Portal, затем RapidOCR и перевод;
@@ -58,7 +58,7 @@ fn main() -> anyhow::Result<()> {
     // `--snip-translate`: сначала снимок области через Spectacle/портал.
     // Если экземпляр уже запущен, готовый файл передаётся ему по IPC
     // (`snip-image <путь>`); иначе этот процесс становится главным окном и
-    // переводит снимок сам (версия 0.91).
+    // переводит снимок сам (версия 0.92).
     let mut pending_snip: Option<image::RgbaImage> = None;
     if matches!(requested, Some(shared::Command::SnipTranslate)) {
         match snip::capture_file() {
@@ -110,13 +110,20 @@ fn main() -> anyhow::Result<()> {
     icon::install_desktop_icon();
     icon::install_file_icon();
 
+    // Установленный ранее системный шорткат KDE продолжает работать после
+    // обновления: путь `Exec=` в mst-snip.desktop обновляется на текущий
+    // бинарник (MST_0.91 → MST_0.92). Best-effort.
+    if let Some(exe) = hotkeys::current_exe_path() {
+        hotkeys::refresh_kde_shortcut_exe(&exe);
+    }
+
     // Одноразовая миграция 0.81 → 0.82: уже скачанные модели OCR переносятся
     // из ~/.local/share/screen-translator/models в ~/.local/share/mst/models.
     ocr::models::migrate_legacy_models();
 
     let store = Arc::new(config::Store::load());
     let cfg = store.snapshot();
-    tracing::info!(config = %store.path().display(), "starting mst 0.91");
+    tracing::info!(config = %store.path().display(), "starting mst 0.92");
 
     let shared = shared::Shared::new();
     shared.lock().always_on_top = cfg.ui.always_on_top;

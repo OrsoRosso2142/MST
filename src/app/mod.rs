@@ -1,4 +1,4 @@
-//! Компактное главное окно MST 0.91 в стиле Windows 2000.
+//! Компактное главное окно MST 0.92 в стиле Windows 2000.
 //!
 //! Две главные функции (никакого постоянного захвата экрана):
 //! * кнопка **«Перевести область экрана…»** — снимок области через KDE
@@ -47,12 +47,12 @@ pub const WINDOW_SIZE: (f32, f32) = (620.0, 600.0);
 pub const MIN_WINDOW_SIZE: (f32, f32) = (500.0, 460.0);
 
 /// Версия программы, отображаемая в заголовке окна и статус-баре.
-pub const VERSION_LABEL: &str = "0.91";
+pub const VERSION_LABEL: &str = "0.92";
 
 /// Отступ версии в статус-баре от треугольного ресайз-грипа (точки).
 ///
 /// Грип занимает правые `theme::RESIZE_GRIP` px, ещё 19 px — чёткий зазор,
-/// чтобы надпись `ver. 0.91` не упиралась в уголок окна.
+/// чтобы надпись `ver. 0.92` не упиралась в уголок окна.
 pub const STATUS_VERSION_GAP: f32 = 19.0;
 
 /// Родительская директория файла для кнопки «Открыть папку» в «О программе».
@@ -97,6 +97,10 @@ pub struct TranslatorApp {
     /// Измеренная высота несгибаемой части окна (заголовки блоков, кнопка
     /// снимка области, разделители) — для пропорционального заполнения.
     block_overhead: f32,
+    /// Идёт интерактивный захват сочетания клавиш (кнопка «Нажать сочетание…»).
+    hotkey_capture: bool,
+    /// Захваченная комбинация для установки в KDE (`Alt+Q`, `Ctrl+Shift+X`).
+    hotkey_candidate: String,
     initialized: bool,
     font_path: Option<String>,
     /// Классические значки Windows 2000 для диалогов и статуса.
@@ -146,6 +150,8 @@ impl TranslatorApp {
             close_confirm: false,
             allow_close: false,
             block_overhead: blocks::INITIAL_OVERHEAD,
+            hotkey_capture: false,
+            hotkey_candidate: String::new(),
             initialized: false,
             font_path,
             icons: crate::icon::UiIcons::load(&cc.egui_ctx),
@@ -632,11 +638,11 @@ impl eframe::App for TranslatorApp {
 mod tests {
     use super::*;
 
-    /// Версия `0.91` отображается в заголовке окна и в статус-баре, а отступ
-    /// надписи `ver. 0.91` от ресайз-грипа — 18–20 px.
+    /// Версия `0.92` отображается в заголовке окна и в статус-баре, а отступ
+    /// надписи `ver. 0.92` от ресайз-грипа — 18–20 px.
     #[test]
-    fn version_and_status_bar_spacing_match_0_91() {
-        assert_eq!(VERSION_LABEL, "0.91");
+    fn version_and_status_bar_spacing_match_0_92() {
+        assert_eq!(VERSION_LABEL, "0.92");
         assert!(
             (18.0..=20.0).contains(&STATUS_VERSION_GAP),
             "отступ {} px вне диапазона 18–20",
