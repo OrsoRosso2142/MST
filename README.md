@@ -1,12 +1,12 @@
-# MST_0.93 (Mishenkin Screen Translator)
+# MST_0.93.1 (Mishenkin Screen Translator)
 
 **MST — Mishenkin Screen Translator** — лёгкий экранный переводчик на Rust для
-**KDE Plasma** (Wayland / X11) в стиле Windows 2000. В версии **0.93** остались
+**KDE Plasma** (Wayland / X11) в стиле Windows 2000. В версии **0.93.1** остались
 две быстрые функции — **перевод выделенной области** и встроенный **ручной
 переводчик**, а внутренние блоки окна можно сворачивать и растягивать.
 
 * **Перевод области экрана** — кнопка «Перевести область экрана…», системная
-  горячая клавиша или `./MST_0.93 --snip-translate`: KDE **Spectacle** снимает
+  горячая клавиша или `./MST_0.93.1 --snip-translate`: KDE **Spectacle** снимает
   выделенный прямоугольник (`--region --background --nonotify --output`), PNG
   читается в память и сразу удаляется, затем работает локальное распознавание
   **RapidOCR** и перевод. Если `spectacle` не установлен, используется резервный
@@ -66,7 +66,7 @@ sudo apt install -y spectacle
 
 `cmake` и `clang`/`libclang-dev` нужны для сборки BoringSSL (TLS-эмуляция
 Chrome). Нужен `rustc`/`cargo` **1.92+** (проверено на 1.93.1). GStreamer и
-PipeWire для работы MST 0.93 **не требуются**: видеопоток не захватывается.
+PipeWire для работы MST 0.93.1 **не требуются**: видеопоток не захватывается.
 OpenCV и Python не используются — вся обработка изображений написана на чистом
 Rust поверх крейта `image`.
 
@@ -74,12 +74,12 @@ Rust поверх крейта `image`.
 
 ```bash
 cargo build --release
-cp -f target/release/MST MST_0.93
+cp -f target/release/MST MST_0.93.1
 
 # значок файла бинарника (необязательно, нужен gio):
-gio set "$(pwd)/MST_0.93" metadata::custom-icon "file://$(pwd)/assets/icon.png"
+gio set "$(pwd)/MST_0.93.1" metadata::custom-icon "file://$(pwd)/assets/icon.png"
 
-./MST_0.93
+./MST_0.93.1
 ```
 
 Шрифт **Tahoma** устанавливается в `~/.local/share/fonts/tahoma/` (команда
@@ -103,10 +103,10 @@ Nearest Neighbor, без размытия) вместе с ярлыком `mst.d
 ### CLI-флаги
 
 ```bash
-./MST_0.93 --toggle            # показать/скрыть окно (по умолчанию)
-./MST_0.93 --snip-translate    # снять область экрана и перевести её
-./MST_0.93 --quit              # выход
-./MST_0.93 --install-autostart # автозапуск ~/.config/autostart/mst.desktop
+./MST_0.93.1 --toggle            # показать/скрыть окно (по умолчанию)
+./MST_0.93.1 --snip-translate    # снять область экрана и перевести её
+./MST_0.93.1 --quit              # выход
+./MST_0.93.1 --install-autostart # автозапуск ~/.config/autostart/mst.desktop
 ```
 
 `--snip-translate` формирует `/tmp/mst-snip.png` (старый файл удаляется),
@@ -135,30 +135,45 @@ PNG читается в память (`image::open`) и сразу удаляе�
    (`Esc` отменяет захват) либо выберите готовый пресет `Alt+Q`, `Alt+W`,
    `Ctrl+Shift+X`, `Print`;
 2. нажмите **«Установить шорткат в KDE»** — MST создаёт действие
-   `~/.local/share/applications/mst-snip.desktop`:
+   `~/.local/share/applications/mst-snip.desktop` в точном формате командного
+   шортката KDE Plasma 6 (**без `NoDisplay=true`** — с ним KCM «Сочетания
+   клавиш» не показывает приложение в списке Applications):
 
    ```ini
    [Desktop Entry]
    Type=Application
    Name=MST: Перевести область экрана
-   Exec=/абсолютный/путь/к/MST_0.93 --snip-translate
+   Exec=/абсолютный/путь/к/MST_0.93.1 --snip-translate
    Icon=mst
-   NoDisplay=true
+   Terminal=false
+   StartupNotify=false
    X-KDE-GlobalAccel-CommandShortcut=true
    ```
 
-   прописывает комбинацию в `~/.config/kglobalshortcutsrc` (секции
-   `[mst-snip.desktop]` и `[services][mst-snip.desktop]`, формат
-   `Alt+Q,none,MST: Перевести область экрана`) и уведомляет демон
-   `kglobalaccel` (`kbuildsycoca6` / `kbuildsycoca5` и перезапуск
-   `plasma-kglobalaccel.service`, best-effort);
+   прописывает комбинацию через **`kwriteconfig6`** (fallback —
+   `kwriteconfig5`, затем встроенный INI-редактор) в
+   `~/.config/kglobalshortcutsrc` — секции `[services][mst-snip.desktop]` и
+   `[mst-snip.desktop]`, ключ
+   `_launch=Alt+Q,none,MST: Перевести область экрана`; пересобирает кэш служб
+   (`kbuildsycoca6 --noincremental`), вызывает D-Bus `doRegister` в
+   `org.kde.kglobalaccel` и перезапускает standalone-демон
+   `plasma-kglobalaccel.service` (Plasma 5), если он владеет сервисом;
 3. рядом показан статус **«Установлен в KDE: Alt+Q»**, кнопка
-   **«Удалить из KDE»** (убирает `.desktop` и обе секции конфигурации) и
-   запасная кнопка **«Скопировать команду»**.
+   **«Удалить из KDE»** (убирает `.desktop`, обе секции конфигурации и вызывает
+   `unRegister`) и запасная кнопка **«Скопировать команду»**.
+
+> **KDE Plasma 6.6:** демон `kglobalaccel` встроен в KWin (`libKGlobalAccelD.so`
+> внутри `kwin_wayland`), а `plasma-kglobalaccel.service` остался запасным
+> вариантом для сеансов без KWin. Список компонентов KWin читает один раз при
+> запуске, поэтому новый `.desktop` появляется в KCM сразу после
+> `kbuildsycoca6`, а само сочетание включается при следующем запуске KWin
+> (выход и вход) — перезапускать KWin из приложения нельзя, это закрыло бы
+> графический сеанс. В Plasma 5 (отдельный `kglobalacceld`) сочетание
+> применяется сразу после перезапуска сервиса.
 
 При запуске новой версии путь `Exec=` в уже установленном `mst-snip.desktop`
-обновляется автоматически (`MST_0.91` → `MST_0.93`), поэтому сочетание
-продолжает работать после обновления.
+обновляется автоматически (`MST_0.93` → `MST_0.93.1`), после чего пересобирается
+кэш служб — сочетание продолжает работать после обновления.
 
 Блок **«Горячие клавиши (KDE Plasma)»** содержит два действия: «Перевести
 область экрана» (приоритет) и «Показать/скрыть окно». Для каждого действия
@@ -168,7 +183,7 @@ PNG читается в память (`image::open`) и сразу удаляе�
 
 * **Параметры системы вручную** — Параметры системы → Клавиатура → Сочетания
   клавиш → Добавить новую → Команда или сценарий… — вставьте скопированную
-  команду (`/полный/путь/к/MST_0.93 --snip-translate` или `… --toggle`).
+  команду (`/полный/путь/к/MST_0.93.1 --snip-translate` или `… --toggle`).
 * **XDG GlobalShortcuts Portal** (`ashpd::desktop::global_shortcuts`) —
   нативно поддерживается в KDE Plasma 6 Wayland: кнопка «Открыть диалог
   портала» вызывает системный диалог назначения сочетаний, команды доходят до
@@ -239,6 +254,29 @@ DBNet: `thresh = 0.3`, `box_thresh = 0.5`, `unclip_ratio = 1.6` — соседн
 * **Горячие клавиши** — см. выше.
 * **Система** — автозапуск, «поверх всех окон», окно результата,
   автокопирование перевода в буфер обмена, пути конфигурации и моделей, выход.
+
+### Что изменилось в 0.93.1
+
+* **Исправлена регистрация системного шортката в KDE Plasma 6.** `.desktop`
+  создаётся без `NoDisplay=true` (именно он скрывал «MST: Перевести область
+  экрана» из списка Applications в KCM «Сочетания клавиш») и с полным набором
+  ключей командного шортката: `Type=Application`, `Name`, абсолютный `Exec=`,
+  `Icon=mst`, `Terminal=false`, `StartupNotify=false`,
+  `X-KDE-GlobalAccel-CommandShortcut=true`.
+* Комбинация пишется через **`kwriteconfig6`** (fallback `kwriteconfig5`, затем
+  встроенный INI-редактор) в `[services][mst-snip.desktop]` и
+  `[mst-snip.desktop]` файла `~/.config/kglobalshortcutsrc`.
+* После установки пересобирается кэш служб (`kbuildsycoca6 --noincremental`),
+  вызывается D-Bus `doRegister` в `org.kde.kglobalaccel`, а standalone-демон
+  `plasma-kglobalaccel.service` перезапускается только если он сам владеет
+  сервисом (Plasma 5). В Plasma 6.6 `kglobalaccel` встроен в KWin, поэтому
+  компонент подхватывается при следующем запуске KWin; в статусе настроек это
+  честно показывается. Небезопасные методы (`setForeignShortcutKeys`,
+  `globalShortcutsByKey`) не вызываются — в KWin 6.6 они роняют композитор.
+* `Exec=` в уже установленном `.desktop` обновляется при запуске новой версии,
+  после чего пересобирается кэш служб (клавиша запускает новый бинарник).
+* Версия программы: `0.93.1` в заголовке окна (`MST 0.93.1 — экранный
+  переводчик`) и в статус-баре (`ver. 0.93.1`).
 
 ### Что изменилось в 0.93
 

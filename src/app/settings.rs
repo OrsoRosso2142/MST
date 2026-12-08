@@ -484,9 +484,20 @@ impl TranslatorApp {
             Ok(()) => {
                 let kde = crate::hotkeys::kde_shortcut(combo).unwrap_or_else(|| combo.to_string());
                 self.set_hotkey(ShortcutAction::SnipTranslate, kde.clone());
-                tracing::info!(shortcut = %kde, "системный шорткат KDE установлен");
-                self.shared
-                    .set_status(format!("Системный шорткат KDE установлен: {kde}"));
+                // В Plasma 6 демон GlobalAccel живёт внутри KWin и читает список
+                // компонентов при старте: если компонента ещё нет в живом
+                // демоне, сочетание включится после перезапуска KWin.
+                let live = crate::hotkeys::kde_shortcut_live();
+                tracing::info!(shortcut = %kde, live, "системный шорткат KDE установлен");
+                let status = if live {
+                    format!("Системный шорткат KDE установлен: {kde}")
+                } else {
+                    format!(
+                        "Системный шорткат KDE сохранён: {kde} · в Plasma 6 сочетание \
+                         включится после перезапуска KWin (выход и вход)"
+                    )
+                };
+                self.shared.set_status(status);
             }
             Err(e) => {
                 tracing::warn!("шорткат KDE не установлен: {e:#}");
