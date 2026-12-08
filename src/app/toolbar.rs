@@ -151,12 +151,42 @@ impl TranslatorApp {
                     }
                     if theme::menu_item_checked(
                         ui,
-                        "Показывать исходный текст",
-                        Some(cfg.ui.show_source),
+                        "Блок «Ручной ввод»",
+                        Some(cfg.ui.show_manual_input),
                         true,
                     ) {
-                        let next = !cfg.ui.show_source;
-                        self.save_ui(|c| c.show_source = next);
+                        let next = !cfg.ui.show_manual_input;
+                        self.save_ui(|c| c.show_manual_input = next);
+                        theme::close_menu(ui);
+                    }
+                    if theme::menu_item_checked(
+                        ui,
+                        "Блок «Перевод»",
+                        Some(cfg.ui.show_translation),
+                        true,
+                    ) {
+                        let next = !cfg.ui.show_translation;
+                        self.save_ui(|c| c.show_translation = next);
+                        theme::close_menu(ui);
+                    }
+                    if theme::menu_item_checked(
+                        ui,
+                        "Блок «Распознанный текст (OCR)»",
+                        Some(cfg.ui.show_ocr_text),
+                        true,
+                    ) {
+                        let next = !cfg.ui.show_ocr_text;
+                        self.save_ui(|c| c.show_ocr_text = next);
+                        theme::close_menu(ui);
+                    }
+                    if theme::menu_item_checked(
+                        ui,
+                        "Блок «История»",
+                        Some(cfg.ui.show_history),
+                        true,
+                    ) {
+                        let next = !cfg.ui.show_history;
+                        self.save_ui(|c| c.show_history = next);
                         theme::close_menu(ui);
                     }
                     if theme::menu_item_checked(
@@ -167,16 +197,6 @@ impl TranslatorApp {
                     ) {
                         let next = !cfg.ui.translation_window;
                         self.save_ui(|c| c.translation_window = next);
-                        theme::close_menu(ui);
-                    }
-                    if theme::menu_item_checked(
-                        ui,
-                        "История переводов",
-                        Some(cfg.ui.show_history),
-                        true,
-                    ) {
-                        let next = !cfg.ui.show_history;
-                        self.save_ui(|c| c.show_history = next);
                         theme::close_menu(ui);
                     }
                     theme::menu_separator(ui);
@@ -200,19 +220,16 @@ impl TranslatorApp {
 
 
 impl TranslatorApp {
-    /// Блок «Перевод области экрана»: кнопка снимка, статус и результат.
-    pub(super) fn draw_snip_section(&mut self, ui: &mut egui::Ui, cfg: &Config) {
-        let (status, snip_active, result, source, error, ocr_status, translating) = {
+    /// Верхний блок «Перевод области экрана»: кнопка снимка, статус и ошибка.
+    ///
+    /// Готовый перевод показывается в блоке «Перевод», а распознанный текст —
+    /// в блоке «Распознанный текст (OCR)» (0.91): каждый блок можно свернуть.
+    pub(super) fn draw_snip_section(&mut self, ui: &mut egui::Ui, _cfg: &Config) {
+        let (status, snip_active, error, ocr_status, translating) = {
             let s = self.shared.lock();
             (
                 s.status.clone(),
                 s.snip_active,
-                s.manual_result.clone(),
-                s.ocr_paragraphs
-                    .iter()
-                    .map(|p| p.text.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n"),
                 s.manual_error.clone(),
                 s.ocr_status.clone(),
                 s.manual_translating,
@@ -247,59 +264,57 @@ impl TranslatorApp {
                     ui.colored_label(theme::ERROR_TEXT, format!("Ошибка: {err}"));
                 });
             }
-
-            // Готовый перевод области и кнопка «Копировать».
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 10.0;
-                ui.label("Перевод:");
-                let has_result = result
-                    .as_deref()
-                    .map(|t| !t.trim().is_empty())
-                    .unwrap_or(false);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::tooltip(
-                        theme::button_enabled(ui, "Копировать", has_result),
-                        "Скопировать перевод в буфер обмена",
-                    )
-                    .clicked()
-                        && let Some(text) = &result
-                    {
-                        ui.ctx().copy_text(text.clone());
-                    }
-                });
-            });
-            theme::output_box(ui, |ui| {
-                let height = 96.0_f32.min(ui.available_height().max(60.0));
-                theme::scroll_area(ui, "mst-snip-result-scroll", Some(height), true, |ui| {
-                    match result.as_deref().map(str::trim) {
-                        Some(text) if !text.is_empty() => {
-                            ui.label(egui::RichText::new(text).size(cfg.ui.font_size));
-                        }
-                        _ if translating => {
-                            ui.label("Перевод…");
-                        }
-                        _ => {
-                            ui.label(
-                                "Нажмите «Перевести область экрана…» — MST снимает выделенную \
-                                 область и переводит текст с неё.",
-                            );
-                        }
-                    }
-                });
-            });
-
-            // Исходный (распознанный) текст — по настройке «Показывать исходный текст».
-            if cfg.ui.show_source && !source.trim().is_empty() {
-                ui.add_space(2.0);
-                ui.label("Распознанный текст:");
-                theme::output_box(ui, |ui| {
-                    let height = 72.0_f32.min(ui.available_height().max(48.0));
-                    theme::scroll_area(ui, "mst-ocr-source-scroll", Some(height), true, |ui| {
-                        ui.label(&source);
-                    });
-                });
-            }
         });
+    }
+}
+
+impl TranslatorApp {
+    /// Блок «Распознанный текст (OCR)»: что именно прочитал RapidOCR.
+    ///
+    /// `height` — высота белого поля (тянется разделителем блока).
+    pub(super) fn draw_ocr_text(&mut self, ui: &mut egui::Ui, height: f32) {
+        let (source, ocr_status, runs) = {
+            let s = self.shared.lock();
+            (
+                s.ocr_paragraphs
+                    .iter()
+                    .map(|p| p.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                s.ocr_status.clone(),
+                s.ocr_runs,
+            )
+        };
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 10.0;
+            let has_source = !source.trim().is_empty();
+            if theme::tooltip(
+                theme::button_enabled(ui, "Копировать", has_source),
+                "Скопировать распознанный текст в буфер обмена",
+            )
+            .clicked()
+                && has_source
+            {
+                ui.ctx().copy_text(source.clone());
+            }
+            ui.add(
+                egui::Label::new(egui::RichText::new(format!("{ocr_status} · прогонов: {runs}")))
+                    .truncate(),
+            );
+        });
+        // Точная высота поля распознанного текста (тянется разделителем).
+        super::manual::field(
+            ui,
+            "mst-ocr-source-scroll",
+            height.max(super::blocks::MIN_BLOCK_HEIGHT),
+            |ui| {
+                if source.trim().is_empty() {
+                    ui.label("Распознанный текст появится здесь после перевода области экрана.");
+                } else {
+                    ui.label(&source);
+                }
+            },
+        );
     }
 }
 

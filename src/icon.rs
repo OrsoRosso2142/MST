@@ -96,8 +96,8 @@ pub fn shared() -> Arc<egui::IconData> {
 
 /// `app_id` всех окон MST и `StartupWMClass` в `.desktop`-файле (Wayland/X11).
 ///
-/// По этому идентификатору панель задач GNOME сопоставляет окно с ярлыком
-/// `mst.desktop` и показывает значок MST (версия 0.63.1).
+/// По этому идентификатору панель задач KDE (Plasma) сопоставляет окно с
+/// ярлыком `mst.desktop` и показывает значок MST (версия 0.63.1).
 pub const APP_ID: &str = "mst";
 
 /// Сырые PNG-байты значка: внешний `assets/icon.png`, иначе встроенная копия.
@@ -338,8 +338,8 @@ pub fn refresh_icon_cache(data_dir: &Path) {
 /// (`Icon=mst`, `StartupWMClass=mst`), удаляет устаревший пользовательский
 /// `hicolor/index.theme` (он перекрывал системные значки), после чего
 /// обновляет кэш значков (`gtk-update-icon-cache`) и базу ярлыков
-/// (`update-desktop-database`), чтобы панель задач GNOME/Wayland/X11 сразу
-/// показала новый значок. Ошибки только логируются — запуск не падает.
+/// (`update-desktop-database`), чтобы панель задач KDE Plasma (Wayland/X11)
+/// сразу показала новый значок. Ошибки только логируются — запуск не падает.
 pub fn install_desktop_icon() {
     let Some(data_dir) = dirs::data_dir() else {
         tracing::warn!("каталог данных пользователя не найден — значок панели не установлен");

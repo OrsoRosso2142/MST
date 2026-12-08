@@ -4,7 +4,7 @@
 //! used by the RapidOCR ONNX models we download.
 
 use image::imageops::FilterType;
-use image::{imageops, RgbaImage};
+use image::{imageops, DynamicImage, GrayImage, RgbImage, RgbaImage};
 
 /// Detection input size: both dimensions multiples of 32, longest side capped
 /// at `limit` (PP-OCR "limit_type=max", multiple-of-32 rounding).
@@ -95,6 +95,148 @@ pub fn to_rec_batch(images: &[&RgbaImage], img_h: u32, net_w: u32) -> Vec<f32> {
         }
     }
     data
+}
+
+/// Множитель увеличения игрового снимка перед распознаванием (2×).
+pub const GAME_SCALE: f32 = 2.0;
+
+/// Средняя яркость, ниже которой кадр считается «тёмным» (светлый текст на
+/// тёмной полупрозрачной плашке) и инвертируется.
+pub const DARK_MEAN_THRESHOLD: f64 = 128.0;
+
+/// Ширина полосы строки при сортировке боксов (`(y / 20).round()`).
+///
+/// Учитывает 2× увеличение игрового снимка: строки, отличающиеся по `y` меньше
+/// чем на половину полосы, считаются одной строкой и сортируются по `x`.
+pub const ROW_BAND: f32 = 20.0;
+
+/// Средняя яркость кадра в оттенках серого (0..=255).
+pub fn mean_luma(gray: &GrayImage) -> f64 {
+    if gray.width() == 0 || gray.height() == 0 {
+        return 0.0;
+    }
+    let sum: u64 = gray.pixels().map(|p| p[0] as u64).sum();
+    sum as f64 / gray.pixels().len() as f64
+}
+
+/// Инвертировать изображение в оттенках серого (`v → 255 - v`).
+pub fn invert_in_place(gray: &mut GrayImage) {
+    for pixel in gray.pixels_mut() {
+        pixel[0] = 255 - pixel[0];
+    }
+}
+
+/// Гистограмма яркости (256 корзин) изображения в оттенках серого.
+pub fn luma_histogram(gray: &GrayImage) -> [u64; 256] {
+    let mut hist = [0u64; 256];
+    for pixel in gray.pixels() {
+        hist[pixel[0] as usize] += 1;
+    }
+    hist
+}
+
+/// Порог Оцу по 256-корзинной гистограмме яркости.
+///
+/// Метод максимизирует межклассовую дисперсию `ω₀ω₁(μ₀ − μ₁)²`. Возвращает
+/// порог `t`: пиксели `> t` — фон (белый), `<= t` — текст (чёрный). Пустая
+/// гистограмма даёт нейтральный порог 127.
+pub fn otsu_threshold_from_histogram(hist: &[u64; 256]) -> u8 {
+    let total: u64 = hist.iter().sum();
+    if total == 0 {
+        return 127;
+    }
+    let sum_all: f64 = hist
+        .iter()
+        .enumerate()
+        .map(|(level, &count)| level as f64 * count as f64)
+        .sum();
+    let mut weight_bg = 0u64;
+    let mut sum_bg = 0.0f64;
+    let mut best_threshold = 0u8;
+    let mut best_variance = f64::NEG_INFINITY;
+    for level in 0..256usize {
+        weight_bg += hist[level];
+        if weight_bg == 0 {
+            continue;
+        }
+        let weight_fg = total - weight_bg;
+        if weight_fg == 0 {
+            break;
+        }
+        sum_bg += level as f64 * hist[level] as f64;
+        let mean_bg = sum_bg / weight_bg as f64;
+        let mean_fg = (sum_all - sum_bg) / weight_fg as f64;
+        let variance = weight_bg as f64 * weight_fg as f64 * (mean_bg - mean_fg).powi(2);
+        if variance > best_variance {
+            best_variance = variance;
+            best_threshold = level as u8;
+        }
+    }
+    best_threshold
+}
+
+/// Порог Оцу для изображения в оттенках серого.
+pub fn otsu_threshold(gray: &GrayImage) -> u8 {
+    otsu_threshold_from_histogram(&luma_histogram(gray))
+}
+
+/// Бинаризация: `> threshold` → белый (255), иначе чёрный (0).
+pub fn binarize_in_place(gray: &mut GrayImage, threshold: u8) {
+    for pixel in gray.pixels_mut() {
+        pixel[0] = if pixel[0] > threshold { 255 } else { 0 };
+    }
+}
+
+/// Расширить изображение в оттенках серого до трёх каналов (R = G = B).
+pub fn gray_to_rgb(gray: &GrayImage) -> RgbImage {
+    let (w, h) = gray.dimensions();
+    let mut rgb = RgbImage::new(w, h);
+    for (x, y, pixel) in gray.enumerate_pixels() {
+        let v = pixel[0];
+        rgb.put_pixel(x, y, image::Rgb([v, v, v]));
+    }
+    rgb
+}
+
+/// Игровая предобработка снимка области (версия 0.91).
+///
+/// Порядок шагов повторяет эталонный скрипт пользователя:
+/// 1. **2× увеличение** методом [`FilterType::CatmullRom`] (аналог
+///    `INTER_CUBIC` в OpenCV) — мелкий игровой текст становится вдвое крупнее;
+/// 2. **оттенки серого** (`grayscale`);
+/// 3. **автоинверсия тёмного фона**: если средняя яркость `mean < 128`
+///    (светлые буквы на тёмной плашке), каждый пиксель заменяется на `255 - v`,
+///    чтобы текст стал чёрным на белом;
+/// 4. **бинаризация Оцу**: порог по гистограмме яркости, чисто чёрный текст
+///    (`0`) на чисто белом фоне (`255`);
+/// 5. конвертация в **3-канальный RGB** для подачи в `det` и `rec`.
+///
+/// Всё реализовано на чистом Rust поверх крейта `image` — без OpenCV и Python.
+pub fn preprocess_game_image(img: &DynamicImage) -> DynamicImage {
+    let width = ((img.width() as f32) * GAME_SCALE).round().max(1.0) as u32;
+    let height = ((img.height() as f32) * GAME_SCALE).round().max(1.0) as u32;
+    let scaled = img.resize_exact(width, height, FilterType::CatmullRom);
+    let mut gray = scaled.to_luma8();
+    if mean_luma(&gray) < DARK_MEAN_THRESHOLD {
+        invert_in_place(&mut gray);
+    }
+    let threshold = otsu_threshold(&gray);
+    binarize_in_place(&mut gray, threshold);
+    DynamicImage::ImageRgb8(gray_to_rgb(&gray))
+}
+
+/// Ключ сортировки бокса: номер строки `(y / 20).round()`, затем `x`.
+pub fn row_key(rect: [i32; 4]) -> (i32, i32) {
+    ((rect[1] as f32 / ROW_BAND).round() as i32, rect[0])
+}
+
+/// Отсортировать распознанные строки по строкам изображения и слева направо.
+///
+/// Сортировка учитывает 2× масштаб игровой предобработки: слова одной строки
+/// (`y` в пределах половины [`ROW_BAND`]) всегда идут строго слева направо, без
+/// перескоков из-за дрожания координат.
+pub fn sort_lines_by_rows(lines: &mut [crate::shared::TextLine]) {
+    lines.sort_by_key(|line| row_key(line.rect));
 }
 
 #[cfg(test)]
@@ -205,5 +347,100 @@ mod tests {
         assert_eq!(padded, 0.0, "padding справа не нулевой: {padded}");
         // Реальная часть — чёрная (B = 0 → -1.0).
         assert!((data[5 * fw] + 1.0).abs() < 1e-6);
+    }
+
+    /// Порог Оцу на бимодальном изображении попадает между двумя пиками.
+    #[test]
+    fn otsu_threshold_splits_a_bimodal_histogram() {
+        let mut hist = [0u64; 256];
+        hist[20] = 900; // тёмный текст
+        hist[230] = 100; // светлый фон
+        let threshold = otsu_threshold_from_histogram(&hist);
+        assert!(
+            (20..230).contains(&threshold),
+            "порог Оцу {threshold} вне диапазона 20..230"
+        );
+
+        // То же на реальном изображении: 4 светлых пикселя на тёмном фоне.
+        let mut gray = GrayImage::from_pixel(8, 8, image::Luma([20u8]));
+        for x in 0..2 {
+            gray.put_pixel(x, 0, image::Luma([230u8]));
+        }
+        let threshold = otsu_threshold(&gray);
+        assert!((20..230).contains(&threshold), "порог {threshold}");
+
+        // Пустая гистограмма — нейтральный порог, без паники.
+        assert_eq!(otsu_threshold_from_histogram(&[0u64; 256]), 127);
+    }
+
+    /// Тёмный кадр (mean < 128) инвертируется: фон становится белым (255),
+    /// светлый текст — чёрным (0) после бинаризации Оцу.
+    #[test]
+    fn dark_frame_is_inverted_and_binarised() {
+        // Тёмная плашка (30) со светлой надписью (200) в центре.
+        let mut img = RgbaImage::from_pixel(16, 16, image::Rgba([30, 30, 30, 255]));
+        for y in 6..10 {
+            for x in 6..10 {
+                img.put_pixel(x, y, image::Rgba([200, 200, 200, 255]));
+            }
+        }
+        let dynamic = DynamicImage::ImageRgba8(img);
+        let gray_before = dynamic.to_luma8();
+        assert!(
+            mean_luma(&gray_before) < DARK_MEAN_THRESHOLD,
+            "кадр должен считаться тёмным: {}",
+            mean_luma(&gray_before)
+        );
+
+        let prepared = preprocess_game_image(&dynamic);
+        // Результат — 3-канальный RGB.
+        assert_eq!(prepared.color(), image::ColorType::Rgb8);
+        let rgb = prepared.to_rgb8();
+        // Фон — чисто белый, текст — чисто чёрный.
+        assert_eq!(rgb.get_pixel(0, 0)[0], 255, "фон должен стать белым");
+        assert_eq!(rgb.get_pixel(0, 0)[1], 255);
+        assert_eq!(rgb.get_pixel(0, 0)[2], 255);
+        assert_eq!(
+            rgb.get_pixel(31, 31)[0],
+            255,
+            "инверсия: тёмный фон → белый"
+        );
+        assert_eq!(rgb.get_pixel(16, 16)[0], 0, "светлый текст → чёрный");
+        // Автоинверсия применяется только к тёмным кадрам.
+        let bright = DynamicImage::ImageRgba8(RgbaImage::from_pixel(
+            8,
+            8,
+            image::Rgba([220, 220, 220, 255]),
+        ));
+        assert!(mean_luma(&bright.to_luma8()) >= DARK_MEAN_THRESHOLD);
+        assert_eq!(preprocess_game_image(&bright).to_rgb8().get_pixel(0, 0)[0], 255);
+    }
+
+    /// 2× увеличение (CatmullRom) и сортировка боксов по строкам `(y / 20)`.
+    #[test]
+    fn game_image_is_scaled_twice_and_rows_are_sorted() {
+        let img = RgbaImage::from_pixel(40, 20, image::Rgba([40, 40, 40, 255]));
+        let prepared = preprocess_game_image(&DynamicImage::ImageRgba8(img));
+        assert_eq!(prepared.width(), 80, "ширина должна вырасти вдвое");
+        assert_eq!(prepared.height(), 40, "высота должна вырасти вдвое");
+
+        // Слова одной строки идут строго слева направо, строки — сверху вниз.
+        let line = |text: &str, x: i32, y: i32| crate::shared::TextLine {
+            text: text.to_string(),
+            conf: 0.9,
+            rect: [x, y, 30, 16],
+        };
+        let mut lines = vec![
+            line("world", 120, 41),
+            line("second", 0, 60),
+            line("hello", 10, 39),
+            line("third", 200, 41),
+        ];
+        sort_lines_by_rows(&mut lines);
+        let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!(texts, ["hello", "world", "third", "second"]);
+        // Ключ строки: (y / 20).round(), затем x.
+        assert_eq!(row_key([10, 39, 30, 16]), (2, 10));
+        assert_eq!(row_key([120, 41, 30, 16]), (2, 120));
     }
 }

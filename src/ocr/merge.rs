@@ -3,17 +3,13 @@
 
 use crate::shared::{Paragraph, TextLine};
 
-/// Sort lines top→bottom, then left→right (tolerant of small y jitter).
+/// Sort lines top→bottom, then left→right by image rows.
+///
+/// Строка определяется как `(y / 20).round()` (учитывает 2× увеличение игрового
+/// снимка), внутри строки порядок — по `x`. Дрожание координат `y` в пределах
+/// половины полосы не переставляет слова.
 pub fn reading_order(mut lines: Vec<TextLine>) -> Vec<TextLine> {
-    lines.sort_by(|a, b| {
-        let dy = (a.rect[1] - b.rect[1]).abs();
-        let band = (a.rect[3].min(b.rect[3]) as f32 * 0.5) as i32;
-        if dy <= band.max(1) {
-            a.rect[0].cmp(&b.rect[0])
-        } else {
-            a.rect[1].cmp(&b.rect[1])
-        }
-    });
+    lines.sort_by_key(|line| super::preprocess::row_key(line.rect));
     lines
 }
 

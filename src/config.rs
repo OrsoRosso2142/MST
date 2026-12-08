@@ -2,7 +2,7 @@
 //!
 //! Stage 1 persists the portal `restore_token` (so later launches skip the
 //! system picker) and the user-selected capture region (in the *physical*
-//! pixels of the PipeWire stream, so cropping is exact at any GNOME scale).
+//! pixels of the captured image, so cropping is exact at any KDE scale).
 
 use std::fs;
 use std::io::Write;
@@ -105,6 +105,10 @@ pub struct OcrConfig {
     /// Потоки ONNX Runtime на сессию (`0` — авто: не больше 4, чтобы OCR не
     /// занимал все ядра процессора).
     pub intra_threads: usize,
+    /// Игровая предобработка снимка: 2× увеличение (CatmullRom) → grayscale →
+    /// автоинверсия тёмного фона → бинаризация методом Оцу (версия 0.91).
+    #[serde(default = "default_true")]
+    pub game_preprocess: bool,
 }
 
 impl Default for OcrConfig {
@@ -113,11 +117,17 @@ impl Default for OcrConfig {
             lang: "ru".to_string(),
             model: "ppocrv4".to_string(),
             intra_threads: 0,
+            game_preprocess: true,
         }
     }
 }
 
-/// Настройки окна и интерфейса (версия 0.9: без превью и оверлея).
+/// Значение `true` по умолчанию для новых флагов конфигурации (`#[serde(default)]`).
+fn default_true() -> bool {
+    true
+}
+
+/// Настройки окна и интерфейса (версия 0.91: сворачиваемые блоки).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiConfig {
@@ -127,8 +137,12 @@ pub struct UiConfig {
     pub opacity: f32,
     /// Кегль текста перевода, px.
     pub font_size: f32,
-    /// Показывать распознанный текст рядом с переводом области.
-    pub show_source: bool,
+    /// Показывать блок «Распознанный текст (OCR)».
+    pub show_ocr_text: bool,
+    /// Показывать блок «Ручной ввод».
+    pub show_manual_input: bool,
+    /// Показывать блок «Перевод».
+    pub show_translation: bool,
     /// Последняя позиция окна (в точках экрана, X11).
     pub window_pos: Option<(f32, f32)>,
     /// Показывать отдельное окно готового перевода.
@@ -143,6 +157,16 @@ pub struct UiConfig {
     pub translation_window_on_top: bool,
     /// Показывать сворачиваемый блок «История» в главном окне.
     pub show_history: bool,
+    /// Высота поля блока «Ручной ввод» (точки, тянется сплиттером).
+    pub manual_input_height: f32,
+    /// Высота поля блока «Перевод» (точки, тянется сплиттером).
+    pub translation_height: f32,
+    /// Высота поля блока «Распознанный текст (OCR)» (точки).
+    pub ocr_text_height: f32,
+    /// Высота списка блока «История» (точки).
+    pub history_height: f32,
+    /// Копировать готовый перевод области в буфер обмена автоматически.
+    pub auto_copy_result: bool,
 }
 
 impl Default for UiConfig {
@@ -151,7 +175,9 @@ impl Default for UiConfig {
             always_on_top: true,
             opacity: 1.0,
             font_size: 14.0,
-            show_source: false,
+            show_ocr_text: true,
+            show_manual_input: true,
+            show_translation: true,
             window_pos: None,
             translation_window: false,
             translation_window_pos: None,
@@ -159,6 +185,11 @@ impl Default for UiConfig {
             translation_window_opacity: 1.0,
             translation_window_on_top: true,
             show_history: false,
+            manual_input_height: 88.0,
+            translation_height: 96.0,
+            ocr_text_height: 72.0,
+            history_height: 120.0,
+            auto_copy_result: true,
         }
     }
 }
@@ -521,16 +552,61 @@ mod tests {
     use super::*;
 
     /// Настройки окна по умолчанию: окно поверх всех, прозрачность 100 %,
-    /// кегль 14 px, история свёрнута, окно результата выключено.
+    /// кегль 14 px, блоки «Ручной ввод», «Перевод» и OCR видны, история
+    /// свёрнута, окно результата выключено, игровая предобработка включена.
     #[test]
     fn ui_defaults_are_classic() {
         let ui = UiConfig::default();
         assert!(ui.always_on_top);
         assert!((ui.opacity - 1.0).abs() < 1e-6);
         assert!((ui.font_size - 14.0).abs() < 1e-6);
-        assert!(!ui.show_source);
+        assert!(ui.show_ocr_text);
+        assert!(ui.show_manual_input);
+        assert!(ui.show_translation);
+        assert!(ui.auto_copy_result);
         assert!(!ui.translation_window);
         assert!(!ui.show_history);
+        assert!(ui.manual_input_height >= 48.0);
+        assert!(ui.translation_height >= 48.0);
+        assert!(ui.ocr_text_height >= 48.0);
+        assert!(ui.history_height >= 48.0);
+        assert!(OcrConfig::default().game_preprocess);
+    }
+
+    /// Видимость блоков и их высоты сохраняются в `config.json` (0.91).
+    #[test]
+    fn block_visibility_and_heights_roundtrip() {
+        let mut cfg = Config::default();
+        cfg.ui.show_manual_input = false;
+        cfg.ui.show_translation = true;
+        cfg.ui.show_ocr_text = false;
+        cfg.ui.manual_input_height = 140.0;
+        cfg.ui.translation_height = 210.0;
+        cfg.ui.ocr_text_height = 64.0;
+        cfg.ui.history_height = 300.0;
+        let json = serde_json::to_string(&cfg).expect("сериализация");
+        let back: Config = serde_json::from_str(&json).expect("десериализация");
+        assert!(!back.ui.show_manual_input);
+        assert!(back.ui.show_translation);
+        assert!(!back.ui.show_ocr_text);
+        assert!((back.ui.manual_input_height - 140.0).abs() < 1e-6);
+        assert!((back.ui.translation_height - 210.0).abs() < 1e-6);
+        assert!((back.ui.ocr_text_height - 64.0).abs() < 1e-6);
+        assert!((back.ui.history_height - 300.0).abs() < 1e-6);
+    }
+
+    /// Старый конфиг без новых полей читается: блоки видны, высоты —
+    /// значения по умолчанию, игровая предобработка включена.
+    #[test]
+    fn old_config_without_block_fields_uses_defaults() {
+        let json = r#"{"config_revision":2,"ui":{"show_history":true},
+            "ocr":{"lang":"ru","model":"ppocrv4"}}"#;
+        let cfg: Config = serde_json::from_str(json).expect("конфиг читается");
+        assert!(cfg.ui.show_manual_input);
+        assert!(cfg.ui.show_translation);
+        assert!(cfg.ui.show_ocr_text);
+        assert!(cfg.ocr.game_preprocess);
+        assert!((cfg.ui.manual_input_height - UiConfig::default().manual_input_height).abs() < 1e-6);
     }
 
     /// Конфигурация переживает сериализацию: движок, языки и горячие клавиши.

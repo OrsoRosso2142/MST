@@ -1,6 +1,6 @@
 [package]
 name = "MST"
-version = "0.9.0"
+version = "0.91.0"
 edition = "2024"
 rust-version = "1.92"
 description = "MST — экранный переводчик (Spectacle snip + RapidOCR + ручной переводчик)"
@@ -54,7 +54,7 @@ sha2 = "0.11"
 # Cancellation of stale translation requests
 tokio-util = "0.7"
 
-# Secrets (proxy password, API keys) via GNOME Keyring / Secret Service
+# Secrets (proxy password, API keys) via the Secret Service (KDE Wallet / keyring)
 keyring = "4"
 
 # System tray (StatusNotifierItem / AppIndicator)

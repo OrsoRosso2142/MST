@@ -1,4 +1,4 @@
-//! Secret storage: GNOME Keyring / Secret Service via `keyring`, with a
+//! Secret storage: Secret Service (KDE Wallet / keyring) via `keyring`, with a
 //! `~/.config/mst/secrets.json` fallback created with mode 0600.
 //!
 //! All keyring access happens on the calling thread at `load()`/`set()` time;

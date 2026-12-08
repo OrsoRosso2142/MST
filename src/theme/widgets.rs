@@ -298,27 +298,6 @@ pub fn group_box(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut 
     etched_rect(ui.painter(), response.response.rect);
 }
 
-/// Белая «утопленная» область вывода текста (OCR / перевод / история).
-///
-/// Область растягивается на всю доступную высоту родителя (версия 0.63.1):
-/// когда блоки «OCR» и «История» скрыты, белое поле «Перевод» заполняет окно,
-/// а под ним не остаётся пустого серого пространства.
-pub fn output_box(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
-    let fill_height = ui.available_height();
-    let frame = egui::Frame::NONE
-        .fill(FIELD_BG)
-        .inner_margin(Margin::same(4));
-    let response = frame.show(ui, |ui| {
-        ui.set_min_width(ui.available_width().max(1.0));
-        if fill_height.is_finite() && fill_height > 16.0 {
-            // 4 px внутреннего отступа сверху и снизу у вдавленной рамки.
-            ui.set_min_height((fill_height - 8.0).max(1.0));
-        }
-        add_contents(ui);
-    });
-    bevel(ui.painter(), response.response.rect, false);
-}
-
 // ---------------------------------------------------------------------------
 // Классическая полоса прокрутки Windows 2000
 // ---------------------------------------------------------------------------
@@ -568,6 +547,175 @@ pub fn close_menu(ui: &mut egui::Ui) {
 pub const STATUS_DOT_GREEN: Color32 = Color32::from_rgb(0x00, 0xA8, 0x00);
 /// Красный «остановлен / ошибка» индикатор.
 pub const STATUS_DOT_RED: Color32 = Color32::from_rgb(0xC8, 0x00, 0x00);
+
+/// Сторона квадратной кнопки-переключателя `[-]` / `[+]` в заголовке блока.
+pub const COLLAPSE_BUTTON_SIZE: f32 = 13.0;
+
+/// Компактная кнопка-переключатель `[-]` (блок раскрыт) / `[+]` (свёрнут).
+///
+/// Рисуется вручную (как и остальные виджеты Win2000): вдавленная белая
+/// площадка с 3D-фаской и векторным минусом/плюсом — глиф не зависит от
+/// наличия символов в шрифте.
+pub fn collapse_button(ui: &mut egui::Ui, open: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::splat(COLLAPSE_BUTTON_SIZE),
+        Sense::click(),
+    );
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let pressed = response.is_pointer_button_down_on();
+        painter.rect_filled(rect, CornerRadius::ZERO, FIELD_BG);
+        bevel(painter, rect, !pressed);
+        let offset = if pressed { vec2(1.0, 1.0) } else { Vec2::ZERO };
+        let inner = rect.shrink(3.5).translate(offset);
+        let y = inner.center().y.round();
+        painter.line_segment(
+            [
+                pos2(inner.left(), y),
+                pos2(inner.right(), y),
+            ],
+            Stroke::new(1.0, TEXT),
+        );
+        if !open {
+            let x = inner.center().x.round();
+            painter.line_segment(
+                [pos2(x, inner.top()), pos2(x, inner.bottom())],
+                Stroke::new(1.0, TEXT),
+            );
+        }
+    }
+    response
+}
+
+/// Блок с заголовком и кнопкой сворачивания `[-]` / `[+]` (версия 0.91).
+///
+/// Пока `open` равно `true`, содержимое рисуется; клик по кнопке (или по
+/// заголовку) переключает `open`. Возвращает `true`, если состояние
+/// изменилось — вызывающий код сохраняет его в `~/.config/mst/config.json`.
+pub fn collapsible_group_box(
+    ui: &mut egui::Ui,
+    title: &str,
+    open: &mut bool,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let mut toggled = false;
+    let frame = egui::Frame::NONE.inner_margin(Margin {
+        left: 9,
+        right: 9,
+        top: 4,
+        bottom: if *open { 7 } else { 5 },
+    });
+    let response = frame.show(ui, |ui| {
+        ui.set_min_width(ui.available_width().max(1.0));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            if tooltip(
+                collapse_button(ui, *open),
+                if *open {
+                    "Свернуть блок"
+                } else {
+                    "Развернуть блок"
+                },
+            )
+            .clicked()
+            {
+                *open = !*open;
+                toggled = true;
+            }
+            let size = TextStyle::Body.resolve(ui.style()).size;
+            ui.label(egui::RichText::new(title).size(size));
+        });
+        if *open {
+            ui.add_space(3.0);
+            add_contents(ui);
+        }
+    });
+    etched_rect(ui.painter(), response.response.rect);
+    toggled
+}
+
+/// Высота интерактивного разделителя между блоками (точки).
+pub const SPLITTER_HEIGHT: f32 = 7.0;
+
+/// Результат перетаскивания сплиттера.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SplitterOutcome {
+    /// Высота изменилась в этом кадре.
+    pub changed: bool,
+    /// Пользователь отпустил кнопку мыши — значение пора сохранить.
+    pub released: bool,
+}
+
+/// Горизонтальный разделитель (сплиттер) между блоками главного окна.
+///
+/// Тянется мышью по вертикали (курсор [`egui::CursorIcon::ResizeVertical`]) и
+/// меняет высоту блока `value` в пределах `min..=max`. `scale` — коэффициент
+/// пропорционального заполнения окна: перетаскивание на `delta` экранных
+/// точек меняет сохранённую высоту на `delta / scale`.
+pub fn vertical_splitter(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    value: &mut f32,
+    min: f32,
+    max: f32,
+    scale: f32,
+) -> SplitterOutcome {
+    let width = ui.available_width().max(1.0);
+    let (rect, _) = ui.allocate_exact_size(vec2(width, SPLITTER_HEIGHT), Sense::hover());
+    // Стабильный id по имени разделителя: перетаскивание не сбивается при
+    // перестройке блоков.
+    let response = ui.interact(
+        rect,
+        ui.make_persistent_id(("mst-splitter", id_salt)),
+        Sense::click_and_drag(),
+    );
+    if response.hovered() || response.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let mid = rect.center().y.round();
+        // Классическая «ручка»: тёмная линия с подсветкой снизу.
+        painter.rect_filled(
+            Rect::from_min_max(
+                pos2(rect.left() + 6.0, mid - 1.0),
+                pos2(rect.right() - 6.0, mid),
+            ),
+            CornerRadius::ZERO,
+            BEVEL_SHADOW,
+        );
+        painter.rect_filled(
+            Rect::from_min_max(
+                pos2(rect.left() + 6.0, mid),
+                pos2(rect.right() - 6.0, mid + 1.0),
+            ),
+            CornerRadius::ZERO,
+            BEVEL_LIGHT,
+        );
+        // Три насечки по центру — видно, что разделитель можно тянуть.
+        for i in -1..=1 {
+            let x = rect.center().x.round() + i as f32 * 6.0;
+            painter.rect_filled(
+                Rect::from_min_max(pos2(x, mid - 3.0), pos2(x + 1.0, mid + 3.0)),
+                CornerRadius::ZERO,
+                BEVEL_SHADOW,
+            );
+        }
+    }
+    let mut outcome = SplitterOutcome::default();
+    if response.dragged() {
+        let delta = response.drag_delta().y / scale.max(0.01);
+        if delta.abs() > f32::EPSILON {
+            let next = (*value + delta).clamp(min, max);
+            if (next - *value).abs() > f32::EPSILON {
+                *value = next;
+                outcome.changed = true;
+            }
+        }
+    }
+    outcome.released = response.drag_stopped();
+    outcome
+}
 
 /// Круглый цветной индикатор состояния с тёмной окантовкой 1 px.
 ///

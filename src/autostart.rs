@@ -31,7 +31,7 @@ pub fn desktop_entry(exe: &Path) -> String {
          Exec={exe}\n\
          Icon={icon}\n\
          Terminal=false\n\
-         X-GNOME-Autostart-enabled=true\n",
+         X-KDE-autostart-after=panel\n",
         exe = exe.display(),
         icon = icon_reference(exe)
     )
@@ -80,7 +80,7 @@ mod tests {
         assert!(entry.contains("Name=MST\n"), "entry: {entry}");
         assert!(entry.contains("Exec=/opt/MST/MST-binary"));
         assert!(entry.contains("Type=Application"));
-        assert!(entry.contains("X-GNOME-Autostart-enabled=true"));
+        assert!(entry.contains("X-KDE-autostart-after=panel"));
         // Без файла рядом с бинарником остаётся системное имя значка.
         assert!(entry.contains("Icon=applications-utilities"), "entry: {entry}");
     }

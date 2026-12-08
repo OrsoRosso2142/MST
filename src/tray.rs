@@ -1,4 +1,9 @@
 //! System tray (StatusNotifierItem / AppIndicator) via `ksni`.
+//!
+//! Значок MST в трее KDE Plasma: левый клик показывает/скрывает главное окно
+//! (`ViewportCommand::Visible(true)` + `Minimized(false)` + `Focus`), меню
+//! повторяет действия «Перевести область экрана…», «Показать/Скрыть окно» и
+//! «Выход». Работает и тогда, когда окно свёрнуто в трей (0.91).
 
 use ksni::menu::{MenuItem, StandardItem};
 use ksni::Tray;
@@ -28,6 +33,12 @@ impl Tray for TrayHandler {
         // Настоящий значок MST (ARGB32), а не стандартная «белая W на жёлтом
         // фоне» из темы `applications-utilities` (версия 0.63.1).
         vec![crate::icon::tray_icon()]
+    }
+
+    /// Левый клик по значку: показать/скрыть главное окно.
+    fn activate(&mut self, _x: i32, _y: i32) {
+        tracing::info!("трей: клик по значку — показать/скрыть окно MST");
+        self.shared.push_command(Command::ShowHide);
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {

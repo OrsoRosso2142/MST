@@ -1,4 +1,4 @@
-//! Компактное главное окно MST 0.9 в стиле Windows 2000.
+//! Компактное главное окно MST 0.91 в стиле Windows 2000.
 //!
 //! Две главные функции (никакого постоянного захвата экрана):
 //! * кнопка **«Перевести область экрана…»** — снимок области через KDE
@@ -7,9 +7,9 @@
 //!   автопереводом через 1.5 с и по `Enter`, поле перевода и кнопка
 //!   «Копировать».
 //!
-//! Дополнительно: сворачиваемый блок «История», меню «Файл / Настройки /
-//! Справка», окно настроек, «О программе» и диалог закрытия. Позиция окна
-//! сохраняется в `~/.config/mst/config.json` (`ui.window_pos`).
+//! Внутренние блоки («Ручной ввод», «Перевод», «Распознанный текст (OCR)»,
+//! «История») сворачиваются кнопкой `[-]`/`[+]` и растягиваются мышью за
+//! разделитель; видимость и высоты сохраняются в `~/.config/mst/config.json`.
 
 use std::sync::Arc;
 
@@ -47,12 +47,12 @@ pub const WINDOW_SIZE: (f32, f32) = (620.0, 600.0);
 pub const MIN_WINDOW_SIZE: (f32, f32) = (500.0, 460.0);
 
 /// Версия программы, отображаемая в заголовке окна и статус-баре.
-pub const VERSION_LABEL: &str = "0.9";
+pub const VERSION_LABEL: &str = "0.91";
 
 /// Отступ версии в статус-баре от треугольного ресайз-грипа (точки).
 ///
 /// Грип занимает правые `theme::RESIZE_GRIP` px, ещё 19 px — чёткий зазор,
-/// чтобы надпись `ver. 0.9` не упиралась в уголок окна.
+/// чтобы надпись `ver. 0.91` не упиралась в уголок окна.
 pub const STATUS_VERSION_GAP: f32 = 19.0;
 
 /// Родительская директория файла для кнопки «Открыть папку» в «О программе».
@@ -80,7 +80,9 @@ pub struct TranslatorApp {
     history_query: String,
     /// Буфер поля ввода ручного переводчика.
     manual_input: String,
-    visible: bool,
+    /// Окно скрыто в трей (`ViewportCommand::Visible(false)` +
+    /// `Minimized(true)`, чтобы KWin на Wayland гарантированно убрал окно).
+    hidden_to_tray: bool,
     settings_open: bool,
     settings_tab: SettingsTab,
     /// Позиция окна настроек (перетаскивается за синий заголовок).
@@ -92,12 +94,16 @@ pub struct TranslatorApp {
     close_confirm: bool,
     /// Пользователь подтвердил полный выход — системное закрытие не отменяем.
     allow_close: bool,
+    /// Измеренная высота несгибаемой части окна (заголовки блоков, кнопка
+    /// снимка области, разделители) — для пропорционального заполнения.
+    block_overhead: f32,
     initialized: bool,
     font_path: Option<String>,
     /// Классические значки Windows 2000 для диалогов и статуса.
     icons: crate::icon::UiIcons,
 }
 
+mod blocks;
 mod history;
 mod manual;
 mod settings;
@@ -131,7 +137,7 @@ impl TranslatorApp {
             snip_tx,
             history_query: String::new(),
             manual_input: String::new(),
-            visible: true,
+            hidden_to_tray: false,
             settings_open: false,
             settings_tab: SettingsTab::Ocr,
             settings_pos: None,
@@ -139,6 +145,7 @@ impl TranslatorApp {
             about_pos: None,
             close_confirm: false,
             allow_close: false,
+            block_overhead: blocks::INITIAL_OVERHEAD,
             initialized: false,
             font_path,
             icons: crate::icon::UiIcons::load(&cc.egui_ctx),
@@ -148,12 +155,10 @@ impl TranslatorApp {
     /// Handle a control command (tray / global shortcut / CLI socket).
     fn handle_command(&mut self, cmd: Command, ctx: &egui::Context) {
         match cmd {
-            Command::ShowHide => {
-                self.visible = !self.visible;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(self.visible));
-            }
+            Command::ShowHide => self.toggle_window(ctx),
             // Снимок области запускается в фоне: окно Spectacle/портала
-            // открывается сразу, а MST остаётся отзывчивым.
+            // открывается сразу, а MST остаётся отзывчивым. Главное окно из
+            // трея при этом НЕ поднимается (0.91).
             Command::SnipTranslate => self.start_snip(ctx),
             // Готовый файл от другого экземпляра: читаем и переводим.
             Command::SnipImage(path) => {
@@ -164,6 +169,25 @@ impl TranslatorApp {
             }
             Command::Quit => self.quit_now(ctx),
         }
+    }
+
+    /// Показать/скрыть главное окно (трей, `--toggle`, сочетание клавиш).
+    fn toggle_window(&mut self, ctx: &egui::Context) {
+        if self.hidden_to_tray {
+            self.show_window(ctx);
+        } else {
+            self.minimize_to_tray(ctx);
+        }
+    }
+
+    /// Вернуть окно из трея: снять `Visible(false)`/`Minimized(true)` и
+    /// вывести окно на передний план.
+    fn show_window(&mut self, ctx: &egui::Context) {
+        self.hidden_to_tray = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
     }
 
     /// Запустить снимок области экрана (Spectacle → OCR → перевод).
@@ -191,14 +215,21 @@ impl TranslatorApp {
     /// Запросить закрытие: показать диалог «свернуть в трей или закрыть?».
     fn request_close(&mut self) {
         self.close_confirm = true;
-        self.visible = true;
+        self.hidden_to_tray = false;
     }
 
-    /// Спрятать окно, оставив работу и значок в трее.
+    /// Спрятать окно, оставив работу и значок в трее (0.91).
+    ///
+    /// На KDE Plasma / Wayland одного `Visible(false)` недостаточно: KWin часто
+    /// игнорирует его, поэтому окно дополнительно сворачивается
+    /// (`Minimized(true)`) — оно гарантированно уходит с экрана, но остаётся
+    /// живым и доступным через `ksni`-трей, `--toggle` и `mst.sock`.
     fn minimize_to_tray(&mut self, ctx: &egui::Context) {
-        self.visible = false;
+        self.hidden_to_tray = true;
         self.close_confirm = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        ctx.request_repaint();
     }
 
     /// Подтверждённый полный выход.
@@ -319,17 +350,25 @@ impl TranslatorApp {
                 .frame(egui::Frame::NONE)
                 .show(ui, |ui| self.draw_status_bar(ui));
             // Содержимое в единственной классической области прокрутки, чтобы
-            // ручной переводчик и история помещались в компактном окне.
+            // сворачиваемые блоки помещались в компактном окне (0.91).
             let height = ui.available_height().max(120.0);
+            let mut heights = blocks::BlockHeights::from_cfg(&cfg);
+            let mut overhead = self.block_overhead;
             theme::scroll_area(ui, "mst-main-scroll", Some(height), true, |ui| {
+                let start = ui.cursor().min.y;
                 self.draw_snip_section(ui, &cfg);
                 ui.add_space(4.0);
-                self.draw_manual_translator(ui, &cfg);
-                if cfg.ui.show_history {
-                    ui.add_space(4.0);
-                    self.draw_history_panel(ui);
-                }
+                // Пропорциональное заполнение: активные блоки растягиваются на
+                // свободную высоту окна (и снова сжимаются, когда оно меньше).
+                let scale = blocks::fill_scale(height - overhead, &cfg, &heights);
+                let bodies = heights.total_visible(&cfg) * scale;
+                self.draw_blocks(ui, &cfg, &mut heights, scale);
+                let end = ui.cursor().min.y;
+                overhead = (end - start) - bodies;
             });
+            // Несгибаемая часть окна измеряется каждый кадр — следующий кадр
+            // распределяет свободную высоту точнее.
+            self.block_overhead = overhead.clamp(0.0, height);
         });
         // Классическая объёмная рамка окна по внешнему краю.
         theme::window_border(ui.painter(), ui.max_rect());
@@ -535,18 +574,33 @@ impl eframe::App for TranslatorApp {
         for cmd in self.shared.drain_commands() {
             self.handle_command(cmd, &ctx);
         }
-        // Системное закрытие (Alt+F4 / кнопка ОС) перехватываем и показываем
-        // диалог; программа завершается только после подтверждения.
+        // Системное закрытие (Alt+F4 / кнопка ОС / крестик `×`) перехватываем
+        // и показываем диалог; программа завершается только после
+        // подтверждения (0.91).
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.request_close();
         }
 
         // Готовый перевод: если главное окно скрыто в трее, показываем
-        // компактное окно результата «MST — перевод».
+        // компактное окно результата «MST — перевод» поверх всех окон.
         if self.shared.take_result_ready() {
-            self.shared.lock().snip_active = false;
-            if !self.visible {
+            let cfg = self.store.snapshot();
+            let (from_snip, translation) = {
+                let mut s = self.shared.lock();
+                let from_snip = s.snip_active;
+                s.snip_active = false;
+                (from_snip, s.translation.clone())
+            };
+            // Перевод области по системному шорткату KDE: при включённой
+            // опции сразу кладём результат в буфер обмена.
+            if from_snip
+                && cfg.ui.auto_copy_result
+                && let Some(text) = translation.as_deref().filter(|t| !t.trim().is_empty())
+            {
+                ctx.copy_text(text.to_string());
+            }
+            if self.hidden_to_tray {
                 self.save_ui(|c| c.translation_window = true);
                 self.shared.request_translation_focus();
             }
@@ -578,11 +632,11 @@ impl eframe::App for TranslatorApp {
 mod tests {
     use super::*;
 
-    /// Версия `0.9` отображается в заголовке окна и в статус-баре, а отступ
-    /// надписи `ver. 0.9` от ресайз-грипа — 18–20 px.
+    /// Версия `0.91` отображается в заголовке окна и в статус-баре, а отступ
+    /// надписи `ver. 0.91` от ресайз-грипа — 18–20 px.
     #[test]
-    fn version_and_status_bar_spacing_match_0_9() {
-        assert_eq!(VERSION_LABEL, "0.9");
+    fn version_and_status_bar_spacing_match_0_91() {
+        assert_eq!(VERSION_LABEL, "0.91");
         assert!(
             (18.0..=20.0).contains(&STATUS_VERSION_GAP),
             "отступ {} px вне диапазона 18–20",

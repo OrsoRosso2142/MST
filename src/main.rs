@@ -1,6 +1,6 @@
-//! MST 0.9 — Mishenkin Screen Translator.
+//! MST 0.91 — Mishenkin Screen Translator.
 //!
-//! Архитектура 0.9 (без постоянного захвата экрана):
+//! Архитектура 0.91 (без постоянного захвата экрана):
 //! * **перевод области** — снимок выделения через KDE Spectacle
 //!   (`--region --background --nonotify --output /tmp/mst-snip.png`) или
 //!   резервный XDG Screenshot Portal, затем RapidOCR и перевод;
@@ -58,7 +58,7 @@ fn main() -> anyhow::Result<()> {
     // `--snip-translate`: сначала снимок области через Spectacle/портал.
     // Если экземпляр уже запущен, готовый файл передаётся ему по IPC
     // (`snip-image <путь>`); иначе этот процесс становится главным окном и
-    // переводит снимок сам (версия 0.9).
+    // переводит снимок сам (версия 0.91).
     let mut pending_snip: Option<image::RgbaImage> = None;
     if matches!(requested, Some(shared::Command::SnipTranslate)) {
         match snip::capture_file() {
@@ -116,7 +116,7 @@ fn main() -> anyhow::Result<()> {
 
     let store = Arc::new(config::Store::load());
     let cfg = store.snapshot();
-    tracing::info!(config = %store.path().display(), "starting mst 0.9");
+    tracing::info!(config = %store.path().display(), "starting mst 0.91");
 
     let shared = shared::Shared::new();
     shared.lock().always_on_top = cfg.ui.always_on_top;
@@ -150,13 +150,11 @@ fn main() -> anyhow::Result<()> {
         let _ = snip_tx.send(Arc::new(image));
     }
 
-    // IPC-сокет, трей и глобальные сочетания.
+    // IPC-сокет, трей и глобальные сочетания (XDG GlobalShortcuts Portal,
+    // нативно поддерживаемый KDE Plasma 6 Wayland).
     ipc::serve(shared.clone());
     tray::spawn(shared.clone());
     hotkeys::spawn(shared.clone());
-    // Пути в уже установленных системных шорткатах обновляются на текущий
-    // бинарник; назначенные пользователем клавиши не сбрасываются.
-    hotkeys::spawn_refresh_installed();
 
     let window_level = if cfg.ui.always_on_top {
         egui::WindowLevel::AlwaysOnTop

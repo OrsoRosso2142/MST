@@ -58,7 +58,7 @@ fn ort_env() -> Result<&'static ort::environment::Environment> {
 
 /// Очередь снимков области (Spectacle / портал) для OCR-воркера.
 ///
-/// В версии 0.9 постоянного видеопотока нет: capture-поток MST отсутствует,
+/// В версии 0.91 постоянного видеопотока нет: capture-поток MST отсутствует,
 /// поэтому воркер получает только готовые PNG-снимки выделенной области.
 pub type SnipFrameSender = SyncSender<Arc<RgbaImage>>;
 pub type SnipFrameReceiver = Receiver<Arc<RgbaImage>>;
@@ -76,12 +76,16 @@ pub struct Settings {
     pub min_len: usize,
     /// ONNX Runtime intra-op threads (`0` = one per CPU core).
     pub intra_threads: usize,
+    /// Игровая предобработка: 2× + grayscale + автоинверсия + Оцу (0.91).
+    pub game_preprocess: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            det_limit: 960,
+            // 1920: широкие строки игровых субтитров (особенно после 2×
+            // увеличения) не сжимаются и не теряют символы.
+            det_limit: 1920,
             det_thresh: 0.3,
             box_thresh: 0.5,
             unclip: 1.5,
@@ -90,6 +94,7 @@ impl Default for Settings {
             min_conf: 0.55,
             min_len: 2,
             intra_threads: 0,
+            game_preprocess: true,
         }
     }
 }
@@ -224,8 +229,23 @@ impl OcrEngine {
         self.fallback_reason.as_deref()
     }
 
+    /// Включить/выключить игровую предобработку без перезагрузки моделей.
+    pub fn set_game_preprocess(&mut self, enabled: bool) {
+        self.settings.game_preprocess = enabled;
+    }
+
     /// Recognise all text in a cropped region image.
     pub fn recognize(&mut self, img: &RgbaImage) -> Result<(Vec<TextLine>, Vec<Paragraph>)> {
+        // Игровая предобработка (0.91): 2× CatmullRom → grayscale →
+        // автоинверсия тёмного фона → бинаризация Оцу → 3 канала RGB. Мелкий
+        // светлый текст на тёмной полупрозрачной плашке читается чисто.
+        let prepared: RgbaImage = if self.settings.game_preprocess {
+            preprocess::preprocess_game_image(&image::DynamicImage::ImageRgba8(img.clone()))
+                .to_rgba8()
+        } else {
+            img.clone()
+        };
+        let img = &prepared;
         // Детекция в отдельном блоке: выходные тензоры детектора отпускаются до
         // запуска распознавателя (иначе `self.det` остаётся занятым).
         let boxes = {
@@ -263,7 +283,11 @@ impl OcrEngine {
             }
             crops.push((crop, b));
         }
-        let lines = self.recognize_crops(&crops);
+        let mut lines = self.recognize_crops(&crops);
+        // Порядок строк с учётом 2× масштаба игровой предобработки:
+        // `(y / 20).round()`, затем `x` — слова одной строки идут строго слева
+        // направо, без перескоков (версия 0.91).
+        preprocess::sort_lines_by_rows(&mut lines);
 
         let lines = merge::filter(lines, self.settings.min_conf, self.settings.min_len);
         let paragraphs = merge::merge_paragraphs(lines.clone());
@@ -462,6 +486,7 @@ fn init_engine(
     shared.set_ocr_status("загрузка моделей OCR…");
     let settings = Settings {
         intra_threads: cfg.ocr.intra_threads,
+        game_preprocess: cfg.ocr.game_preprocess,
         ..Settings::default()
     };
     match OcrEngine::new(settings, profile, lang, &cfg.proxy, &password) {
@@ -521,7 +546,7 @@ pub fn spawn(
 }
 
 /// Цикл OCR-воркера: ждёт снимок области, распознаёт его и отправляет текст
-/// на перевод (версия 0.9 — без постоянного видеопотока и детектора изменений).
+/// на перевод (версия 0.91 — без постоянного видеопотока и детектора изменений).
 fn run_worker(
     shared: Shared,
     store: Arc<crate::config::Store>,
@@ -533,6 +558,7 @@ fn run_worker(
     let mut profile = cfg0.ocr.model;
     let mut lang = cfg0.ocr.lang;
     let mut intra_threads = cfg0.ocr.intra_threads;
+    let mut game_preprocess = cfg0.ocr.game_preprocess;
     // Модели загружаются при первом снимке: запуск программы мгновенный, а
     // скачивание RapidOCR не мешает работе ручного переводчика.
     let mut engine: Option<OcrEngine> = None;
@@ -564,6 +590,20 @@ fn run_worker(
             engine = None;
             retry_at = Instant::now();
             backoff = OCR_RETRY_MIN;
+        }
+
+        // Игровая предобработка переключается без перезагрузки моделей.
+        if cfg.ocr.game_preprocess != game_preprocess {
+            game_preprocess = cfg.ocr.game_preprocess;
+            if let Some(engine) = engine.as_mut() {
+                engine.set_game_preprocess(game_preprocess);
+            }
+            tracing::info!(game_preprocess, "игровая предобработка OCR изменена");
+            shared.set_ocr_status(if game_preprocess {
+                "игровая предобработка включена (2× + Оцу + автоинверсия)"
+            } else {
+                "игровая предобработка выключена"
+            });
         }
 
         // Новые снимки области (последний важнее предыдущих).
@@ -802,6 +842,21 @@ mod tests {
                 .iter()
                 .all(|(text, conf)| text.is_empty() && *conf == 0.0)
         );
+    }
+
+    /// Детектор работает с limit_side_len = 1920 (версия 0.91): широкие строки
+    /// игровых субтитров после 2× увеличения не сжимаются.
+    #[test]
+    fn detector_limit_is_1920_and_game_preprocess_is_on() {
+        let settings = Settings::default();
+        assert_eq!(settings.det_limit, 1920);
+        assert!(settings.game_preprocess);
+        // 3840×1080 (два монитора) сжимается ровно до 1920 по длинной стороне.
+        let (w, h) = preprocess::det_input_size(3840, 1080, settings.det_limit);
+        assert_eq!(w, 1920);
+        assert!(h <= 1920);
+        assert_eq!(w % 32, 0);
+        assert_eq!(h % 32, 0);
     }
 
     /// Число потоков ONNX по умолчанию — по ядрам CPU, и его можно задать.

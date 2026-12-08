@@ -758,7 +758,7 @@ mod tests {
             group_box(ui, "Группа", |ui| {
                 ui.label("содержимое");
             });
-            output_box(ui, |ui| {
+            output_box_with_alpha(ui, 1.0, |ui| {
                 ui.label("текст перевода");
             });
             let _ = menu_item(ui, "Пункт", true);

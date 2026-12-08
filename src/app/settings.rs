@@ -7,7 +7,7 @@
 use eframe::egui;
 
 use crate::config::{self, Config};
-use crate::hotkeys::{self, ShortcutAction};
+use crate::hotkeys::ShortcutAction;
 use crate::theme;
 use crate::translate::EngineKind;
 use crate::translate::worker::Job;
@@ -45,11 +45,7 @@ impl TranslatorApp {
                             ui.add_space(4.0);
                             self.settings_proxy(ui, cfg);
                         }
-                        SettingsTab::Hotkeys => {
-                            self.settings_hotkeys(ui, cfg);
-                            ui.add_space(4.0);
-                            self.settings_hotkey_diagnostics(ui);
-                        }
+                        SettingsTab::Hotkeys => self.settings_hotkeys(ui, cfg),
                         SettingsTab::System => self.settings_system(ui, ctx, cfg),
                     }
                 });
@@ -108,6 +104,30 @@ impl TranslatorApp {
                     self.save_ocr(|c| c.intra_threads = threads);
                 }
             });
+            // Игровая предобработка: мелкий светлый текст на тёмной плашке
+            // распознаётся чисто (2× увеличение → grayscale → автоинверсия →
+            // бинаризация Оцу).
+            let mut game = cfg.ocr.game_preprocess;
+            if theme::tooltip(
+                theme::checkbox(
+                    ui,
+                    &mut game,
+                    "Игровая предобработка (2× + Оцу + автоинверсия)",
+                ),
+                "Увеличить снимок вдвое (CatmullRom), перевести в оттенки серого, \
+                 автоинвертировать тёмный фон и бинаризовать методом Оцу — для мелкого \
+                 светлого текста на тёмной полупрозрачной плашке в играх",
+            )
+            .changed()
+            {
+                self.save_ocr(|c| c.game_preprocess = game);
+            }
+            if game {
+                ui.label(
+                    "Порог Оцу и автоинверсия (mean < 128) выполняются на чистом Rust; \
+                     детектор работает с limit_side_len = 1920.",
+                );
+            }
             let (ocr_status, runs) = {
                 let s = self.shared.lock();
                 (s.ocr_status.clone(), s.ocr_runs)
@@ -290,9 +310,10 @@ impl TranslatorApp {
 
 
 impl TranslatorApp {
-    /// Вкладка «Горячие клавиши»: два действия, GNOME gsettings и диагностика.
+    /// Вкладка «Горячие клавиши»: два действия и настройка системного
+    /// сочетания в KDE Plasma (плюс XDG GlobalShortcuts Portal).
     fn settings_hotkeys(&mut self, ui: &mut egui::Ui, cfg: &Config) {
-        theme::group_box(ui, "Горячие клавиши (системные)", |ui| {
+        theme::group_box(ui, "Горячие клавиши (KDE Plasma)", |ui| {
             ui.label(
                 "Комбинации работают глобально, даже когда окно MST скрыто в трее. \
                  «Перевести область экрана» снимает выделение через Spectacle и переводит его.",
@@ -310,92 +331,52 @@ impl TranslatorApp {
                     if !valid {
                         ui.colored_label(theme::ERROR_TEXT, "не распознано");
                     }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Команда:");
+                    let command = action.current_command();
+                    ui.add(egui::Label::new(egui::RichText::new(&command).size(11.0)).truncate());
                     if theme::tooltip(
                         theme::button(ui, "Скопировать команду"),
                         "Скопировать команду запуска текущего бинарника MST — вставьте её \
-                         в настройках клавиатуры KDE, XFCE, Hyprland или Sway",
+                         в «Параметры системы → Клавиатура → Сочетания клавиш» KDE Plasma",
                     )
                     .clicked()
                     {
-                        ui.ctx().copy_text(action.current_command());
+                        ui.ctx().copy_text(command.clone());
+                        self.shared
+                            .set_status(format!("Команда скопирована: {command}"));
+                    }
+                    if theme::tooltip(
+                        theme::button(ui, "Проверить IPC-вызов"),
+                        "Отправить команду через сокет mst.sock — ровно так, как это делает \
+                         системное сочетание клавиш KDE",
+                    )
+                    .clicked()
+                    {
+                        self.check_ipc(action);
                     }
                 });
             }
-            ui.horizontal_wrapped(|ui| {
-                if theme::tooltip(
-                    theme::button(ui, "Установить в систему"),
-                    "Зарегистрировать сочетания в GNOME (gsettings) и прописать путь \
-                     к текущему бинарнику",
-                )
-                .clicked()
-                {
-                    match hotkeys::install_gnome_shortcuts(&cfg.hotkeys) {
-                        Ok(paths) => self.shared.set_status(format!(
-                            "Горячие клавиши MST установлены в GNOME ({})",
-                            paths.len()
-                        )),
-                        Err(e) => {
-                            tracing::warn!("не удалось установить горячие клавиши GNOME: {e:#}");
-                            self.shared
-                                .set_status(format!("Горячие клавиши GNOME: {e}"));
-                        }
-                    }
-                }
-                if theme::tooltip(
-                    theme::button(ui, "Открыть диалог портала"),
-                    "Открыть системный диалог назначения сочетаний XDG Global Shortcuts",
-                )
-                .clicked()
-                {
-                    self.shared.request_configure_shortcuts();
-                    self.shared.set_status(
-                        "Открытие диалога настройки сочетаний XDG Global Shortcuts…",
-                    );
-                }
-                if theme::tooltip(
-                    theme::button(ui, "Обновить путь в системе"),
-                    "Прописать в уже установленных записях gsettings путь к текущему \
-                     бинарнику MST, сохранив назначенные клавиши",
-                )
-                .clicked()
-                {
-                    match hotkeys::refresh_gnome_commands() {
-                        Ok(updated) if updated.is_empty() => self.shared.set_status(
-                            "Системные шорткаты: путь уже указывает на текущий бинарник",
-                        ),
-                        Ok(updated) => self.shared.set_status(format!(
-                            "Системные шорткаты: путь обновлён для {} действий",
-                            updated.len()
-                        )),
-                        Err(e) => {
-                            tracing::warn!("не удалось обновить путь шорткатов: {e:#}");
-                            self.shared
-                                .set_status(format!("Обновление пути шорткатов: {e}"));
-                        }
-                    }
-                }
-                if theme::tooltip(
-                    theme::button(ui, "Удалить из системы"),
-                    "Удалить только записи MST из GNOME gsettings, не трогая чужие сочетания",
-                )
-                .clicked()
-                {
-                    match hotkeys::remove_gnome_shortcuts() {
-                        Ok(()) => self
-                            .shared
-                            .set_status("Горячие клавиши MST удалены из GNOME"),
-                        Err(e) => {
-                            tracing::warn!("не удалось удалить горячие клавиши GNOME: {e:#}");
-                            self.shared
-                                .set_status(format!("Удаление горячих клавиш GNOME: {e}"));
-                        }
-                    }
-                }
-            });
+            ui.add_space(2.0);
+            if theme::tooltip(
+                theme::button(ui, "Открыть диалог портала"),
+                "Открыть системный диалог назначения сочетаний XDG Global Shortcuts \
+                 (KDE Plasma 6 Wayland)",
+            )
+            .clicked()
+            {
+                self.shared.request_configure_shortcuts();
+                self.shared
+                    .set_status("Открытие диалога настройки сочетаний XDG Global Shortcuts…");
+            }
             ui.label(
-                "GNOME — кнопка «Установить в систему»; Wayland/KDE — диалог портала. Для \
-                 XFCE, Hyprland и Sway скопируйте команду и вставьте её в настройках \
-                 клавиатуры. Команда всегда указывает на текущий бинарник MST_0.9.",
+                "KDE Plasma: Параметры системы → Клавиатура → Сочетания клавиш → Добавить \
+                 новую → Команда или сценарий… — вставьте скопированную команду.",
+            );
+            ui.label(
+                "XDG GlobalShortcuts Portal (KDE Plasma 6 Wayland): сочетания назначаются \
+                 системным диалогом, а команды доходят до MST, даже когда окно скрыто в трее.",
             );
         });
     }
@@ -407,67 +388,27 @@ impl TranslatorApp {
             ShortcutAction::ToggleWindow => c.show_hide = value,
         });
     }
-}
 
-
-impl TranslatorApp {
-    /// Диагностика системного вызова (команда `mst-snip` и IPC).
-    fn settings_hotkey_diagnostics(&mut self, ui: &mut egui::Ui) {
-        theme::group_box(ui, "Диагностика системного вызова", |ui| {
-            match hotkeys::installed_command(ShortcutAction::SnipTranslate) {
-                Ok(Some(command)) => {
-                    ui.label(format!("gsettings mst-snip → {command}"));
-                    match hotkeys::command_executable(&command) {
-                        Some(path) if std::path::Path::new(&path).exists() => {
-                            ui.label(format!("• файл найден: {path}"));
-                        }
-                        Some(path) => {
-                            ui.colored_label(
-                                theme::ERROR_TEXT,
-                                format!(
-                                    "• файл не найден: {path} — нажмите «Установить в \
-                                     систему», чтобы прописать текущий бинарник"
-                                ),
-                            );
-                        }
-                        None => {
-                            ui.colored_label(
-                                theme::ERROR_TEXT,
-                                "• команда пуста — шорткат не сможет запустить MST",
-                            );
-                        }
-                    }
-                }
-                Ok(None) => {
-                    ui.label(
-                        "gsettings: записи mst-snip нет — нажмите «Установить в систему» \
-                         или назначьте сочетание в диалоге портала.",
-                    );
-                }
-                Err(e) => {
-                    ui.label(format!(
-                        "gsettings недоступен ({e}) — назначьте сочетание в системных \
-                         настройках клавиатуры."
-                    ));
-                }
-            }
-            if theme::tooltip(
-                theme::button(ui, "Проверить IPC-вызов"),
-                "Отправить команду snip-translate через сокет mst.sock — ровно так, как \
-                 это делает системный шорткат",
-            )
-            .clicked()
-            {
-                let delivered = crate::ipc::send_command(&crate::shared::Command::SnipTranslate);
-                self.shared.set_status(if delivered {
+    /// Проверить системный вызов: отправить IPC-команду действия через
+    /// `mst.sock` — ровно так, как это делает сочетание клавиш KDE.
+    fn check_ipc(&mut self, action: ShortcutAction) {
+        let delivered = crate::ipc::send_command(&action.portal_command());
+        self.shared.set_status(if delivered {
+            match action {
+                ShortcutAction::SnipTranslate => {
                     "IPC: команда snip-translate доставлена — открывается выделение области"
-                } else {
-                    "IPC: сокет mst.sock не отвечает — системный шорткат не разбудит MST"
-                });
+                }
+                ShortcutAction::ToggleWindow => {
+                    "IPC: команда toggle доставлена — окно MST показано/скрыто"
+                }
             }
+        } else {
+            "IPC: сокет mst.sock не отвечает — системный шорткат не разбудит MST"
         });
     }
+}
 
+impl TranslatorApp {
     /// Вкладка «Система»: автозапуск, окно результата, пути, выход.
     fn settings_system(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, cfg: &Config) {
         theme::group_box(ui, "Автозапуск и трей", |ui| {
@@ -505,6 +446,20 @@ impl TranslatorApp {
             .changed()
             {
                 self.save_ui(|c| c.translation_window = result_window);
+            }
+            let mut auto_copy = cfg.ui.auto_copy_result;
+            if theme::tooltip(
+                theme::checkbox(
+                    ui,
+                    &mut auto_copy,
+                    "Копировать перевод области в буфер обмена",
+                ),
+                "После перевода области по системному сочетанию KDE результат сразу \
+                 попадает в буфер обмена",
+            )
+            .changed()
+            {
+                self.save_ui(|c| c.auto_copy_result = auto_copy);
             }
         });
 
