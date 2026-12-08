@@ -94,7 +94,14 @@ pub fn serve(shared: Shared) {
                     Ok(_) => {
                         for line in buf.lines() {
                             if let Some(cmd) = Command::parse(line) {
-                                tracing::info!(command = %cmd.as_str(), "IPC command");
+                                // `ui_ready` показывает, зарегистрирован ли уже
+                                // `egui::Context`: команда будит UI сразу, а до
+                                // первого кадра ждёт его (версия 0.86).
+                                tracing::info!(
+                                    command = %cmd.as_str(),
+                                    ui_ready = shared.has_egui_ctx(),
+                                    "IPC command"
+                                );
                                 shared.push_command(cmd);
                             }
                         }

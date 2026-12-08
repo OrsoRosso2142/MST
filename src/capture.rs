@@ -308,6 +308,15 @@ async fn setup(
     }
     let size = (bounds[2], bounds[3]);
     let position = (bounds[0], bounds[1]);
+    if desktop_streams.len() < 2 {
+        // Версия 0.86: сохранённый restore_token мог закрепить один экран,
+        // тогда второй монитор физически отсутствует в кадре. Подсказка
+        // показывается в настройках и в слое выделения.
+        tracing::info!(
+            "портал вернул один поток: второй монитор в кадр не попадает — выберите оба \
+             экрана через «Сменить монитор / окно…»"
+        );
+    }
     let token = response.restore_token().map(ToOwned::to_owned);
     let has_token = token.is_some();
 

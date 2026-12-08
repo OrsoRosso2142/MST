@@ -522,6 +522,20 @@ impl TranslatorApp {
                  сброшена и её нужно выбрать заново. Сброс региона удалит сохранённую область \
                  и restore_token — портал спросит заново.",
             );
+            // Подсказка про второй монитор (версия 0.86): сохранённый
+            // restore_token мог закрепить только один экран, и тогда выделение
+            // на другом мониторе технически невозможно — в кадре нет его
+            // пикселей.
+            if self.shared.monitors().len() < 2 {
+                ui.horizontal_wrapped(|ui| {
+                    self.ui_icon(ui, crate::icon::IconKind::Warning, 16.0);
+                    ui.label(
+                        "Захвачен один монитор: чтобы переводить текст со второго экрана, \
+                         нажмите «Сменить монитор / окно…» и выделите в диалоге портала \
+                         оба монитора (для этого в запросе включён multiple).",
+                    );
+                });
+            }
         });
     }
 /// Вкладка «Вид»: поверх всех окон, прозрачность, кегль, исходный текст.
@@ -794,9 +808,93 @@ impl TranslatorApp {
             ui.label(
                 "GNOME — кнопка «Установить в систему»; Wayland/KDE — диалог портала. \
                  Для XFCE, Hyprland и Sway скопируйте команду и вставьте её в настройках \
-                 клавиатуры. Команда всегда указывает на текущий бинарник MST_0.85.",
+                 клавиатуры. Команда всегда указывает на текущий бинарник MST_0.86; \
+                 после обновления версии путь в системных шорткатах обновляется \
+                 автоматически, а назначенная клавиша сохраняется.",
             );
             ui.label("• Esc или правая кнопка мыши — отмена выделения области.");
+
+            // Диагностика системного шортката (версия 0.86): какая именно
+            // команда прописана в gsettings для `mst-snip` и существует ли
+            // этот файл на диске. Если путь устарел, шорткат молча не
+            // срабатывает — отсюда и «не работает из фона».
+            theme::separator(ui);
+            ui.label("Диагностика системного вызова:");
+            match hotkeys::installed_command(ShortcutAction::SnipTranslate) {
+                Ok(Some(command)) => {
+                    ui.label(format!("gsettings mst-snip → {command}"));
+                    match hotkeys::command_executable(&command) {
+                        Some(path) if std::path::Path::new(&path).exists() => {
+                            ui.label(format!("• файл найден: {path}"));
+                        }
+                        Some(path) => {
+                            ui.colored_label(
+                                theme::ERROR_TEXT,
+                                format!(
+                                    "• файл не найден: {path} — нажмите «Установить в систему», \
+                                     чтобы прописать текущий бинарник"
+                                ),
+                            );
+                        }
+                        None => {
+                            ui.colored_label(
+                                theme::ERROR_TEXT,
+                                "• команда пуста — шорткат не сможет запустить MST",
+                            );
+                        }
+                    }
+                }
+                Ok(None) => {
+                    ui.label(
+                        "gsettings: записи mst-snip нет — нажмите «Установить в систему» \
+                         или назначьте сочетание в диалоге портала.",
+                    );
+                }
+                Err(e) => {
+                    ui.label(format!(
+                        "gsettings недоступен ({e}) — назначьте сочетание в системных \
+                         настройках клавиатуры."
+                    ));
+                }
+            }
+            ui.horizontal_wrapped(|ui| {
+                if theme::tooltip(
+                    theme::button(ui, "Проверить IPC-вызов"),
+                    "Отправить команду snip-translate через сокет mst.sock — ровно так, \
+                     как это делает системный шорткат: должно открыться выделение области",
+                )
+                .clicked()
+                {
+                    let delivered = crate::ipc::send_command(crate::shared::Command::SnipTranslate);
+                    self.shared.set_status(if delivered {
+                        "IPC: команда snip-translate доставлена — открывается выделение области"
+                    } else {
+                        "IPC: сокет mst.sock не отвечает — системный шорткат не разбудит MST"
+                    });
+                }
+                if theme::tooltip(
+                    theme::button(ui, "Обновить путь в системе"),
+                    "Прописать в уже установленных записях gsettings путь к текущему \
+                     бинарнику MST, сохранив назначенные клавиши",
+                )
+                .clicked()
+                {
+                    match hotkeys::refresh_gnome_commands() {
+                        Ok(updated) if updated.is_empty() => self.shared.set_status(
+                            "Системные шорткаты: путь уже указывает на текущий бинарник",
+                        ),
+                        Ok(updated) => self.shared.set_status(format!(
+                            "Системные шорткаты: путь обновлён для {} действий",
+                            updated.len()
+                        )),
+                        Err(e) => {
+                            tracing::warn!("не удалось обновить путь шорткатов: {e:#}");
+                            self.shared
+                                .set_status(format!("Обновление пути шорткатов: {e}"));
+                        }
+                    }
+                }
+            });
         });
 
         theme::group_box(ui, "Прочее", |ui| {

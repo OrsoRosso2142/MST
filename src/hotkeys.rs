@@ -7,7 +7,10 @@
 //!   регистрация пяти действий MST в один клик без открытия диалога портала.
 //!
 //! Команда запуска всегда указывает на текущий бинарник (`current_exe()`),
-//! поэтому после обновления на `MST_0.85` путь `Exec` обновляется сам.
+//! поэтому после обновления на `MST_0.86` путь `command` в уже установленных
+//! записях GNOME обновляется автоматически при запуске
+//! ([`refresh_gnome_commands`]) — назначенная пользователем клавиша `binding`
+//! при этом не сбрасывается.
 
 use anyhow::{Context, Result};
 use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut};
@@ -15,6 +18,27 @@ use futures_util::StreamExt;
 
 use crate::config::HotkeysConfig;
 use crate::shared::{Command, Shared};
+
+/// Абсолютный канонический путь к текущему бинарнику MST.
+///
+/// `current_exe()` может вернуть путь через символическую ссылку или с
+/// относительными компонентами. GNOME запускает команду из собственного
+/// окружения, где относительный `./MST_0.86` не существует, поэтому в
+/// `gsettings` обязан попадать именно канонический абсолютный путь
+/// (`/home/mine/coding/MST/MST_0.86 --snip-translate`) — иначе системный
+/// шорткат молча не срабатывает (версия 0.86).
+pub fn current_exe_path() -> Option<std::path::PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    Some(std::fs::canonicalize(&exe).unwrap_or(exe))
+}
+
+/// Строка команды для текущего бинарника (`"…/MST_0.86" --snip-translate`).
+pub fn current_exe_command(flag: &str) -> String {
+    let exe = current_exe_path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "MST_0.86".to_string());
+    format!("\"{exe}\" --{flag}")
+}
 
 /// Пять действий, для которых MST регистрирует системные сочетания.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -104,13 +128,10 @@ impl ShortcutAction {
         format!("\"{exe}\" --{}", self.cli_flag())
     }
 
-    /// Команда для текущего исполняемого файла (или `MST_0.85`, если путь
+    /// Команда для текущего исполняемого файла (или `MST_0.86`, если путь
     /// недоступен — например, в очень ограниченной песочнице).
     pub fn current_command(self) -> String {
-        let exe = std::env::current_exe()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| "MST_0.85".to_string());
-        self.command(&exe)
+        current_exe_command(self.cli_flag())
     }
 
     /// Команда IPC/портала для этого действия.
@@ -236,7 +257,9 @@ const GNOME_CUSTOM_SCHEMA: &str = "org.gnome.settings-daemon.plugins.media-keys.
 
 /// Зарегистрировать все пять действий MST в GNOME `gsettings`.
 pub fn install_gnome_shortcuts(cfg: &HotkeysConfig) -> Result<Vec<String>> {
-    let exe = std::env::current_exe()
+    // Абсолютный канонический путь: GNOME запускает команду из своего
+    // окружения, поэтому относительный `./MST_0.86` там не работает.
+    let exe = current_exe_path()
         .map(|p| p.display().to_string())
         .context("не удалось определить путь к бинарнику MST")?;
     let mut paths = Vec::new();
@@ -294,6 +317,109 @@ pub fn remove_gnome_shortcuts() -> Result<()> {
     Ok(())
 }
 
+/// Снять кавычки `gsettings get` со строкового значения (`'…'` → `…`).
+///
+/// `gsettings get` возвращает строку в одинарных кавычках, экранируя
+/// внутренние кавычки обратным слэшем. Пустой/сброшенный ключ выглядит как
+/// `''` или `@s ''`.
+pub fn parse_gsettings_string(output: &str) -> String {
+    let value = output.trim();
+    let value = value.strip_prefix("@s ").unwrap_or(value).trim();
+    let value = value
+        .strip_prefix('\'')
+        .and_then(|v| v.strip_suffix('\''))
+        .unwrap_or(value);
+    value.replace("\\'", "'")
+}
+
+/// Путь к бинарнику из строки команды (`"/opt/MST/MST_0.86" --snip-translate`
+/// или `/opt/MST/MST_0.86 --snip-translate`). `None` — команда пуста.
+pub fn command_executable(command: &str) -> Option<String> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or(rest)
+    } else {
+        trimmed.split_whitespace().next().unwrap_or(trimmed)
+    };
+    let path = path.trim();
+    if path.is_empty() {
+        None
+    } else {
+        Some(path.to_string())
+    }
+}
+
+/// Текущее значение `command` записи действия в GNOME `gsettings`.
+///
+/// Возвращает `Ok(None)`, если записи MST ещё нет в `custom-keybindings`;
+/// `Err`, если `gsettings` недоступен (KDE / XFCE / нет GNOME). Используется
+/// индикатором диагностики в «Настройки → Горячие клавиши» (версия 0.86).
+pub fn installed_command(action: ShortcutAction) -> Result<Option<String>> {
+    let existing = gsettings(&["get", GNOME_MEDIA_KEYS, "custom-keybindings"])
+        .map(|out| parse_gsettings_paths(&out))
+        .unwrap_or_default();
+    if !existing.iter().any(|p| p == &action.gnome_path()) {
+        return Ok(None);
+    }
+    let schema = format!("{GNOME_CUSTOM_SCHEMA}:{}", action.gnome_path());
+    let raw = gsettings(&["get", &schema, "command"])?;
+    Ok(Some(parse_gsettings_string(&raw)))
+}
+
+/// Обновить поле `command` уже установленных записей MST на текущий бинарник.
+///
+/// Если пользователь раньше нажимал «Установить в систему», в `gsettings`
+/// остаются записи `mst-snip` / `mst-*` с путём к `MST_0.85`. После установки
+/// новой версии такой шорткат запускал бы старый (или уже удалённый) файл,
+/// поэтому при старте программы путь обновляется сам. Назначенная
+/// пользователем клавиша (`binding`), название записи (`name`) и состав
+/// `custom-keybindings` **не меняются** — чужие сочетания тоже не трогаются
+/// (версия 0.86).
+pub fn refresh_gnome_commands() -> Result<Vec<ShortcutAction>> {
+    let exe = current_exe_path()
+        .map(|p| p.display().to_string())
+        .context("не удалось определить путь к бинарнику MST")?;
+    let existing = match gsettings(&["get", GNOME_MEDIA_KEYS, "custom-keybindings"]) {
+        Ok(out) => parse_gsettings_paths(&out),
+        // Не GNOME-сессия (`gsettings` есть, схема нет) — обновлять нечего.
+        Err(_) => return Ok(Vec::new()),
+    };
+    let mut updated = Vec::new();
+    for action in ShortcutAction::ALL {
+        let path = action.gnome_path();
+        if !existing.iter().any(|p| p == &path) {
+            continue;
+        }
+        let schema = format!("{GNOME_CUSTOM_SCHEMA}:{path}");
+        let current = gsettings(&["get", &schema, "command"])
+            .map(|raw| parse_gsettings_string(&raw))
+            .unwrap_or_default();
+        let wanted = action.command(&exe);
+        if current == wanted {
+            continue;
+        }
+        match gsettings(&["set", &schema, "command", &wanted]) {
+            Ok(_) => {
+                tracing::info!(
+                    action = action.gnome_key(),
+                    old = %current,
+                    new = %wanted,
+                    "путь системного шортката обновлён на текущий бинарник"
+                );
+                updated.push(action);
+            }
+            Err(e) => tracing::warn!(
+                action = action.gnome_key(),
+                "не удалось обновить путь системного шортката: {e:#}"
+            ),
+        }
+    }
+    Ok(updated)
+}
+
 /// Скомпилировать портальные шорткаты (ID совпадают с `Activated`).
 fn portal_shortcuts() -> [NewShortcut; 5] {
     [
@@ -303,6 +429,27 @@ fn portal_shortcuts() -> [NewShortcut; 5] {
         NewShortcut::new("overlay", ShortcutAction::Overlay.gnome_name()),
         NewShortcut::new("pause", ShortcutAction::Pause.gnome_name()),
     ]
+}
+
+/// Обновить пути уже установленных системных шорткатов в фоновом потоке.
+///
+/// Вызывается при старте программы: `gsettings` может отвечать не мгновенно,
+/// поэтому запуск окна не задерживается. Назначенные клавиши не сбрасываются
+/// (версия 0.86).
+pub fn spawn_refresh_installed() {
+    std::thread::Builder::new()
+        .name("hotkeys-refresh".to_owned())
+        .spawn(|| match refresh_gnome_commands() {
+            Ok(updated) if updated.is_empty() => {
+                tracing::debug!("системные шорткаты: пути уже указывают на текущий бинарник");
+            }
+            Ok(updated) => tracing::info!(
+                count = updated.len(),
+                "пути системных шорткатов обновлены на текущий бинарник"
+            ),
+            Err(e) => tracing::debug!("обновление путей системных шорткатов пропущено: {e:#}"),
+        })
+        .ok();
 }
 
 /// Spawn the global-shortcut listener on a dedicated thread.
@@ -433,7 +580,7 @@ mod tests {
     fn actions_have_unique_paths_and_commands() {
         let cmds: Vec<String> = ShortcutAction::ALL
             .iter()
-            .map(|a| a.command("/opt/MST/MST_0.85"))
+            .map(|a| a.command("/opt/MST/MST_0.86"))
             .collect();
         assert!(cmds.iter().all(|c| c.contains("--")));
         assert!(cmds.iter().any(|c| c.ends_with("--snip-translate")));
@@ -441,5 +588,59 @@ mod tests {
         paths.sort();
         paths.dedup();
         assert_eq!(paths.len(), ShortcutAction::ALL.len());
+    }
+
+    /// Команда системного шортката содержит **абсолютный канонический** путь
+    /// к бинарнику (версия 0.86): GNOME запускает её из своего окружения, где
+    /// относительный `./MST_0.86` не существует.
+    #[test]
+    fn shortcut_command_uses_the_canonical_absolute_path() {
+        let exe = current_exe_path().expect("путь к тестовому бинарнику");
+        assert!(exe.is_absolute(), "путь {} не абсолютный", exe.display());
+        let command = ShortcutAction::SnipTranslate.current_command();
+        assert_eq!(
+            command,
+            format!("\"{}\" --snip-translate", exe.display()),
+            "команда должна указывать на текущий бинарник"
+        );
+        assert!(!command.contains("./"), "относительных путей быть не должно");
+        assert_eq!(
+            command_executable(&command).as_deref(),
+            Some(exe.to_string_lossy().as_ref())
+        );
+    }
+
+    /// Строка команды разбирается в путь к бинарнику в обоих форматах
+    /// (в кавычках и без) — по ней индикатор диагностики проверяет, что файл
+    /// существует на диске.
+    #[test]
+    fn command_executable_is_extracted() {
+        assert_eq!(
+            command_executable("\"/home/mine/coding/MST/MST_0.86\" --snip-translate").as_deref(),
+            Some("/home/mine/coding/MST/MST_0.86")
+        );
+        assert_eq!(
+            command_executable("/opt/MST/MST_0.86 --translate-now").as_deref(),
+            Some("/opt/MST/MST_0.86")
+        );
+        assert_eq!(command_executable("   "), None);
+        assert_eq!(command_executable(""), None);
+    }
+
+    /// `gsettings get` возвращает строку в кавычках — она снимается перед
+    /// сравнением с актуальной командой.
+    #[test]
+    fn gsettings_string_values_are_unquoted() {
+        assert_eq!(
+            parse_gsettings_string("'/opt/MST/MST_0.86 --snip-translate'"),
+            "/opt/MST/MST_0.86 --snip-translate"
+        );
+        assert_eq!(parse_gsettings_string("@s ''"), "");
+        assert_eq!(parse_gsettings_string("''"), "");
+        assert_eq!(
+            parse_gsettings_string("\"/opt/MST\" --toggle"),
+            "\"/opt/MST\" --toggle",
+            "строка без gsettings-кавычек остаётся как есть"
+        );
     }
 }

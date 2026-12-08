@@ -154,6 +154,10 @@ fn main() -> anyhow::Result<()> {
     ipc::serve(shared.clone());
     tray::spawn(shared.clone());
     hotkeys::spawn(shared.clone());
+    // Пути в уже установленных системных шорткатах обновляются на текущий
+    // бинарник (`MST_0.85` → `MST_0.86`); назначенные пользователем клавиши
+    // не сбрасываются (версия 0.86).
+    hotkeys::spawn_refresh_installed();
 
     let window_level = if cfg.ui.always_on_top {
         egui::WindowLevel::AlwaysOnTop

@@ -38,6 +38,14 @@ pub struct Shared {
     /// Deadline (мс от [`Shared::started`]), до которого захват работает на
     /// 8–10 FPS. `0` — окно не активно, действует idle-частота 2–3 FPS.
     fast_capture_until_ms: Arc<AtomicU64>,
+    /// Ссылка на `egui::Context` главного окна (появляется после первого кадра).
+    ///
+    /// Через неё любой фоновый поток — слушатель IPC-сокета `mst.sock`, XDG
+    /// GlobalShortcuts Portal, трей — немедленно будит UI методом
+    /// [`Shared::wake_ui`]. Без этого команда `snip-translate` обрабатывалась
+    /// бы только после следующего кадра, а скрытое в трее окно могло не
+    /// перерисовываться вообще (версия 0.86).
+    egui_ctx: Arc<Mutex<Option<egui::Context>>>,
     /// Опорная точка для [`Shared::fast_capture_until_ms`].
     started: Instant,
 }
@@ -358,6 +366,7 @@ impl Shared {
             translation_task: Arc::new(AtomicU64::new(0)),
             manual_task: Arc::new(AtomicU64::new(0)),
             fast_capture_until_ms: Arc::new(AtomicU64::new(0)),
+            egui_ctx: Arc::new(Mutex::new(None)),
             started: Instant::now(),
         };
         // Первые секунды после запуска захват работает быстро: пользователю
@@ -371,6 +380,49 @@ impl Shared {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Сохранить `egui::Context` главного окна (вызывается после первого кадра).
+    ///
+    /// Контекст один на всё приложение, поэтому повторные вызовы (каждый кадр)
+    /// ничего не меняют — слот заполняется ровно один раз.
+    pub fn set_egui_ctx(&self, ctx: egui::Context) {
+        let mut slot = self
+            .egui_ctx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(ctx);
+        }
+    }
+
+    /// Известен ли уже `egui::Context` (UI успел показать первый кадр).
+    pub fn has_egui_ctx(&self) -> bool {
+        self.egui_ctx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    /// Разбудить UI: попросить немедленную перерисовку главного окна.
+    ///
+    /// Возвращает `true`, если контекст уже известен (то есть запрос
+    /// перерисовки действительно отправлен). Вызывается из фоновых потоков
+    /// (IPC, портал шорткатов, трей, дополнительные вьюпорты селектора), чтобы
+    /// команда выполнялась сразу — без ожидания следующего кадра (версия 0.86).
+    pub fn wake_ui(&self) -> bool {
+        let ctx = self
+            .egui_ctx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        match ctx {
+            Some(ctx) => {
+                ctx.request_repaint();
+                true
+            }
+            None => false,
+        }
     }
 
     /// Update the status line.
@@ -645,8 +697,15 @@ impl Shared {
     }
 
     /// Queue a control command.
+    ///
+    /// Команда приходит из трея, IPC-сокета `mst.sock` или XDG-портала
+    /// глобальных сочетаний — то есть из фонового потока. Сразу после записи
+    /// UI будится ([`Shared::wake_ui`]), поэтому выделение области открывается
+    /// немедленно, даже если главное окно скрыто в трее или свёрнуто и само
+    /// не перерисовывается (версия 0.86).
     pub fn push_command(&self, cmd: Command) {
         self.lock().commands.push(cmd);
+        self.wake_ui();
     }
 
     /// Take all queued control commands.
@@ -1043,5 +1102,52 @@ mod tests {
         assert_eq!(physical_rect(rect, 2.0), [20, 40, 400, 200]);
         assert_eq!(physical_rect(rect, 0.0), [10, 20, 200, 100]);
         assert_eq!(physical_rect(rect, -1.0), [10, 20, 200, 100]);
+    }
+
+    /// Фоновый поток (IPC-сокет, портал шорткатов, трей) будит UI: после
+    /// первого кадра `Shared` хранит `egui::Context`, а `push_command`
+    /// запрашивает немедленную перерисовку — команда разового перевода
+    /// выполняется сразу, даже если окно скрыто в трее (версия 0.86).
+    #[test]
+    fn background_commands_wake_the_ui() {
+        use std::sync::atomic::AtomicUsize;
+
+        let shared = Shared::new();
+        assert!(!shared.has_egui_ctx(), "до первого кадра контекста ещё нет");
+        assert!(!shared.wake_ui(), "без контекста будить нечего");
+
+        let ctx = egui::Context::default();
+        let repaints = Arc::new(AtomicUsize::new(0));
+        let counter = repaints.clone();
+        ctx.set_request_repaint_callback(move |_info| {
+            counter.fetch_add(1, Ordering::SeqCst);
+        });
+        shared.set_egui_ctx(ctx.clone());
+        assert!(shared.has_egui_ctx());
+        assert!(shared.wake_ui());
+        assert_eq!(
+            repaints.load(Ordering::SeqCst),
+            1,
+            "wake_ui просит немедленную перерисовку"
+        );
+
+        // Кадры сбрасывают запросы перерисовки — дальше проверяем саму команду.
+        for _ in 0..4 {
+            if !ctx.has_requested_repaint() {
+                break;
+            }
+            let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+        }
+        assert!(!ctx.has_requested_repaint(), "запросы перерисовки сброшены");
+        shared.push_command(Command::SnipTranslate);
+        assert!(
+            ctx.has_requested_repaint(),
+            "команда из фонового потока должна будить UI"
+        );
+        assert_eq!(shared.drain_commands(), vec![Command::SnipTranslate]);
+
+        // Повторная установка контекста ничего не меняет (он один).
+        shared.set_egui_ctx(egui::Context::default());
+        assert!(shared.has_egui_ctx());
     }
 }

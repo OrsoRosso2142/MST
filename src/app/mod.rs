@@ -44,12 +44,12 @@ pub const WINDOW_SIZE: (f32, f32) = (744.0, 520.0);
 pub const MIN_WINDOW_SIZE: (f32, f32) = (528.0, 400.0);
 
 /// Версия программы, отображаемая в заголовке окна и статус-баре.
-pub const VERSION_LABEL: &str = "0.85";
+pub const VERSION_LABEL: &str = "0.86";
 
 /// Отступ версии в статус-баре от треугольного ресайз-грипа (точки).
 ///
 /// Грип занимает правые [`theme::RESIZE_GRIP`] px, ещё 19 px — чёткий зазор,
-/// чтобы надпись `ver. 0.85` не упиралась в уголок окна (версия 0.85).
+/// чтобы надпись `ver. 0.86` не упиралась в уголок окна (версия 0.86).
 pub const STATUS_VERSION_GAP: f32 = 19.0;
 
 /// Родительская директория файла для кнопки «Открыть папку» в «О программе».
@@ -208,6 +208,25 @@ impl TranslatorApp {
                 self.quit_now(ctx);
             }
         }
+    }
+
+    /// Показать и активировать главное окно перед выделением области.
+    ///
+    /// Команда `snip-translate` / `select-area` может прийти из трея, IPC-сокета
+    /// или системного шортката, когда главное окно скрыто (`Visible(false)`) или
+    /// свёрнуто. Раньше в этом случае слой выделения не появлялся, пока
+    /// пользователь сам не наводил мышь на окно. Теперь окно восстанавливается,
+    /// показывается и получает фокус сразу, а кадр запрашивается немедленно
+    /// (версия 0.86).
+    fn reveal_main_window(&mut self, ctx: &egui::Context) {
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if minimized {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        }
+        self.visible = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
     }
 
     /// Свернуть окно в панель задач (кнопка `_`).
@@ -387,10 +406,11 @@ impl TranslatorApp {
         self.settings_open = false;
         self.drag_start = None;
         self.drag_end = None;
-        // Разовый перевод может прийти из трея / IPC, когда главное окно
-        // скрыто: полноэкранный слой выделения должен стать видимым.
-        self.visible = true;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        // Разовый перевод может прийти из трея / IPC / системного шортката,
+        // когда главное окно скрыто или свёрнуто: окно показывается, снимается
+        // со свёрнутого состояния и получает фокус, чтобы слой выделения
+        // появился сразу (версия 0.86).
+        self.reveal_main_window(ctx);
         {
             let mut s = self.shared.lock();
             s.one_shot_translate = one_shot;
@@ -399,8 +419,9 @@ impl TranslatorApp {
         let cfg = self.store.snapshot();
         // X11/XWayland: растягиваем селектор на весь виртуальный рабочий стол
         // (все мониторы). На Wayland композитор ограничивает fullscreen одним
-        // экраном, поэтому основной вьюпорт полноэкранный, а остальные
-        // мониторы получают дополнительные вьюпорты в overlay_paint.
+        // экраном, поэтому основной вьюпорт полноэкранный, а каждый остальной
+        // монитор получает независимый безрамочный вьюпорт выделения
+        // (`overlay_paint::draw_extra_monitor_selectors`, версия 0.86).
         if !overlay_paint::wayland_session()
             && let (Some((px, py)), Some((sw, sh)), Some(scale)) =
                 (cfg.stream_position, cfg.stream_size, cfg.scale)
@@ -427,6 +448,10 @@ impl TranslatorApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
             egui::WindowLevel::AlwaysOnTop,
         ));
+        // Кадр сразу: слой выделения рисуется без задержки, даже если окно
+        // только что вышло из трея.
+        ctx.request_repaint();
+        self.shared.request_fast_capture(std::time::Duration::from_secs(3));
     }
 
     /// Запустить режим разового перевода области (кнопка / горячая клавиша /
@@ -905,6 +930,11 @@ fn hotkey_pressed(ctx: &egui::Context, combo: &str) -> bool {
 impl eframe::App for TranslatorApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Ссылка на контекст нужна фоновым потокам (слушатель IPC-сокета
+        // `mst.sock`, XDG GlobalShortcuts Portal, трей): по ней они будят UI
+        // через `request_repaint()`, поэтому команда `snip-translate`
+        // выполняется сразу, а не после следующего кадра (версия 0.86).
+        self.shared.set_egui_ctx(ctx.clone());
         for cmd in self.shared.drain_commands() {
             self.handle_command(cmd, &ctx);
         }
@@ -1022,11 +1052,11 @@ mod tests {
         assert!((w / 620.0 - 1.2).abs() < 1e-3, "прирост {}", w / 620.0);
     }
 
-    /// Версия `0.85` отображается в заголовке и статус-баре, а отступ надписи
-    /// `ver. 0.85` от ресайз-грипа — 18–20 px.
+    /// Версия `0.86` отображается в заголовке и статус-баре, а отступ надписи
+    /// `ver. 0.86` от ресайз-грипа — 18–20 px.
     #[test]
-    fn version_and_status_bar_spacing_match_0_85() {
-        assert_eq!(VERSION_LABEL, "0.85");
+    fn version_and_status_bar_spacing_match_0_86() {
+        assert_eq!(VERSION_LABEL, "0.86");
         assert!(
             (18.0..=20.0).contains(&STATUS_VERSION_GAP),
             "отступ {} px вне диапазона 18–20",
