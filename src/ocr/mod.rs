@@ -121,10 +121,36 @@ pub struct OcrEngine {
     _env: ort::environment::Environment,
     det: Session,
     rec: Session,
+    /// Имя входного тензора детектора (в RapidOCR/PP-OCR — `x`).
+    det_input: String,
+    /// Имя входного тензора распознавателя (в PP-OCR — `x`).
+    rec_input: String,
     dict: Vec<String>,
     settings: Settings,
     /// Причина отката на встроенную модель (языковая пара недоступна).
     fallback_reason: Option<String>,
+}
+
+/// Имя первого тензора из списка входов/выходов ONNX-сессии.
+///
+/// RapidOCR/PP-OCR называет вход `x`, а выход — `fetch_name_0` (или
+/// `save_infer_model/scale_0.tmp_1`). Опираться на конкретные имена нельзя,
+/// поэтому берётся **первый** вход и **первый** выход сессии.
+fn first_tensor_name(names: &[&str]) -> Option<String> {
+    names.first()
+        .map(|name| name.trim())
+        .filter(|name| !name.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+/// Имена входа и выхода сессии (`session.inputs()[0]` / `session.outputs()[0]`).
+fn io_names(session: &Session) -> (String, Option<String>) {
+    let input_names: Vec<&str> = session.inputs().iter().map(|i| i.name()).collect();
+    let output_names: Vec<&str> = session.outputs().iter().map(|o| o.name()).collect();
+    (
+        first_tensor_name(&input_names).unwrap_or_else(|| "x".to_owned()),
+        first_tensor_name(&output_names),
+    )
 }
 
 impl OcrEngine {
@@ -170,10 +196,23 @@ impl OcrEngine {
             .map_err(|e| anyhow!("rec threads: {e}"))?
             .commit_from_file(&paths.rec)
             .map_err(|e| anyhow!("load rec.onnx: {e}"))?;
+        // Имена тензоров RapidOCR: вход `x`, выход `fetch_name_0`. Берём первый
+        // вход и первый выход сессии, поэтому работают любые ревизии моделей.
+        let (det_input, det_output) = io_names(&det);
+        let (rec_input, rec_output) = io_names(&rec);
+        tracing::info!(
+            det.input = %det_input,
+            det.output = det_output.as_deref().unwrap_or("-"),
+            rec.input = %rec_input,
+            rec.output = rec_output.as_deref().unwrap_or("-"),
+            "OCR tensor names"
+        );
         Ok(Self {
             _env: env,
             det,
             rec,
+            det_input,
+            rec_input,
             dict,
             settings,
             fallback_reason: paths.fallback_reason,
@@ -193,7 +232,7 @@ impl OcrEngine {
             let (data, nw, nh, sx, sy) = preprocess::to_det_tensor(img, self.settings.det_limit);
             let shape = [1i64, 3, nh as i64, nw as i64];
             let input = ort::value::Tensor::from_array((shape, data.into_boxed_slice()))?;
-            let outputs = self.det.run(ort::inputs![input])?;
+            let outputs = self.det.run(ort::inputs![self.det_input.as_str() => input])?;
             let (prob_shape, prob) = outputs[0].try_extract_tensor::<f32>()?;
 
             let (ph, pw) = if prob_shape.len() >= 4 {
@@ -279,7 +318,7 @@ impl OcrEngine {
         let data = preprocess::to_rec_batch(batch, height, net_w);
         let shape = [batch.len() as i64, 3, height as i64, net_w as i64];
         let input = ort::value::Tensor::from_array((shape, data.into_boxed_slice()))?;
-        let outputs = self.rec.run(ort::inputs![input])?;
+        let outputs = self.rec.run(ort::inputs![self.rec_input.as_str() => input])?;
         let (oshape, odata) = outputs[0].try_extract_tensor::<f32>()?;
         let (n, t_steps, classes) = if oshape.len() >= 3 {
             (oshape[0] as usize, oshape[1] as usize, oshape[2] as usize)
@@ -626,6 +665,20 @@ fn recognize_and_translate(
 mod tests {
     use super::*;
 
+
+    /// Имя входа/выхода сессии: берётся первый (`x`, `fetch_name_0`), пустые
+    /// имена игнорируются.
+    #[test]
+    fn first_tensor_name_picks_the_first_non_empty() {
+        assert_eq!(first_tensor_name(&["x"]), Some("x".to_string()));
+        assert_eq!(
+            first_tensor_name(&["fetch_name_0", "ignored"]),
+            Some("fetch_name_0".to_string())
+        );
+        assert_eq!(first_tensor_name(&["  x  "]), Some("x".to_string()));
+        assert_eq!(first_tensor_name(&["", "second"]), None);
+        assert_eq!(first_tensor_name(&[]), None);
+    }
 
     /// Режим «Авто» не забирает все ядра: ONNX получает не больше 4 потоков
     /// (и не ноль), чтобы OCR не мешал GUI и остальной системе.
