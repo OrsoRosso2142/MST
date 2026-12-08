@@ -5,8 +5,8 @@ use crate::shared::Command;
 /// Разобрать командный флаг из произвольного набора аргументов.
 ///
 /// Отдельная функция (а не чтение `std::env::args`) делает разбор флагов
-/// тестируемым: `./MST_0.92 --snip-translate` снимает область через Spectacle и
-/// переводит её (версия 0.92).
+/// тестируемым: `./MST_0.93 --snip-translate` снимает область через Spectacle и
+/// переводит её (версия 0.93).
 pub fn parse_command_from<I, S>(args: I) -> Option<Command>
 where
     I: IntoIterator<Item = S>,
@@ -56,11 +56,11 @@ mod tests {
         assert_eq!(parse_command_from(["--unknown", "--flag"]), None);
     }
 
-    /// Холодный запуск по системному шорткату: `MST_0.92 --snip-translate`
+    /// Холодный запуск по системному шорткату: `MST_0.93 --snip-translate`
     /// без запущенного экземпляра сразу снимает область и переводит её.
     #[test]
     fn cold_start_snip_translate_flag_is_recognised() {
-        let args = ["/home/mine/coding/MST/MST_0.92", "--snip-translate"];
+        let args = ["/home/mine/coding/MST/MST_0.93", "--snip-translate"];
         assert_eq!(parse_command_from(args), Some(Command::SnipTranslate));
     }
 }

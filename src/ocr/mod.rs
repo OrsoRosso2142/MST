@@ -1,14 +1,11 @@
 //! Local OCR (PP-OCRv4) via ONNX Runtime.
 //!
-//! `OcrEngine::recognize` runs detection (DBNet) → per-box recognition (CRNN +
-//! CTC) → garbage filtering → paragraph merging. The recogniser (model +
-//! dictionary) follows `ocr.lang`: cyrillic / latin / japanese models are
-//! downloaded next to the built-in PP-OCRv4 set (see [`models::lang_rec`]).
-//! The [`spawn`] worker consumes cropped frames produced by the capture thread,
-//! detects changes on a 32×32 grid of mean cell luma, waits for the image to
-//! settle (350 ms without changes) and then runs OCR once per stable frame.
-//! Automatic translation is rate-limited but never drops text: a deferred result
-//! is sent as soon as the interval elapses.
+//! `OcrEngine::recognize` выполняет **ровно один прогон** на снимок области:
+//! `preprocess → det (DBNet) → rec (CRNN + CTC) → sort & join`. Распознаватель
+//! (модель + словарь) выбирается по `ocr.lang`: cyrillic / latin / japanese
+//! модели скачиваются рядом со встроенным набором PP-OCRv4 (см.
+//! [`models::lang_rec`]). Воркер [`spawn`] получает готовые снимки выделенной
+//! области, распознаёт каждый из них один раз и отправляет текст на перевод.
 
 pub mod det;
 pub mod merge;
@@ -76,12 +73,9 @@ pub struct Settings {
     pub min_len: usize,
     /// ONNX Runtime intra-op threads (`0` = one per CPU core).
     pub intra_threads: usize,
-    /// Игровая предобработка: 2× (Triangle) + grayscale + автоинверсия +
-    /// мягкое контрастное растяжение (0.92).
+    /// Игровая предобработка: 2× (CatmullRom) + grayscale + автоинверсия +
+    /// бинаризация Оцу (0.93).
     pub game_preprocess: bool,
-    /// Жёсткая бинаризация Оцу поверх игровой предобработки (0.92, по умолчанию
-    /// выключена: на сглаженных игровых шрифтах она утолщает буквы).
-    pub hard_binarize: bool,
 }
 
 impl Default for Settings {
@@ -90,18 +84,19 @@ impl Default for Settings {
             // 1920: широкие строки игровых субтитров (особенно после 2×
             // увеличения) не сжимаются и не теряют символы.
             det_limit: 1920,
+            // Стандартные пороги RapidOCR DBNet.
             det_thresh: 0.3,
             box_thresh: 0.5,
-            // 1.8 (0.92): детектор отдаёт соседние слова раздельными боксами,
-            // а не склеивает всю строку в один широкий бокс без пробелов.
-            unclip: 1.8,
+            // 1.6 (0.93): ровно как в эталонном Python-скрипте. Завышенный
+            // unclip (1.8–2.0) раздувал боксы так, что соседние слова
+            // накладывались и слипались.
+            unclip: 1.6,
             rec_height: 48,
             rec_max_width: 640,
             min_conf: 0.55,
             min_len: 2,
             intra_threads: 0,
             game_preprocess: true,
-            hard_binarize: false,
         }
     }
 }
@@ -237,23 +232,18 @@ impl OcrEngine {
     }
 
     /// Включить/выключить игровую предобработку без перезагрузки моделей.
-    pub fn set_preprocess(&mut self, game_preprocess: bool, hard_binarize: bool) {
+    pub fn set_preprocess(&mut self, game_preprocess: bool) {
         self.settings.game_preprocess = game_preprocess;
-        self.settings.hard_binarize = hard_binarize;
     }
 
-    /// Recognise all text in a cropped region image.
+    /// Recognise all text in a cropped region image — ровно один прогон:
+    /// `preprocess → det → rec → sort & join`.
     pub fn recognize(&mut self, img: &RgbaImage) -> Result<(Vec<TextLine>, Vec<Paragraph>)> {
-        // Игровая предобработка (0.92): 2× Triangle → grayscale → автоинверсия
-        // тёмного фона → мягкое контрастное растяжение (жёсткая бинаризация Оцу —
-        // отдельной галочкой) → белая рамка 16 px → 3 канала RGB. Мелкий светлый
-        // текст на тёмной плашке читается без склеивания слов.
+        // Игровая предобработка (0.93): 2× CatmullRom → grayscale →
+        // автоинверсия тёмного фона → бинаризация Оцу → 3 канала RGB.
         let prepared: RgbaImage = if self.settings.game_preprocess {
-            preprocess::preprocess_game_image_with(
-                &image::DynamicImage::ImageRgba8(img.clone()),
-                self.settings.hard_binarize,
-            )
-            .to_rgba8()
+            preprocess::preprocess_game_image(&image::DynamicImage::ImageRgba8(img.clone()))
+                .to_rgba8()
         } else {
             img.clone()
         };
@@ -298,12 +288,12 @@ impl OcrEngine {
         let mut lines = self.recognize_crops(&crops);
         // Порядок строк с учётом 2× масштаба игровой предобработки:
         // `(y / 20).round()`, затем `x` — слова одной строки идут строго слева
-        // направо, без перескоков (версия 0.92).
+        // направо, без перескоков.
         preprocess::sort_lines_by_rows(&mut lines);
 
-        // Мусор отбрасывается по одному боксу, затем слова одной строки
-        // склеиваются с пробелами (зазор > 0.25 высоты строки — это новое
-        // слово, меньший зазор — части одного слова).
+        // Мусор отбрасывается по одному боксу, затем боксы одной строки
+        // объединяются через одиночный пробел — ровно как в эталонном
+        // Python-скрипте.
         let lines = merge::filter(lines, self.settings.min_conf, self.settings.min_len);
         let lines = merge::join_row_words(lines);
         let paragraphs = merge::merge_paragraphs(lines.clone());
@@ -452,31 +442,6 @@ fn push_line(lines: &mut Vec<TextLine>, text: String, conf: f32, rect: [i32; 4])
     }
 }
 
-/// Подпись снимка области: размеры + выборка пикселей (FNV-1a).
-///
-/// Дешёвая подпись кадра без копирования изображения: одинаковые снимки дают
-/// одинаковую подпись, поэтому OCR-воркер не запускает второй прогон по тому же
-/// кадру (иначе результаты двух прогонов смешивались в одну «кашу»).
-fn frame_signature(img: &RgbaImage) -> u64 {
-    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
-    let (w, h) = img.dimensions();
-    let mut hash = FNV_OFFSET;
-    for value in [w as u64, h as u64] {
-        hash ^= value;
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    // Каждый 7-й пиксель: подпись считается мгновенно даже для 4K-снимка.
-    for (idx, pixel) in img.pixels().enumerate().step_by(7) {
-        let rgb = ((pixel[0] as u64) << 16) | ((pixel[1] as u64) << 8) | pixel[2] as u64;
-        for value in [idx as u64, rgb] {
-            hash ^= value;
-            hash = hash.wrapping_mul(FNV_PRIME);
-        }
-    }
-    hash
-}
-
 /// Crop a box `[x, y, w, h]` out of an image (clamped to its bounds).
 fn crop(img: &RgbaImage, b: [i32; 4]) -> RgbaImage {
     let (w, h) = img.dimensions();
@@ -528,7 +493,6 @@ fn init_engine(
     let settings = Settings {
         intra_threads: cfg.ocr.intra_threads,
         game_preprocess: cfg.ocr.game_preprocess,
-        hard_binarize: cfg.ocr.hard_binarize,
         ..Settings::default()
     };
     match OcrEngine::new(settings, profile, lang, &cfg.proxy, &password) {
@@ -587,8 +551,8 @@ pub fn spawn(
     }
 }
 
-/// Цикл OCR-воркера: ждёт снимок области, распознаёт его и отправляет текст
-/// на перевод (версия 0.92 — без постоянного видеопотока и детектора изменений).
+/// Цикл OCR-воркера: ждёт снимок области, распознаёт его **ровно один раз** и
+/// отправляет текст на перевод (версия 0.93 — без постоянного видеопотока).
 fn run_worker(
     shared: Shared,
     store: Arc<crate::config::Store>,
@@ -601,7 +565,6 @@ fn run_worker(
     let mut lang = cfg0.ocr.lang;
     let mut intra_threads = cfg0.ocr.intra_threads;
     let mut game_preprocess = cfg0.ocr.game_preprocess;
-    let mut hard_binarize = cfg0.ocr.hard_binarize;
     // Модели загружаются при первом снимке: запуск программы мгновенный, а
     // скачивание RapidOCR не мешает работе ручного переводчика.
     let mut engine: Option<OcrEngine> = None;
@@ -609,10 +572,6 @@ fn run_worker(
     let mut backoff = OCR_RETRY_MIN;
     // Снимок, ожидающий загрузки моделей: запрос пользователя не теряется.
     let mut pending: Option<Arc<RgbaImage>> = None;
-    // Подпись последнего распознанного снимка: повторный прогон того же кадра
-    // (двойной вызов шортката, повторная доставка по IPC) не запускается —
-    // иначе результаты двух прогонов смешивались в одну «кашу».
-    let mut last_signature: Option<u64> = None;
     shared.set_ocr_status("модели загружаются при первом снимке области");
 
     loop {
@@ -639,25 +598,17 @@ fn run_worker(
             backoff = OCR_RETRY_MIN;
         }
 
-        // Игровая предобработка и жёсткая бинаризация переключаются без
-        // перезагрузки моделей.
-        if cfg.ocr.game_preprocess != game_preprocess || cfg.ocr.hard_binarize != hard_binarize {
+        // Игровая предобработка переключается без перезагрузки моделей.
+        if cfg.ocr.game_preprocess != game_preprocess {
             game_preprocess = cfg.ocr.game_preprocess;
-            hard_binarize = cfg.ocr.hard_binarize;
             if let Some(engine) = engine.as_mut() {
-                engine.set_preprocess(game_preprocess, hard_binarize);
+                engine.set_preprocess(game_preprocess);
             }
-            tracing::info!(
-                game_preprocess,
-                hard_binarize,
-                "игровая предобработка OCR изменена"
-            );
-            shared.set_ocr_status(if !game_preprocess {
-                "игровая предобработка выключена"
-            } else if hard_binarize {
-                "игровая предобработка включена (2× + Оцу + автоинверсия)"
+            tracing::info!(game_preprocess, "игровая предобработка OCR изменена");
+            shared.set_ocr_status(if game_preprocess {
+                "игровая предобработка включена (2× + автоинверсия + Оцу)"
             } else {
-                "игровая предобработка включена (2× + растяжение контраста + автоинверсия)"
+                "игровая предобработка выключена"
             });
         }
 
@@ -680,17 +631,9 @@ fn run_worker(
             && let Some(engine) = engine.as_mut()
         {
             pending = None;
-            // Второй прогон по тому же изображению не запускается: результат
-            // остаётся от первого прогона и не смешивается с повтором.
-            let signature = frame_signature(&frame);
-            if last_signature == Some(signature) {
-                tracing::info!("снимок области не изменился — повторный прогон пропущен");
-                shared.set_ocr_status("снимок не изменился — повторный прогон не нужен");
-            } else {
-                last_signature = Some(signature);
-                shared.set_ocr_status("распознавание снимка области…");
-                recognize_and_translate(engine, &shared, &job_tx, &frame);
-            }
+            // Один снимок — ровно один прогон: preprocess → det → rec → sort & join.
+            shared.set_ocr_status("распознавание снимка области…");
+            recognize_and_translate(engine, &shared, &job_tx, &frame);
             shared.wake_ui();
         }
 
@@ -908,18 +851,19 @@ mod tests {
         );
     }
 
-    /// Детектор работает с limit_side_len = 1920 (версия 0.92): широкие строки
-    /// игровых субтитров после 2× увеличения не сжимаются, `unclip` = 1.8
-    /// разделяет соседние слова, а жёсткая бинаризация Оцу по умолчанию выкл.
+    /// Детектор работает с limit_side_len = 1920 и стандартными порогами
+    /// RapidOCR DBNet (`thresh = 0.3`, `box_thresh = 0.5`, `unclip = 1.6`),
+    /// как в эталонном Python-скрипте; игровая предобработка включена.
     #[test]
-    fn detector_limit_is_1920_and_game_preprocess_is_on() {
+    fn detector_uses_rapidocr_defaults_and_game_preprocess_is_on() {
         let settings = Settings::default();
         assert_eq!(settings.det_limit, 1920);
         assert!(settings.game_preprocess);
-        assert!(!settings.hard_binarize, "Оцу — отдельная опция, по умолчанию выкл.");
+        assert!((settings.det_thresh - 0.3).abs() < 1e-6);
+        assert!((settings.box_thresh - 0.5).abs() < 1e-6);
         assert!(
-            (1.8..=2.0).contains(&settings.unclip),
-            "unclip {} вне диапазона 1.8–2.0",
+            (settings.unclip - 1.6).abs() < 1e-6,
+            "unclip {} должен быть 1.6, как в Python-скрипте",
             settings.unclip
         );
         // 3840×1080 (два монитора) сжимается ровно до 1920 по длинной стороне.
@@ -928,20 +872,6 @@ mod tests {
         assert!(h <= 1920);
         assert_eq!(w % 32, 0);
         assert_eq!(h % 32, 0);
-    }
-
-    /// Подпись кадра: одинаковые снимки совпадают, изменённый пиксель или
-    /// размер — нет (второй прогон по тому же кадру не запускается).
-    #[test]
-    fn frame_signature_is_stable_and_detects_changes() {
-        let a = RgbaImage::from_pixel(32, 8, image::Rgba([10, 20, 30, 255]));
-        let b = RgbaImage::from_pixel(32, 8, image::Rgba([10, 20, 30, 255]));
-        assert_eq!(frame_signature(&a), frame_signature(&b));
-        let mut changed = a.clone();
-        changed.put_pixel(0, 0, image::Rgba([200, 0, 0, 255]));
-        assert_ne!(frame_signature(&a), frame_signature(&changed));
-        let other_size = RgbaImage::from_pixel(33, 8, image::Rgba([10, 20, 30, 255]));
-        assert_ne!(frame_signature(&a), frame_signature(&other_size));
     }
 
     /// Число потоков ONNX по умолчанию — по ядрам CPU, и его можно задать.

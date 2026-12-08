@@ -58,42 +58,48 @@ impl TranslatorApp {
         }
     }
 
-    /// Вкладка «OCR (RapidOCR)»: язык, модель, потоки ONNX, статус загрузки.
+    /// Вкладка «OCR (RapidOCR)»: язык и модель, потоки ONNX, одна галочка
+    /// игровой предобработки, статус моделей и повтор загрузки.
+    ///
+    /// Никаких длинных предупреждений и под-галочек: все подсказки — короткие
+    /// строки с переносом (`.wrap()`), поэтому текст никогда не обрезается за
+    /// правой границей окна.
     fn settings_ocr(&mut self, ui: &mut egui::Ui, cfg: &Config) {
         theme::group_box(ui, "RapidOCR", |ui| {
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 ui.label("Язык оригинала (OCR):");
                 if let Some(code) = theme::combo(
                     ui,
                     "cfg-ocr-lang",
-                    190.0,
+                    170.0,
                     theme::label_for(&cfg.ocr.lang, &config::OCR_LANGS),
                     &config::OCR_LANGS,
                 ) {
                     self.save_ocr(|c| c.lang = code.to_string());
                 }
-                ui.label(format!(
-                    "модель: {}",
-                    crate::ocr::models::rec_label(&cfg.ocr.lang)
-                ));
+                ui.label(crate::ocr::models::rec_short_label(&cfg.ocr.lang));
             });
-            ui.label(
-                "Модели RapidOCR (PP-OCRv4 det + cyrillic/latin/japan rec) скачиваются один \
-                 раз в ~/.local/share/mst/models/ с проверкой SHA-256 и через настроенный прокси.",
+            ui.add(
+                egui::Label::new(
+                    "Модели RapidOCR скачиваются один раз в ~/.local/share/mst/models/ \
+                     с проверкой SHA-256.",
+                )
+                .wrap(),
             );
             if crate::ocr::models::lang_rec(&cfg.ocr.lang).is_none() {
-                ui.horizontal(|ui| {
-                    self.ui_icon(ui, crate::icon::IconKind::Warning, 16.0);
-                    ui.colored_label(
-                        theme::ERROR_TEXT,
-                        "«Авто» и «Английский» используют встроенную модель PP-OCRv4 (латиница и \
-                         китайский): кириллица распознаётся латинскими буквами. Для русского \
-                         текста выберите «Русский» (кириллическая модель).",
-                    );
-                });
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(
+                            "Для кириллицы выберите «Русский»: встроенная модель читает \
+                             только латиницу и CJK.",
+                        )
+                        .color(theme::ERROR_TEXT),
+                    )
+                    .wrap(),
+                );
             }
             ui.horizontal(|ui| {
-                ui.label("Потоки ONNX (0 — авто, не больше 4):");
+                ui.label("Потоки ONNX:");
                 let mut threads = cfg.ocr.intra_threads;
                 let response = ui.add(
                     egui::DragValue::new(&mut threads)
@@ -103,62 +109,34 @@ impl TranslatorApp {
                 if response.changed() {
                     self.save_ocr(|c| c.intra_threads = threads);
                 }
+                ui.add(egui::Label::new("(0 — авто)").wrap());
             });
-            // Игровая предобработка: мелкий светлый текст на тёмной плашке
-            // распознаётся без склеивания слов (2× Triangle → grayscale →
-            // автоинверсия → мягкое контрастное растяжение → белая рамка).
+            // Одна простая галочка: включена по умолчанию (миграция в config.rs).
             let mut game = cfg.ocr.game_preprocess;
             if theme::tooltip(
                 theme::checkbox(
                     ui,
                     &mut game,
-                    "Игровая предобработка (2× + автоинверсия + растяжение контраста)",
+                    "Игровая предобработка (2× увеличение + автоинверсия + Оцу)",
                 ),
-                "Увеличить снимок вдвое (билинейно), перевести в оттенки серого, \
-                 автоинвертировать тёмный фон, мягко растянуть контраст и добавить белую \
-                 рамку 16 px — для мелкого светлого текста на тёмной плашке в играх",
+                "Увеличить снимок вдвое (CatmullRom), перевести в оттенки серого, \
+                 автоинвертировать тёмный фон и бинаризовать по Оцу — как в эталонном \
+                 Python-скрипте",
             )
             .changed()
             {
                 self.save_ocr(|c| c.game_preprocess = game);
             }
-            if game {
-                let mut hard = cfg.ocr.hard_binarize;
-                if theme::tooltip(
-                    theme::checkbox(ui, &mut hard, "Жёсткая бинаризация Оцу"),
-                    "Чисто чёрный текст на чисто белом фоне (режим 0.91). На сглаженных \
-                     игровых шрифтах утолщает буквы и склеивает слова — включайте только \
-                     для очень чёткого пиксельного текста",
-                )
-                .changed()
-                {
-                    self.save_ocr(|c| c.hard_binarize = hard);
-                }
-                ui.label(
-                    "Мягкое растяжение контраста (2–98 % процентили), автоинверсия \
-                     (mean < 128) и белая рамка 16 px выполняются на чистом Rust; \
-                     детектор работает с limit_side_len = 1920, unclip = 1.8.",
-                );
+            let ocr_status = self.shared.lock().ocr_status.clone();
+            ui.add(egui::Label::new(format!("Статус моделей: {ocr_status}")).wrap());
+            if theme::tooltip(
+                theme::button(ui, "Повторить загрузку моделей"),
+                "Повторить скачивание моделей OCR, если первая загрузка не удалась",
+            )
+            .clicked()
+            {
+                self.shared.request_ocr_retry();
             }
-            let (ocr_status, runs) = {
-                let s = self.shared.lock();
-                (s.ocr_status.clone(), s.ocr_runs)
-            };
-            ui.horizontal_wrapped(|ui| {
-                ui.label(format!("Статус: {ocr_status} · прогонов: {runs}"));
-                if theme::tooltip(
-                    theme::button(ui, "Повторить загрузку моделей"),
-                    "Повторить скачивание моделей OCR, если первая загрузка не удалась",
-                )
-                .clicked()
-                {
-                    self.shared.request_ocr_retry();
-                }
-            });
-            ui.label(format!(
-                "Каталог моделей: {}",
-                crate::ocr::models::models_dir().display()
-            ));
         });
     }
 }

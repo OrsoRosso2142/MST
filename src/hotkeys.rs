@@ -1,6 +1,6 @@
 //! Системные горячие клавиши MST (KDE Plasma).
 //!
-//! MST 0.92 поддерживает только KDE Plasma (Wayland / X11). Системные
+//! MST 0.93 поддерживает только KDE Plasma (Wayland / X11). Системные
 //! сочетания назначаются тремя способами:
 //! * **в один клик из настроек** — блок «Системный шорткат KDE Plasma» на
 //!   вкладке «Горячие клавиши»: MST сам создаёт `.desktop`-действие
@@ -12,12 +12,12 @@
 //!   системным диалогом портала, команды доходят до MST, даже когда окно
 //!   скрыто в трее;
 //! * **Параметры системы → Клавиатура → Сочетания клавиш** — пользователь
-//!   вставляет готовую команду `/полный/путь/к/MST_0.92 --snip-translate`
+//!   вставляет готовую команду `/полный/путь/к/MST_0.93 --snip-translate`
 //!   (или `--toggle`), скопированную кнопкой «Скопировать команду» на вкладке
 //!   «Настройки → Горячие клавиши».
 //!
 //! Команда запуска всегда указывает на текущий бинарник (`current_exe()`),
-//! поэтому после обновления на `MST_0.92` путь `Exec=` в уже установленном
+//! поэтому после обновления на `MST_0.93` путь `Exec=` в уже установленном
 //! `.desktop`-файле обновляется автоматически при запуске
 //! ([`refresh_kde_shortcut_exe`]).
 
@@ -36,19 +36,19 @@ use crate::shared::{Command, Shared};
 ///
 /// `current_exe()` может вернуть путь через символическую ссылку или с
 /// относительными компонентами. KDE запускает команду системного сочетания из
-/// собственного окружения, где относительный `./MST_0.92` не существует,
+/// собственного окружения, где относительный `./MST_0.93` не существует,
 /// поэтому в настройки клавиатуры обязан попадать именно канонический
-/// абсолютный путь (`/home/mine/coding/MST/MST_0.92 --snip-translate`).
+/// абсолютный путь (`/home/mine/coding/MST/MST_0.93 --snip-translate`).
 pub fn current_exe_path() -> Option<std::path::PathBuf> {
     let exe = std::env::current_exe().ok()?;
     Some(std::fs::canonicalize(&exe).unwrap_or(exe))
 }
 
-/// Абсолютный путь к текущему бинарнику в виде строки (или `MST_0.92`).
+/// Абсолютный путь к текущему бинарнику в виде строки (или `MST_0.93`).
 fn current_exe_string() -> String {
     current_exe_path()
         .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "MST_0.92".to_string())
+        .unwrap_or_else(|| "MST_0.93".to_string())
 }
 
 /// Идентификатор `.desktop`-файла действия в KDE GlobalAccel.
@@ -365,7 +365,7 @@ pub fn installed_kde_shortcut_at(rc_path: &Path) -> Option<String> {
 ///
 /// Вызывается при запуске новой версии: установленный ранее шорткат KDE
 /// продолжает работать, даже если файл бинарника переименован (`MST_0.91` →
-/// `MST_0.92`). Возвращает `true`, если файл действия был обновлён.
+/// `MST_0.93`). Возвращает `true`, если файл действия был обновлён.
 pub fn refresh_kde_shortcut_exe(exe_path: &Path) -> bool {
     let path = kde_desktop_path();
     if !path.is_file() {
@@ -424,7 +424,7 @@ fn notify_kde_globalaccel() {
 
 /// Действия, для которых MST регистрирует системные сочетания.
 ///
-/// В версии 0.92 остались только две операции: снимок области экрана
+/// В версии 0.93 остались только две операции: снимок области экрана
 /// (Spectacle → RapidOCR → перевод) и показ/скрытие окна.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ShortcutAction {
@@ -476,7 +476,7 @@ impl ShortcutAction {
         format!("\"{exe}\" --{}", self.cli_flag())
     }
 
-    /// Команда для текущего исполняемого файла (или `MST_0.92`, если путь
+    /// Команда для текущего исполняемого файла (или `MST_0.93`, если путь
     /// недоступен — например, в очень ограниченной песочнице).
     pub fn current_command(self) -> String {
         self.command(&current_exe_string())
@@ -577,7 +577,7 @@ mod tests {
     fn actions_have_unique_flags_and_portal_names() {
         let cmds: Vec<String> = ShortcutAction::ALL
             .iter()
-            .map(|a| a.command("/opt/MST/MST_0.92"))
+            .map(|a| a.command("/opt/MST/MST_0.93"))
             .collect();
         assert!(cmds.iter().all(|c| c.contains("--")));
         assert!(cmds.iter().any(|c| c.ends_with("--snip-translate")));
@@ -612,7 +612,7 @@ mod tests {
 
     /// Команда системного шортката содержит **абсолютный канонический** путь
     /// к бинарнику: KDE запускает её из своего окружения, где относительный
-    /// `./MST_0.92` не существует.
+    /// `./MST_0.93` не существует.
     #[test]
     fn shortcut_command_uses_the_canonical_absolute_path() {
         let exe = current_exe_path().expect("путь к тестовому бинарнику");
@@ -665,21 +665,21 @@ mod tests {
     /// бинарника с `Icon=mst` и разрешением GlobalAccel.
     #[test]
     fn kde_desktop_entry_runs_the_snip_action() {
-        let entry = kde_desktop_entry(Path::new("/opt/MST/MST_0.92"));
+        let entry = kde_desktop_entry(Path::new("/opt/MST/MST_0.93"));
         assert!(entry.starts_with("[Desktop Entry]\n"), "entry: {entry}");
         assert!(entry.contains("Type=Application"));
         assert!(entry.contains(&format!("Name={KDE_SHORTCUT_NAME}")));
         assert!(
-            entry.contains("Exec=/opt/MST/MST_0.92 --snip-translate"),
+            entry.contains("Exec=/opt/MST/MST_0.93 --snip-translate"),
             "entry: {entry}"
         );
         assert!(entry.contains("Icon=mst"));
         assert!(entry.contains("NoDisplay=true"));
         assert!(entry.contains("X-KDE-GlobalAccel-CommandShortcut=true"));
         // Путь с пробелом экранируется кавычками (требование .desktop).
-        let spaced = kde_desktop_entry(Path::new("/opt/MST build/MST_0.92"));
+        let spaced = kde_desktop_entry(Path::new("/opt/MST build/MST_0.93"));
         assert!(
-            spaced.contains("Exec=\"/opt/MST build/MST_0.92\" --snip-translate"),
+            spaced.contains("Exec=\"/opt/MST build/MST_0.93\" --snip-translate"),
             "entry: {spaced}"
         );
     }
@@ -734,11 +734,11 @@ mod tests {
         )
         .unwrap();
 
-        install_kde_shortcut_at("Ctrl+Shift+X", Path::new("/opt/MST/MST_0.92"), &desktop, &rc)
+        install_kde_shortcut_at("Ctrl+Shift+X", Path::new("/opt/MST/MST_0.93"), &desktop, &rc)
             .expect("шорткат устанавливается");
         assert!(desktop.is_file(), "не создан {}", desktop.display());
         let entry = std::fs::read_to_string(&desktop).unwrap();
-        assert!(entry.contains("Exec=/opt/MST/MST_0.92 --snip-translate"));
+        assert!(entry.contains("Exec=/opt/MST/MST_0.93 --snip-translate"));
         assert_eq!(
             installed_kde_shortcut_at(&rc).as_deref(),
             Some("Ctrl+Shift+X")
@@ -757,11 +757,11 @@ mod tests {
         assert!(rc_text.contains("_new_tab=Ctrl+Shift+T,none,Tab"));
 
         // Повторная установка обновляет путь и комбинацию.
-        install_kde_shortcut_at("Alt+W", Path::new("/usr/local/MST_0.92"), &desktop, &rc)
+        install_kde_shortcut_at("Alt+W", Path::new("/usr/local/MST_0.93"), &desktop, &rc)
             .expect("шорткат обновляется");
         assert_eq!(installed_kde_shortcut_at(&rc).as_deref(), Some("Alt+W"));
         let entry = std::fs::read_to_string(&desktop).unwrap();
-        assert!(entry.contains("Exec=/usr/local/MST_0.92 --snip-translate"));
+        assert!(entry.contains("Exec=/usr/local/MST_0.93 --snip-translate"));
 
         remove_kde_shortcut_at(&desktop, &rc).expect("шорткат удаляется");
         assert!(!desktop.exists(), "файл действия не удалён");

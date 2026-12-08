@@ -273,7 +273,7 @@ impl TranslatorApp {
     ///
     /// `height` — высота белого поля (тянется разделителем блока).
     pub(super) fn draw_ocr_text(&mut self, ui: &mut egui::Ui, height: f32) {
-        let (source, ocr_status, runs) = {
+        let (source, ocr_status) = {
             let s = self.shared.lock();
             (
                 s.ocr_paragraphs
@@ -282,7 +282,6 @@ impl TranslatorApp {
                     .collect::<Vec<_>>()
                     .join("\n"),
                 s.ocr_status.clone(),
-                s.ocr_runs,
             )
         };
         ui.horizontal(|ui| {
@@ -297,10 +296,7 @@ impl TranslatorApp {
             {
                 ui.ctx().copy_text(source.clone());
             }
-            ui.add(
-                egui::Label::new(egui::RichText::new(format!("{ocr_status} · прогонов: {runs}")))
-                    .truncate(),
-            );
+            ui.add(egui::Label::new(egui::RichText::new(ocr_status)).truncate());
         });
         // Точная высота поля распознанного текста (тянется разделителем).
         super::manual::field(

@@ -126,6 +126,23 @@ pub fn rec_label(lang: &str) -> &'static str {
     }
 }
 
+/// Короткая подпись модели для вкладки «Настройки → OCR» (0.93).
+///
+/// Рядом с выпадающим списком языка помещается компактное имя модели:
+/// `PP-OCRv4` (встроенная), `PP-OCRv3 cyrillic`, `PP-OCRv3 latin` или
+/// `PP-OCRv4 japan`.
+pub fn rec_short_label(lang: &str) -> &'static str {
+    match lang_rec(lang) {
+        Some(rec) => match rec.id {
+            "cyrillic" => "PP-OCRv3 cyrillic",
+            "latin" => "PP-OCRv3 latin",
+            "japan" => "PP-OCRv4 japan",
+            _ => "PP-OCRv4",
+        },
+        None => "PP-OCRv4",
+    }
+}
+
 /// Имена файлов языкового распознавателя в каталоге `models`
 /// (`("rec_cyrillic.onnx", "dict_cyrillic.txt")` для русского).
 pub fn lang_rec_files(lang: &str) -> Option<(&'static str, &'static str)> {
@@ -540,6 +557,23 @@ mod tests {
             assert!(!rec_label(id).is_empty(), "lang {id}");
         }
         assert!(rec_label("ru").to_ascii_lowercase().contains("cyrillic"));
+    }
+
+    /// Короткая подпись модели рядом с языком: `PP-OCRv4` / `PP-OCRv3 cyrillic`.
+    #[test]
+    fn short_model_labels_are_compact() {
+        assert_eq!(rec_short_label("ru"), "PP-OCRv3 cyrillic");
+        assert_eq!(rec_short_label("de"), "PP-OCRv3 latin");
+        assert_eq!(rec_short_label("ja"), "PP-OCRv4 japan");
+        assert_eq!(rec_short_label("auto"), "PP-OCRv4");
+        assert_eq!(rec_short_label("en"), "PP-OCRv4");
+        // Компактная подпись всегда короче полной подписи интерфейса.
+        for (id, _) in crate::config::OCR_LANGS {
+            assert!(
+                rec_short_label(id).chars().count() <= rec_label(id).chars().count(),
+                "lang {id}"
+            );
+        }
     }
 
     /// Русский язык жёстко привязан к кириллической паре файлов.

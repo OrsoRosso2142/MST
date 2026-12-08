@@ -113,7 +113,7 @@ mod tests {
     fn finds_single_box() {
         let (w, h) = (40usize, 20usize);
         let m = map_with_rect(w, h, 5, 4, 10, 6);
-        let boxes = postprocess(&m, w, h, 1.0, 1.0, 0.3, 0.5, 1.5, 3);
+        let boxes = postprocess(&m, w, h, 1.0, 1.0, 0.3, 0.5, 1.6, 3);
         assert_eq!(boxes.len(), 1);
         let [x, y, bw, bh] = boxes[0];
         // Unclip expands a little, but the box must contain the original rect.
@@ -126,7 +126,7 @@ mod tests {
         let (w, h) = (40usize, 20usize);
         let mut m = vec![0.0f32; w * h];
         m[3 * w + 3] = 0.9; // 1px blob
-        let boxes = postprocess(&m, w, h, 1.0, 1.0, 0.3, 0.5, 1.5, 3);
+        let boxes = postprocess(&m, w, h, 1.0, 1.0, 0.3, 0.5, 1.6, 3);
         assert!(boxes.is_empty());
     }
 
@@ -139,14 +139,15 @@ mod tests {
                 m[y * w + x] = 0.9;
             }
         }
-        let boxes = postprocess(&m, w, h, 1.0, 1.0, 0.3, 0.5, 1.5, 3);
+        let boxes = postprocess(&m, w, h, 1.0, 1.0, 0.3, 0.5, 1.6, 3);
         assert_eq!(boxes.len(), 2);
     }
 
-    /// Порог `unclip` версии 0.92 (`1.8`) расширяет бокс, но **не склеивает**
-    /// соседние слова: два близких компонента остаются двумя боксами.
+    /// Стандартный `unclip_ratio = 1.6` (как в RapidOCR/Python-скрипте) даёт
+    /// **более узкие** боксы, чем завышенный 1.8, поэтому соседние слова не
+    /// раздуваются друг на друга: два компонента остаются двумя боксами.
     #[test]
-    fn larger_unclip_keeps_neighbouring_words_separate() {
+    fn standard_unclip_ratio_keeps_neighbouring_words_separate() {
         let (w, h) = (60usize, 20usize);
         // Два слова с зазором 4 px.
         let mut m = map_with_rect(w, h, 2, 4, 8, 8);
@@ -155,16 +156,36 @@ mod tests {
                 m[y * w + x] = 0.9;
             }
         }
-        let loose = postprocess(&m, w, h, 1.0, 1.0, 0.3, 0.5, 1.5, 3);
-        let tight = postprocess(&m, w, h, 1.0, 1.0, 0.3, 0.5, 1.8, 3);
-        assert_eq!(loose.len(), 2);
-        assert_eq!(tight.len(), 2, "unclip 1.8 не должен склеивать слова");
-        // Больший unclip даёт более широкие боксы (запас вокруг букв).
-        let loose_w = loose[0][2];
-        let tight_w = tight[0][2];
+        let standard = postprocess(&m, w, h, 1.0, 1.0, 0.3, 0.5, 1.6, 3);
+        let wide = postprocess(&m, w, h, 1.0, 1.0, 0.3, 0.5, 1.8, 3);
+        assert_eq!(standard.len(), 2, "unclip 1.6 не должен склеивать слова");
+        assert_eq!(wide.len(), 2);
+        // 1.6 раздувает бокс меньше, чем 1.8 (соседние слова не слипаются).
         assert!(
-            tight_w >= loose_w,
-            "unclip 1.8 ({tight_w}) уже, чем 1.5 ({loose_w})"
+            standard[0][2] <= wide[0][2],
+            "unclip 1.6 ({}) шире, чем 1.8 ({})",
+            standard[0][2],
+            wide[0][2]
+        );
+        assert!(
+            standard[0][2] < wide[0][2],
+            "unclip 1.6 должен быть строго компактнее 1.8"
+        );
+    }
+
+    /// Пороги RapidOCR DBNet: карта вероятностей ниже `thresh = 0.3` — фон.
+    #[test]
+    fn probability_below_thresh_is_background() {
+        let (w, h) = (40usize, 20usize);
+        let mut m = vec![0.0f32; w * h];
+        for y in 4..10 {
+            for x in 5..15 {
+                m[y * w + x] = 0.2; // ниже thresh = 0.3
+            }
+        }
+        assert!(
+            postprocess(&m, w, h, 1.0, 1.0, 0.3, 0.5, 1.6, 3).is_empty(),
+            "слабые пиксели не должны становиться боксами"
         );
     }
 }

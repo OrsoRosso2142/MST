@@ -128,8 +128,6 @@ pub struct State {
     pub ocr_lines: Vec<TextLine>,
     /// Merged paragraphs from the latest OCR run.
     pub ocr_paragraphs: Vec<Paragraph>,
-    /// Number of completed OCR runs.
-    pub ocr_runs: u64,
     /// OCR subsystem status line.
     pub ocr_status: String,
     /// Запрос на повторную инициализацию OCR (кнопка «Повторить»).
@@ -192,7 +190,6 @@ impl Default for State {
             always_on_top: true,
             ocr_lines: Vec::new(),
             ocr_paragraphs: Vec::new(),
-            ocr_runs: 0,
             ocr_status: "ожидание".to_owned(),
             ocr_retry: false,
             translation: None,
@@ -290,7 +287,6 @@ impl Shared {
         let mut s = self.lock();
         s.ocr_lines = lines;
         s.ocr_paragraphs = paragraphs;
-        s.ocr_runs += 1;
     }
 
     /// Update the OCR status line.

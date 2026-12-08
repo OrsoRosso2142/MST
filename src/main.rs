@@ -1,6 +1,6 @@
-//! MST 0.92 — Mishenkin Screen Translator.
+//! MST 0.93 — Mishenkin Screen Translator.
 //!
-//! Архитектура 0.92 (без постоянного захвата экрана):
+//! Архитектура 0.93 (без постоянного захвата экрана):
 //! * **перевод области** — снимок выделения через KDE Spectacle
 //!   (`--region --background --nonotify --output /tmp/mst-snip.png`) или
 //!   резервный XDG Screenshot Portal, затем RapidOCR и перевод;
@@ -58,7 +58,7 @@ fn main() -> anyhow::Result<()> {
     // `--snip-translate`: сначала снимок области через Spectacle/портал.
     // Если экземпляр уже запущен, готовый файл передаётся ему по IPC
     // (`snip-image <путь>`); иначе этот процесс становится главным окном и
-    // переводит снимок сам (версия 0.92).
+    // переводит снимок сам (версия 0.93).
     let mut pending_snip: Option<image::RgbaImage> = None;
     if matches!(requested, Some(shared::Command::SnipTranslate)) {
         match snip::capture_file() {
@@ -112,7 +112,7 @@ fn main() -> anyhow::Result<()> {
 
     // Установленный ранее системный шорткат KDE продолжает работать после
     // обновления: путь `Exec=` в mst-snip.desktop обновляется на текущий
-    // бинарник (MST_0.91 → MST_0.92). Best-effort.
+    // бинарник (MST_0.91 → MST_0.93). Best-effort.
     if let Some(exe) = hotkeys::current_exe_path() {
         hotkeys::refresh_kde_shortcut_exe(&exe);
     }
@@ -123,7 +123,7 @@ fn main() -> anyhow::Result<()> {
 
     let store = Arc::new(config::Store::load());
     let cfg = store.snapshot();
-    tracing::info!(config = %store.path().display(), "starting mst 0.92");
+    tracing::info!(config = %store.path().display(), "starting mst 0.93");
 
     let shared = shared::Shared::new();
     shared.lock().always_on_top = cfg.ui.always_on_top;

@@ -3,14 +3,6 @@
 
 use crate::shared::{Paragraph, TextLine};
 
-/// Порог вставки пробела между соседними боксами одной строки.
-///
-/// Если зазор по `X` между правым краем предыдущего бокса и левым краем
-/// следующего больше `0.25 * высоты_строки`, слова принадлежат разным словам и
-/// между ними гарантированно ставится пробел `' '`. Иначе боксы — части одного
-/// слова (детектор разрезал слово), и текст склеивается без пробела.
-pub const WORD_GAP_RATIO: f32 = 0.25;
-
 /// Sort lines top→bottom, then left→right by image rows.
 ///
 /// Строка определяется как `(y / 20).round()` (учитывает 2× увеличение игрового
@@ -21,17 +13,12 @@ pub fn reading_order(mut lines: Vec<TextLine>) -> Vec<TextLine> {
     lines
 }
 
-/// Склеить боксы одной строки в единый текст, сохранив пробелы между словами.
+/// Склеить боксы одной строки в единый текст через **одиночный пробел**.
 ///
-/// Детектор часто отдаёт каждое слово отдельным боксом. Раньше такие боксы
-/// попадали в разные абзацы и превращались в переводы строк, а жёсткая
-/// предобработка — в слипшийся поток букв (`Ohedperwhtngit`). Здесь слова
-/// одной строки собираются по порядку слева направо:
-///
-/// * зазор `> [`WORD_GAP_RATIO`] * высоты строки` → между словами ставится
-///   пробел;
-/// * меньший зазор (или перекрытие боксов после `unclip`) → части одного слова
-///   склеиваются без пробела.
+/// Детектор часто отдаёт каждое слово отдельным боксом. Как и в эталонном
+/// Python-скрипте (версия 0.93), боксы одного ряда изображения просто
+/// объединяются через `" "` — никаких эвристик «части одного слова», которые
+/// съедали пробелы между словами.
 ///
 /// Возвращает по одной строке на ряд изображения; уверенность объединённой
 /// строки — минимум по её словам, а прямоугольник охватывает все слова.
@@ -42,9 +29,7 @@ pub fn join_row_words(lines: Vec<TextLine>) -> Vec<TextLine> {
     for line in reading_order(lines) {
         let row = super::preprocess::row_key(line.rect).0;
         match joined.last_mut() {
-            Some(prev) if current_row == Some(row) => {
-                append_word(prev, &line);
-            }
+            Some(prev) if current_row == Some(row) => append_word(prev, &line),
             _ => {
                 joined.push(line);
                 current_row = Some(row);
@@ -55,21 +40,19 @@ pub fn join_row_words(lines: Vec<TextLine>) -> Vec<TextLine> {
     joined
 }
 
-/// Дописать слово `word` в строку `row`: пробел — только при заметном зазоре.
+/// Дописать слово `word` в строку `row` через одиночный пробел.
 fn append_word(row: &mut TextLine, word: &TextLine) {
-    let prev_right = row.rect[0] + row.rect[2];
-    let gap = word.rect[0] - prev_right;
-    let row_height = row.rect[3].max(word.rect[3]).max(1) as f32;
     let trimmed = word.text.trim();
     if trimmed.is_empty() {
         return;
     }
-    if gap as f32 > WORD_GAP_RATIO * row_height && !row.text.ends_with(' ') {
+    if !row.text.is_empty() && !row.text.ends_with(' ') {
         row.text.push(' ');
     }
     row.text.push_str(trimmed);
     row.conf = row.conf.min(word.conf);
 
+    let prev_right = row.rect[0] + row.rect[2];
     let x0 = row.rect[0].min(word.rect[0]);
     let y0 = row.rect[1].min(word.rect[1]);
     let x1 = prev_right.max(word.rect[0] + word.rect[2]);
@@ -200,41 +183,33 @@ mod tests {
         assert!((joined[0].conf - 0.9).abs() < 1e-6);
     }
 
-    /// Маленький зазор (или перекрытие) — это части одного слова, пробела нет.
+    /// Соседние боксы одной строки объединяются через одиночный пробел — даже
+    /// при маленьком зазоре или перекрытии после `unclip` (как в Python-скрипте).
     #[test]
-    fn small_gap_glues_word_parts_without_a_space() {
-        // Высота строки 20 px, зазор 2 px (< 0.25 * 20 = 5 px).
+    fn row_boxes_are_always_joined_with_one_space() {
+        // Высота строки 20 px, зазор 2 px — всё равно пробел.
         let lines = vec![
             line("per", 0.9, 0, 40, 30, 20),
             line("son", 0.9, 32, 41, 30, 20),
         ];
         let joined = join_row_words(lines);
         assert_eq!(joined.len(), 1);
-        assert_eq!(joined[0].text, "person", "части слова склеены без пробела");
+        assert_eq!(joined[0].text, "per son", "боксы строки → одиночный пробел");
 
-        // Перекрытие боксов после unclip — тоже без пробела.
+        // Перекрытие боксов после unclip — тоже ровно один пробел.
         let overlapping = vec![
             line("snip", 0.9, 0, 0, 30, 20),
             line("translate", 0.9, 24, 0, 40, 20),
         ];
-        assert_eq!(join_row_words(overlapping)[0].text, "sniptranslate");
-    }
+        assert_eq!(join_row_words(overlapping)[0].text, "snip translate");
 
-    /// Порог пробела привязан к высоте строки: `0.25 * h`.
-    #[test]
-    fn word_gap_threshold_matches_row_height() {
-        assert!((WORD_GAP_RATIO - 0.25).abs() < 1e-6);
-        // Высота 40 px → порог 10 px: зазор 9 px ещё клеит, 11 px — уже пробел.
-        let glue = vec![
-            line("a", 0.9, 0, 0, 20, 40),
-            line("b", 0.9, 29, 0, 20, 40),
+        // Три бокса подряд — ровно по одному пробелу между ними.
+        let three = vec![
+            line("a", 0.9, 0, 0, 10, 20),
+            line("b", 0.9, 10, 0, 10, 20),
+            line("c", 0.9, 20, 0, 10, 20),
         ];
-        assert_eq!(join_row_words(glue)[0].text, "ab");
-        let space = vec![
-            line("a", 0.9, 0, 0, 20, 40),
-            line("b", 0.9, 31, 0, 20, 40),
-        ];
-        assert_eq!(join_row_words(space)[0].text, "a b");
+        assert_eq!(join_row_words(three)[0].text, "a b c");
     }
 
     /// Разные строки не склеиваются между собой, порядок — сверху вниз.

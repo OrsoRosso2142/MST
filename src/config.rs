@@ -105,18 +105,10 @@ pub struct OcrConfig {
     /// Потоки ONNX Runtime на сессию (`0` — авто: не больше 4, чтобы OCR не
     /// занимал все ядра процессора).
     pub intra_threads: usize,
-    /// Игровая предобработка снимка: 2× увеличение (Triangle) → grayscale →
-    /// автоинверсия тёмного фона → мягкое контрастное растяжение и белая рамка
-    /// 16 px (версия 0.92).
+    /// Игровая предобработка снимка: 2× увеличение (CatmullRom) → grayscale →
+    /// автоинверсия тёмного фона → бинаризация Оцу (версия 0.93).
     #[serde(default = "default_true")]
     pub game_preprocess: bool,
-    /// Жёсткая бинаризация Оцу поверх игровой предобработки (версия 0.92).
-    ///
-    /// По умолчанию **выключена**: на сглаженных пиксельных шрифтах Оцу утолщает
-    /// буквы и съедает пробелы между словами. Вместо неё применяется мягкое
-    /// контрастное растяжение гистограммы.
-    #[serde(default)]
-    pub hard_binarize: bool,
 }
 
 impl Default for OcrConfig {
@@ -126,7 +118,6 @@ impl Default for OcrConfig {
             model: "ppocrv4".to_string(),
             intra_threads: 0,
             game_preprocess: true,
-            hard_binarize: false,
         }
     }
 }
@@ -376,15 +367,22 @@ pub struct Store {
 /// Ревизия 2: язык OCR по умолчанию — русский, а конфиги, где стоял `"en"` или
 /// `"auto"` (встроенная латинская модель), один раз переключаются на
 /// кириллицу — иначе русский текст распознавался латинскими «двойниками» букв.
-pub const CONFIG_REVISION: u32 = 2;
+/// Ревизия 3 (0.93): игровая предобработка (2× + автоинверсия + Оцу) один раз
+/// включается принудительно — простой 1-прогонный пайплайн теперь основной.
+pub const CONFIG_REVISION: u32 = 3;
 
 /// Одноразовая миграция конфигурации. Возвращает `true`, если что-то изменено.
 ///
-/// До ревизии 2 язык OCR `"en"`/`"auto"` означал встроенную модель PP-OCRv4
-/// (латиница и китайский): кириллица в ней читалась как похожие латинские
-/// буквы (`KraHHbM…` вместо `Экранный…`). Такие конфиги переключаются на
-/// `"ru"` (PP-OCRv3 cyrillic). Явный выбор пользователя после обновления
-/// (ревизия уже актуальная) не трогается.
+/// * До ревизии 2 язык OCR `"en"`/`"auto"` означал встроенную модель PP-OCRv4
+///   (латиница и китайский): кириллица в ней читалась как похожие латинские
+///   буквы (`KraHHbM…` вместо `Экранный…`). Такие конфиги переключаются на
+///   `"ru"` (PP-OCRv3 cyrillic).
+/// * До ревизии 3 игровая предобработка (`2×` CatmullRom + автоинверсия + Оцу)
+///   могла быть выключена в 0.92 — в 0.93 она включена по умолчанию, поэтому
+///   миграция включает её автоматически.
+///
+/// Явный выбор пользователя после обновления (ревизия уже актуальная) не
+/// трогается.
 pub fn migrate(cfg: &mut Config) -> bool {
     if cfg.config_revision >= CONFIG_REVISION {
         return false;
@@ -398,6 +396,9 @@ pub fn migrate(cfg: &mut Config) -> bool {
             cfg.translate.source_lang = "auto".to_string();
         }
     }
+    // 0.93: простая игровая предобработка (2× + автоинверсия + Оцу) — всегда
+    // включена у пользователя после обновления.
+    cfg.ocr.game_preprocess = true;
     cfg.config_revision = CONFIG_REVISION;
     true
 }
@@ -752,6 +753,22 @@ mod tests_languages {
         cyrillic.ocr.lang = "ru".to_string();
         assert!(migrate(&mut cyrillic));
         assert_eq!(cyrillic.ocr.lang, "ru");
+    }
+
+    /// Миграция ревизии 3: игровая предобработка (2× + автоинверсия + Оцу)
+    /// включается автоматически — простой пайплайн 0.93 основной.
+    #[test]
+    fn old_config_gets_game_preprocess_enabled() {
+        let mut cfg = Config::default();
+        cfg.config_revision = 2;
+        cfg.ocr.game_preprocess = false;
+        assert!(migrate(&mut cfg));
+        assert!(cfg.ocr.game_preprocess, "предобработка должна включиться");
+        assert_eq!(cfg.config_revision, CONFIG_REVISION);
+        // Повторная миграция ничего не меняет (выбор пользователя уважается).
+        cfg.ocr.game_preprocess = false;
+        assert!(!migrate(&mut cfg));
+        assert!(!cfg.ocr.game_preprocess);
     }
 
     /// Lingva и MyMemory: значения по умолчанию и сохранение в конфиге.
