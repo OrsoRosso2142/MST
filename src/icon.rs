@@ -158,30 +158,40 @@ pub fn hicolor_icon_path_for(data_dir: &Path, size: u32) -> PathBuf {
 /// Nearest Neighbor, чтобы пиксель-арт не размывался (версия 0.7.1).
 pub const HICOLOR_SIZES: [u32; 3] = [48, 64, 128];
 
-/// Минимальный `index.theme` пользовательской темы `hicolor`.
+/// Имя файла темы, который раньше создавался в `~/.local/share/icons/hicolor`.
+const LEGACY_INDEX_THEME: &str = "index.theme";
+
+/// Удалить устаревший пользовательский `hicolor/index.theme`.
 ///
-/// Создаётся только если файла ещё нет: он объявляет каталоги 48/64/128,
-/// чтобы панель задач и меню приложений находили все размеры значка.
-pub const HICOLOR_INDEX_THEME: &str = "[Icon Theme]\n\
-     Name=Hicolor\n\
-     Comment=Fallback icon theme\n\
-     Hidden=true\n\
-     Directories=48x48/apps,64x64/apps,128x128/apps\n\
-     \n\
-     [48x48/apps]\n\
-     Size=48\n\
-     Context=Applications\n\
-     Type=Fixed\n\
-     \n\
-     [64x64/apps]\n\
-     Size=64\n\
-     Context=Applications\n\
-     Type=Fixed\n\
-     \n\
-     [128x128/apps]\n\
-     Size=128\n\
-     Context=Applications\n\
-     Type=Fixed\n";
+/// В версиях до 0.86.1 MST создавал здесь минимальный `index.theme`
+/// (`Hidden=true` и только каталоги 48/64/128). Такой файл перекрывает
+/// **системную** тему `hicolor`, из-за чего у остальных программ пропадают
+/// значки в панели задач, доке и меню приложений. Теперь файл не создаётся, а
+/// оставшийся от прежних версий удаляется при запуске.
+///
+/// Возвращает `true`, если файл был удалён (версия 0.86.1).
+pub fn remove_legacy_hicolor_index(data_dir: &Path) -> bool {
+    let index = data_dir
+        .join("icons")
+        .join("hicolor")
+        .join(LEGACY_INDEX_THEME);
+    if !index.is_file() {
+        return false;
+    }
+    match std::fs::remove_file(&index) {
+        Ok(()) => {
+            tracing::info!(
+                path = %index.display(),
+                "удалён пользовательский hicolor/index.theme — он перекрывал системные значки"
+            );
+            true
+        }
+        Err(e) => {
+            tracing::warn!("не удалось удалить {}: {e}", index.display());
+            false
+        }
+    }
+}
 
 /// Масштабировать RGBA-значок методом Nearest Neighbor.
 ///
@@ -244,9 +254,10 @@ pub fn desktop_entry(exec: &str) -> String {
 /// тестировать установку во временном каталоге.
 ///
 /// 48×48 записывается байт-в-байт из `assets/icon.png`; 64×64 и 128×128
-/// масштабируются Nearest Neighbor (пиксель-арт не размывается). Если
-/// `index.theme` ещё нет — создаётся минимальный с каталогами всех трёх
-/// размеров (версия 0.7.1).
+/// масштабируются Nearest Neighbor (пиксель-арт не размывается). Файл
+/// `index.theme` в пользовательской теме `hicolor` **не создаётся**: он
+/// перекрывал системную тему и ломал значки других программ. Оставшийся от
+/// прежних версий файл удаляется (версия 0.86.1).
 pub fn install_desktop_icon_in(data_dir: &Path) -> std::io::Result<()> {
     let bytes = png_bytes();
     let icon = decode_png(&bytes);
@@ -272,13 +283,9 @@ pub fn install_desktop_icon_in(data_dir: &Path) -> std::io::Result<()> {
         std::fs::write(&path, data)?;
     }
 
-    // Минимальный index.theme — только если его ещё нет.
-    let hicolor = data_dir.join("icons").join("hicolor");
-    let index = hicolor.join("index.theme");
-    if !index.is_file() {
-        std::fs::create_dir_all(&hicolor)?;
-        std::fs::write(&index, HICOLOR_INDEX_THEME)?;
-    }
+    // Пользовательский index.theme больше не создаётся, а оставшийся от
+    // версий до 0.86.1 удаляется: он перекрывал системную тему hicolor.
+    remove_legacy_hicolor_index(data_dir);
 
     let apps = data_dir.join("applications");
     std::fs::create_dir_all(&apps)?;
@@ -327,12 +334,12 @@ pub fn refresh_icon_cache(data_dir: &Path) {
 /// Best-effort установка значка и ярлыка при старте программы.
 ///
 /// Создаёт `~/.local/share/icons/hicolor/{48x48,64x64,128x128}/apps/mst.png`
-/// (64/128 — Nearest Neighbor), минимальный `index.theme` и
-/// `~/.local/share/applications/mst.desktop` (`Icon=mst`,
-/// `StartupWMClass=mst`), после чего обновляет кэш значков
-/// (`gtk-update-icon-cache`) и базу ярлыков (`update-desktop-database`), чтобы
-/// панель задач GNOME/Wayland/X11 сразу показала новый значок. Ошибки только
-/// логируются — запуск не падает.
+/// (64/128 — Nearest Neighbor) и `~/.local/share/applications/mst.desktop`
+/// (`Icon=mst`, `StartupWMClass=mst`), удаляет устаревший пользовательский
+/// `hicolor/index.theme` (он перекрывал системные значки), после чего
+/// обновляет кэш значков (`gtk-update-icon-cache`) и базу ярлыков
+/// (`update-desktop-database`), чтобы панель задач GNOME/Wayland/X11 сразу
+/// показала новый значок. Ошибки только логируются — запуск не падает.
 pub fn install_desktop_icon() {
     let Some(data_dir) = dirs::data_dir() else {
         tracing::warn!("каталог данных пользователя не найден — значок панели не установлен");
@@ -657,12 +664,20 @@ mod tests {
         assert!(entry.contains("StartupWMClass=mst"));
     }
 
-    /// Установка во временный каталог создаёт `mst.png` размерами 48/64/128,
-    /// минимальный `index.theme` и `mst.desktop`.
+    /// Установка во временный каталог создаёт `mst.png` размерами 48/64/128 и
+    /// `mst.desktop`, но **не** создаёт пользовательский `hicolor/index.theme`:
+    /// он перекрывал системную тему и ломал значки других программ. Файл,
+    /// оставшийся от версий до 0.86.1, удаляется (версия 0.86.1).
     #[test]
     fn desktop_icon_installs_into_a_data_dir() {
         let base = std::env::temp_dir().join(format!("mst-data-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
+        // Имитируем установку прежней версии: «минимальный» index.theme уже есть.
+        let legacy_dir = base.join("icons/hicolor");
+        std::fs::create_dir_all(&legacy_dir).expect("каталог темы");
+        let legacy = legacy_dir.join("index.theme");
+        std::fs::write(&legacy, "[Icon Theme]\nHidden=true\n").expect("legacy index.theme");
+
         install_desktop_icon_in(&base).expect("установка значка");
         let icon_path = hicolor_icon_path_for(&base, 48);
         assert!(icon_path.is_file(), "нет {}", icon_path.display());
@@ -683,11 +698,15 @@ mod tests {
             assert_eq!((decoded.width, decoded.height), (size, size));
         }
 
-        let index = base.join("icons/hicolor/index.theme");
-        assert!(index.is_file(), "index.theme не создан");
-        let index_text = std::fs::read_to_string(&index).unwrap();
-        assert!(index_text.contains("64x64/apps"));
-        assert!(index_text.contains("128x128/apps"));
+        // Устаревший индекс темы удалён, новый не создан.
+        assert!(!legacy.exists(), "index.theme должен быть удалён");
+        // Повторный запуск ничего не воссоздаёт.
+        install_desktop_icon_in(&base).expect("повторная установка значка");
+        assert!(
+            !legacy.exists(),
+            "index.theme не должен создаваться заново"
+        );
+        assert!(!remove_legacy_hicolor_index(&base), "удалять больше нечего");
 
         let desktop = std::fs::read_to_string(base.join("applications/mst.desktop"))
             .expect("mst.desktop создан");

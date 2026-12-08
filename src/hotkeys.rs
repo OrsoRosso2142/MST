@@ -7,7 +7,7 @@
 //!   регистрация пяти действий MST в один клик без открытия диалога портала.
 //!
 //! Команда запуска всегда указывает на текущий бинарник (`current_exe()`),
-//! поэтому после обновления на `MST_0.86` путь `command` в уже установленных
+//! поэтому после обновления на `MST_0.86.1` путь `command` в уже установленных
 //! записях GNOME обновляется автоматически при запуске
 //! ([`refresh_gnome_commands`]) — назначенная пользователем клавиша `binding`
 //! при этом не сбрасывается.
@@ -23,20 +23,20 @@ use crate::shared::{Command, Shared};
 ///
 /// `current_exe()` может вернуть путь через символическую ссылку или с
 /// относительными компонентами. GNOME запускает команду из собственного
-/// окружения, где относительный `./MST_0.86` не существует, поэтому в
+/// окружения, где относительный `./MST_0.86.1` не существует, поэтому в
 /// `gsettings` обязан попадать именно канонический абсолютный путь
-/// (`/home/mine/coding/MST/MST_0.86 --snip-translate`) — иначе системный
+/// (`/home/mine/coding/MST/MST_0.86.1 --snip-translate`) — иначе системный
 /// шорткат молча не срабатывает (версия 0.86).
 pub fn current_exe_path() -> Option<std::path::PathBuf> {
     let exe = std::env::current_exe().ok()?;
     Some(std::fs::canonicalize(&exe).unwrap_or(exe))
 }
 
-/// Строка команды для текущего бинарника (`"…/MST_0.86" --snip-translate`).
+/// Строка команды для текущего бинарника (`"…/MST_0.86.1" --snip-translate`).
 pub fn current_exe_command(flag: &str) -> String {
     let exe = current_exe_path()
         .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "MST_0.86".to_string());
+        .unwrap_or_else(|| "MST_0.86.1".to_string());
     format!("\"{exe}\" --{flag}")
 }
 
@@ -128,7 +128,7 @@ impl ShortcutAction {
         format!("\"{exe}\" --{}", self.cli_flag())
     }
 
-    /// Команда для текущего исполняемого файла (или `MST_0.86`, если путь
+    /// Команда для текущего исполняемого файла (или `MST_0.86.1`, если путь
     /// недоступен — например, в очень ограниченной песочнице).
     pub fn current_command(self) -> String {
         current_exe_command(self.cli_flag())
@@ -258,7 +258,7 @@ const GNOME_CUSTOM_SCHEMA: &str = "org.gnome.settings-daemon.plugins.media-keys.
 /// Зарегистрировать все пять действий MST в GNOME `gsettings`.
 pub fn install_gnome_shortcuts(cfg: &HotkeysConfig) -> Result<Vec<String>> {
     // Абсолютный канонический путь: GNOME запускает команду из своего
-    // окружения, поэтому относительный `./MST_0.86` там не работает.
+    // окружения, поэтому относительный `./MST_0.86.1` там не работает.
     let exe = current_exe_path()
         .map(|p| p.display().to_string())
         .context("не удалось определить путь к бинарнику MST")?;
@@ -332,8 +332,8 @@ pub fn parse_gsettings_string(output: &str) -> String {
     value.replace("\\'", "'")
 }
 
-/// Путь к бинарнику из строки команды (`"/opt/MST/MST_0.86" --snip-translate`
-/// или `/opt/MST/MST_0.86 --snip-translate`). `None` — команда пуста.
+/// Путь к бинарнику из строки команды (`"/opt/MST/MST_0.86.1" --snip-translate`
+/// или `/opt/MST/MST_0.86.1 --snip-translate`). `None` — команда пуста.
 pub fn command_executable(command: &str) -> Option<String> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
@@ -580,7 +580,7 @@ mod tests {
     fn actions_have_unique_paths_and_commands() {
         let cmds: Vec<String> = ShortcutAction::ALL
             .iter()
-            .map(|a| a.command("/opt/MST/MST_0.86"))
+            .map(|a| a.command("/opt/MST/MST_0.86.1"))
             .collect();
         assert!(cmds.iter().all(|c| c.contains("--")));
         assert!(cmds.iter().any(|c| c.ends_with("--snip-translate")));
@@ -592,7 +592,7 @@ mod tests {
 
     /// Команда системного шортката содержит **абсолютный канонический** путь
     /// к бинарнику (версия 0.86): GNOME запускает её из своего окружения, где
-    /// относительный `./MST_0.86` не существует.
+    /// относительный `./MST_0.86.1` не существует.
     #[test]
     fn shortcut_command_uses_the_canonical_absolute_path() {
         let exe = current_exe_path().expect("путь к тестовому бинарнику");
@@ -616,12 +616,12 @@ mod tests {
     #[test]
     fn command_executable_is_extracted() {
         assert_eq!(
-            command_executable("\"/home/mine/coding/MST/MST_0.86\" --snip-translate").as_deref(),
-            Some("/home/mine/coding/MST/MST_0.86")
+            command_executable("\"/home/mine/coding/MST/MST_0.86.1\" --snip-translate").as_deref(),
+            Some("/home/mine/coding/MST/MST_0.86.1")
         );
         assert_eq!(
-            command_executable("/opt/MST/MST_0.86 --translate-now").as_deref(),
-            Some("/opt/MST/MST_0.86")
+            command_executable("/opt/MST/MST_0.86.1 --translate-now").as_deref(),
+            Some("/opt/MST/MST_0.86.1")
         );
         assert_eq!(command_executable("   "), None);
         assert_eq!(command_executable(""), None);
@@ -632,8 +632,8 @@ mod tests {
     #[test]
     fn gsettings_string_values_are_unquoted() {
         assert_eq!(
-            parse_gsettings_string("'/opt/MST/MST_0.86 --snip-translate'"),
-            "/opt/MST/MST_0.86 --snip-translate"
+            parse_gsettings_string("'/opt/MST/MST_0.86.1 --snip-translate'"),
+            "/opt/MST/MST_0.86.1 --snip-translate"
         );
         assert_eq!(parse_gsettings_string("@s ''"), "");
         assert_eq!(parse_gsettings_string("''"), "");

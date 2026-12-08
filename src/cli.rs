@@ -5,7 +5,7 @@ use crate::shared::Command;
 /// Разобрать командный флаг из произвольного набора аргументов.
 ///
 /// Отдельная функция (а не чтение `std::env::args`) делает разбор флагов
-/// тестируемым: холодный запуск `./MST_0.86 --snip-translate` должен сразу
+/// тестируемым: холодный запуск `./MST_0.86.1 --snip-translate` должен сразу
 /// открывать режим разового выделения области (версия 0.86).
 pub fn parse_command_from<I, S>(args: I) -> Option<Command>
 where
@@ -74,11 +74,11 @@ mod tests {
         assert_eq!(parse_command_from(["--unknown", "--flag"]), None);
     }
 
-    /// Холодный запуск по системному шорткату: `MST_0.86 --snip-translate`
+    /// Холодный запуск по системному шорткату: `MST_0.86.1 --snip-translate`
     /// без запущенного экземпляра сразу включает разовое выделение области.
     #[test]
     fn cold_start_snip_translate_flag_is_recognised() {
-        let args = ["/home/mine/coding/MST/MST_0.86", "--snip-translate"];
+        let args = ["/home/mine/coding/MST/MST_0.86.1", "--snip-translate"];
         assert_eq!(parse_command_from(args), Some(Command::SnipTranslate));
     }
 }
