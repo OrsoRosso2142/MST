@@ -4,8 +4,17 @@ use eframe::egui;
 
 use crate::config::Config;
 use crate::theme;
+use crate::translate::EngineKind;
 
 use super::*;
+
+/// Ширина выпадающего списка провайдера в верхней панели (точки).
+///
+/// 190 px вмещает самую длинную подпись (`Yandex (бесплатный)`,
+/// `Bing / Edge (бесплатный)`) в шрифте Tahoma 13 px и вместе с кнопкой
+/// «Перевести область экрана…» укладывается в стандартную ширину окна
+/// 620 px без обрезки правым краем (версия 0.95.1).
+pub const TOOLBAR_ENGINE_WIDTH: f32 = 190.0;
 
 impl TranslatorApp {
     /// Собственный заголовок окна Win2000: градиент, название, три кнопки
@@ -220,11 +229,12 @@ impl TranslatorApp {
 
 
 impl TranslatorApp {
-    /// Верхний блок «Перевод области экрана»: кнопка снимка, статус и ошибка.
+    /// Верхний блок «Перевод области экрана»: кнопка снимка, быстрый выбор
+    /// провайдера перевода, статус и ошибка.
     ///
     /// Готовый перевод показывается в блоке «Перевод», а распознанный текст —
     /// в блоке «Распознанный текст (OCR)» (0.91): каждый блок можно свернуть.
-    pub(super) fn draw_snip_section(&mut self, ui: &mut egui::Ui, _cfg: &Config) {
+    pub(super) fn draw_snip_section(&mut self, ui: &mut egui::Ui, cfg: &Config) {
         let (status, snip_active, error, ocr_status, translating) = {
             let s = self.shared.lock();
             (
@@ -236,6 +246,8 @@ impl TranslatorApp {
             )
         };
         theme::group_box(ui, "Перевод области экрана", |ui| {
+            // Кнопка снимка области и провайдер перевода — в одной строке:
+            // селектор стоит рядом с кнопкой (версия 0.95.1).
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 9.0;
                 let busy = snip_active || translating;
@@ -251,6 +263,11 @@ impl TranslatorApp {
                 if busy {
                     ui.spinner();
                 }
+                self.draw_engine_picker(ui, cfg);
+            });
+            // Статус идёт отдельной строкой, чтобы селектор провайдера не
+            // сдвигал его и не обрезался правым краем окна.
+            ui.horizontal(|ui| {
                 let line = if error.is_some() {
                     status.clone()
                 } else {
@@ -265,6 +282,40 @@ impl TranslatorApp {
                 });
             }
         });
+    }
+
+    /// Быстрый выбор провайдера перевода в верхней панели (версия 0.95.1).
+    ///
+    /// Выбор сразу сохраняется в `~/.config/mst/config.json`
+    /// (`translate.engine`): фоновый демон подхватывает файл по `mtime`, поэтому
+    /// следующий `--snip-translate` и ручной перевод используют новый движок.
+    /// Те же поля читают блок «Ручной ввод» и вкладка «Настройки → Перевод»,
+    /// поэтому все три места синхронизированы.
+    fn draw_engine_picker(&mut self, ui: &mut egui::Ui, cfg: &Config) {
+        ui.label("Провайдер:");
+        let options: Vec<(&str, &str)> = EngineKind::ALL
+            .iter()
+            .map(|kind| (kind.id(), kind.label()))
+            .collect();
+        let current = EngineKind::parse(&cfg.translate.engine);
+        let (response, picked) = theme::combo_response(
+            ui,
+            "mst-toolbar-engine",
+            TOOLBAR_ENGINE_WIDTH,
+            current.label(),
+            &options,
+        );
+        theme::tooltip(
+            response,
+            "Выбор провайдера перевода для области экрана и ручного ввода",
+        );
+        if let Some(id) = picked
+            && id != cfg.translate.engine
+        {
+            let id = id.to_string();
+            tracing::info!(engine = %id, "провайдер перевода выбран в верхней панели");
+            self.save_translate(|c| c.engine = id);
+        }
     }
 }
 
@@ -316,7 +367,7 @@ impl TranslatorApp {
 
 
 impl TranslatorApp {
-    /// Классический статус-бар внизу окна со значком состояния и версией.
+    /// Строка состояния внизу окна со значком состояния и версией.
     pub(super) fn draw_status_bar(&mut self, ui: &mut egui::Ui) {
         let (status, has_error, translating) = {
             let s = self.shared.lock();
@@ -384,4 +435,57 @@ impl TranslatorApp {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Верхняя панель предлагает все восемь движков, коды совпадают с
+    /// `translate.engine` конфигурации, а селектор вместе с кнопкой
+    /// «Перевести область экрана…» укладывается в стандартную ширину окна
+    /// (версия 0.95.1).
+    #[test]
+    fn toolbar_engine_picker_lists_every_engine() {
+        let options: Vec<(&str, &str)> = EngineKind::ALL
+            .iter()
+            .map(|kind| (kind.id(), kind.label()))
+            .collect();
+        assert_eq!(options.len(), 8, "движков: {}", options.len());
+        for (id, label) in &options {
+            assert!(!label.is_empty(), "пустая подпись для {id}");
+            // Код из списка — ровно то, что сохраняется в config.json.
+            assert_eq!(EngineKind::parse(id).id(), *id, "код {id} не разбирается");
+        }
+        for expected in [
+            "Google (бесплатный)",
+            "Yandex (бесплатный)",
+            "Bing / Edge (бесплатный)",
+            "Google Cloud v2",
+            "Yandex Cloud v2",
+            "OpenRouter",
+        ] {
+            assert!(
+                options.iter().any(|(_, label)| *label == expected),
+                "нет подписи «{expected}»"
+            );
+        }
+        // 190 px селектора + кнопка (~180 px) + подпись «Провайдер:» (~65 px)
+        // укладываются в 620 px окна без переноса и обрезки.
+        assert!(
+            (170.0..=200.0).contains(&TOOLBAR_ENGINE_WIDTH),
+            "ширина селектора {} px",
+            TOOLBAR_ENGINE_WIDTH
+        );
+    }
+
+    /// Подсказка Win2000 на селекторе — классический жёлтый `#FFFFE1`.
+    #[test]
+    fn engine_picker_tooltip_is_classic_win2000_yellow() {
+        assert_eq!(
+            theme::TOOLTIP_BG,
+            egui::Color32::from_rgb(0xFF, 0xFF, 0xE1)
+        );
+    }
+}
+
 

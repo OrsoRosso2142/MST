@@ -450,6 +450,10 @@ pub const COMBO_MAX_HEIGHT: f32 = 220.0;
 /// прокручивается тем же классическим скроллбаром [`scroll_area`], что и все
 /// остальные поля (ширина 16 px, кнопки `▲`/`▼`, 3D-бегунок). Стандартный
 /// серый слайдер `egui` в `ComboBox` больше не появляется (версия 0.63.1).
+/// Классический выпадающий список Windows 2000.
+///
+/// Тонкая обёртка над [`combo_response`]: возвращает только выбранный код
+/// (`None`, если выбор не менялся).
 pub fn combo<'a>(
     ui: &mut egui::Ui,
     id_salt: &str,
@@ -457,6 +461,21 @@ pub fn combo<'a>(
     selected: &str,
     options: &'a [(&'a str, &'a str)],
 ) -> Option<&'a str> {
+    combo_response(ui, id_salt, width, selected, options).1
+}
+
+/// Выпадающий список вместе с [`egui::Response`] (версия 0.95.1).
+///
+/// `Response` нужен, чтобы навесить классическую жёлтую подсказку Win2000
+/// (`theme::tooltip`) на сам селектор — например, на быстрый выбор провайдера
+/// перевода в верхней панели главного окна.
+pub fn combo_response<'a>(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    width: f32,
+    selected: &str,
+    options: &'a [(&'a str, &'a str)],
+) -> (egui::Response, Option<&'a str>) {
     let mut picked = None;
     let button_id = ui.make_persistent_id(("mst-combo", id_salt));
     let popup_id = button_id.with("popup");
@@ -522,7 +541,7 @@ pub fn combo<'a>(
                 }
             });
         });
-    picked
+    (response, picked)
 }
 
 /// Подпись из списка `(код, подпись)` или «—», если код не найден.

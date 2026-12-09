@@ -545,6 +545,21 @@ impl Store {
             reload: false,
         }
     }
+
+    /// Store на заданном файле с включённым подхватом изменений (только тесты).
+    ///
+    /// Ведёт себя как настоящий `Store::load()`: запись в файл и чтение
+    /// `mtime`, поэтому проверяет синхронизацию «главное окно ↔ демон».
+    #[cfg(test)]
+    pub fn at(path: std::path::PathBuf, config: Config) -> Self {
+        Self {
+            path,
+            inner: Mutex::new(config),
+            // Как `Store::load()`: первый `snapshot` читает файл с диска.
+            mtime: Mutex::new(None),
+            reload: true,
+        }
+    }
 }
 
 /// `~/.config/mst/config.json`.
@@ -725,6 +740,46 @@ mod tests {
         // Новые поля берут значения по умолчанию.
         assert!(!cfg.ui.show_history);
         assert_eq!(cfg.config_revision, 2);
+    }
+
+    /// Провайдер, выбранный в верхней панели, сохраняется в
+    /// `translate.engine` и мгновенно подхватывается вторым процессом
+    /// (демоном) по `mtime` файла конфигурации (версия 0.95.1).
+    #[test]
+    fn engine_choice_is_saved_and_picked_up_by_the_daemon() {
+        let dir = std::env::temp_dir().join(format!(
+            "mst-config-engine-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("каталог");
+        let path = dir.join("config.json");
+
+        // GUI-процесс: выбор провайдера в верхней панели.
+        let gui = Store::at(path.clone(), Config::default());
+        let initial = gui.snapshot().translate.engine;
+        assert_eq!(initial, "google_free");
+        gui.update(|c| c.translate.engine = "yandex_free".to_string())
+            .expect("сохранение провайдера");
+        assert_eq!(gui.snapshot().translate.engine, "yandex_free");
+
+        // Демон: свой Store на том же файле видит новый провайдер.
+        let daemon = Store::at(path.clone(), Config::default());
+        assert_eq!(daemon.snapshot().translate.engine, "yandex_free");
+
+        // Обратное направление: демон/другой процесс меняет движок —
+        // GUI подхватывает изменение без перезапуска.
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let other = Store::at(path.clone(), Config::default());
+        other
+            .update(|c| c.translate.engine = "lingva".to_string())
+            .expect("сохранение провайдера из другого процесса");
+        assert_eq!(gui.snapshot().translate.engine, "lingva");
+
+        // Файл на диске действительно содержит выбранный провайдер.
+        let text = std::fs::read_to_string(&path).expect("чтение конфигурации");
+        assert!(text.contains("\"engine\": \"lingva\""), "config: {text}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Окно результата: геометрия, прозрачность и «поверх всех» сохраняются.
