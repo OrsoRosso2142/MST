@@ -1,11 +1,13 @@
-//! Компактное главное окно MST 0.93.1 в стиле Windows 2000.
+//! Компактное главное окно MST 0.95 в стиле Windows 2000.
 //!
-//! Две главные функции (никакого постоянного захвата экрана):
-//! * кнопка **«Перевести область экрана…»** — снимок области через KDE
-//!   Spectacle (или XDG Screenshot Portal) → RapidOCR → перевод;
+//! Главное окно — отдельный GUI-процесс демона (`--gui`): две главные функции
+//! (никакого постоянного захвата экрана):
+//! * кнопка **«Перевести область экрана…»** — команда `snip-translate` демону:
+//!   снимок области через KDE Spectacle (или XDG Screenshot Portal) → RapidOCR
+//!   → перевод → окно результата «MST — перевод»;
 //! * **ручной переводчик** — движок, языки с обменом, поле ввода с
 //!   автопереводом через 1.5 с и по `Enter`, поле перевода и кнопка
-//!   «Копировать».
+//!   «Копировать»; задача перевода уходит демону по `mst.sock`.
 //!
 //! Внутренние блоки («Ручной ввод», «Перевод», «Распознанный текст (OCR)»,
 //! «История») сворачиваются кнопкой `[-]`/`[+]` и растягиваются мышью за
@@ -47,12 +49,12 @@ pub const WINDOW_SIZE: (f32, f32) = (620.0, 600.0);
 pub const MIN_WINDOW_SIZE: (f32, f32) = (500.0, 460.0);
 
 /// Версия программы, отображаемая в заголовке окна и статус-баре.
-pub const VERSION_LABEL: &str = "0.93.1";
+pub const VERSION_LABEL: &str = "0.95";
 
 /// Отступ версии в статус-баре от треугольного ресайз-грипа (точки).
 ///
 /// Грип занимает правые `theme::RESIZE_GRIP` px, ещё 19 px — чёткий зазор,
-/// чтобы надпись `ver. 0.93.1` не упиралась в уголок окна.
+/// чтобы надпись `ver. 0.95` не упиралась в уголок окна.
 pub const STATUS_VERSION_GAP: f32 = 19.0;
 
 /// Родительская директория файла для кнопки «Открыть папку» в «О программе».
@@ -74,8 +76,6 @@ pub struct TranslatorApp {
     store: Arc<Store>,
     job_tx: JobSender,
     secrets: Arc<Secrets>,
-    /// Очередь снимков области для OCR-воркера.
-    snip_tx: crate::ocr::SnipFrameSender,
     /// Поиск по истории переводов.
     history_query: String,
     /// Буфер поля ввода ручного переводчика.
@@ -115,14 +115,13 @@ mod toolbar;
 
 impl TranslatorApp {
     /// Build the app from the shared state, the config store, the translation
-    /// job sender, the secret store and the snip (screenshot) queue.
+    /// job sender and the secret store.
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         shared: Shared,
         store: Arc<Store>,
         job_tx: JobSender,
         secrets: Arc<Secrets>,
-        snip_tx: crate::ocr::SnipFrameSender,
     ) -> Self {
         // Шрифт Tahoma (или безопасный fallback) и классическая тема
         // устанавливаются один раз — до первого кадра.
@@ -138,7 +137,6 @@ impl TranslatorApp {
             store,
             job_tx,
             secrets,
-            snip_tx,
             history_query: String::new(),
             manual_input: String::new(),
             hidden_to_tray: false,
@@ -158,36 +156,38 @@ impl TranslatorApp {
         }
     }
 
-    /// Handle a control command (tray / global shortcut / CLI socket).
+    /// Handle a control command (menu / локальные сочетания клавиш).
     fn handle_command(&mut self, cmd: Command, ctx: &egui::Context) {
         match cmd {
-            Command::ShowHide => self.toggle_window(ctx),
-            // Снимок области запускается в фоне: окно Spectacle/портала
-            // открывается сразу, а MST остаётся отзывчивым. Главное окно из
-            // трея при этом НЕ поднимается (0.91).
+            Command::ShowHide | Command::ShowMain => self.show_window(ctx),
+            // Снимок области выполняет фоновый демон (Spectacle → OCR →
+            // перевод → окно результата). Главное окно остаётся отзывчивым.
             Command::SnipTranslate => self.start_snip(ctx),
-            // Готовый файл от другого экземпляра: читаем и переводим.
+            // Готовый файл снимка от другого экземпляра — тоже работа демона.
             Command::SnipImage(path) => {
-                tracing::info!(path = %path.display(), "снимок области получен по IPC");
-                self.shared.set_status("Снимок области получен — распознавание…");
-                ctx.request_repaint();
-                crate::snip::spawn_load_image(self.shared.clone(), self.snip_tx.clone(), path);
+                if !crate::ipc::send_command(&Command::SnipImage(path)) {
+                    tracing::warn!("демон MST не отвечает — снимок не передан");
+                }
             }
             Command::Quit => self.quit_now(ctx),
+            // Команды демону: окно передаёт их по `mst.sock`.
+            Command::TranslateText(_)
+            | Command::Check
+            | Command::CheckProxy
+            | Command::OcrRetry
+            | Command::ConfigureShortcuts
+            | Command::CopyDone => {
+                if !crate::ipc::send_command(&cmd) {
+                    tracing::warn!(
+                        command = cmd.as_str(),
+                        "демон MST не отвечает по mst.sock"
+                    );
+                }
+            }
         }
     }
 
-    /// Показать/скрыть главное окно (трей, `--toggle`, сочетание клавиш).
-    fn toggle_window(&mut self, ctx: &egui::Context) {
-        if self.hidden_to_tray {
-            self.show_window(ctx);
-        } else {
-            self.minimize_to_tray(ctx);
-        }
-    }
-
-    /// Вернуть окно из трея: снять `Visible(false)`/`Minimized(true)` и
-    /// вывести окно на передний план.
+    /// Вывести окно на передний план (клик по значку в трее, `--toggle`).
     fn show_window(&mut self, ctx: &egui::Context) {
         self.hidden_to_tray = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -196,14 +196,18 @@ impl TranslatorApp {
         ctx.request_repaint();
     }
 
-    /// Запустить снимок области экрана (Spectacle → OCR → перевод).
+    /// Запустить снимок области: команду выполняет фоновый демон.
     fn start_snip(&mut self, ctx: &egui::Context) {
         {
             let mut s = self.shared.lock();
             s.snip_active = true;
             s.status = "Снимок области экрана…".to_owned();
         }
-        crate::snip::spawn_capture(self.shared.clone(), self.snip_tx.clone());
+        if !crate::ipc::send_command(&Command::SnipTranslate) {
+            self.shared
+                .set_status("Демон MST не запущен — снимок области недоступен");
+            tracing::warn!("snip-translate не доставлен: mst.sock не отвечает");
+        }
         ctx.request_repaint();
     }
 
@@ -224,22 +228,23 @@ impl TranslatorApp {
         self.hidden_to_tray = false;
     }
 
-    /// Спрятать окно, оставив работу и значок в трее (0.91).
+    /// «Свернуть в трей»: GUI-процесс главного окна **выгружается** целиком
+    /// (`eframe` больше не держит скрытое окно, которое KWin «усыпляет»).
     ///
-    /// На KDE Plasma / Wayland одного `Visible(false)` недостаточно: KWin часто
-    /// игнорирует его, поэтому окно дополнительно сворачивается
-    /// (`Minimized(true)`) — оно гарантированно уходит с экрана, но остаётся
-    /// живым и доступным через `ksni`-трей, `--toggle` и `mst.sock`.
+    /// Фоновый демон (`mst.sock`, значок в трее `ksni`, модели RapidOCR и
+    /// воркеры перевода) продолжает работу в своём процессе — окно открывается
+    /// снова кликом по значку в трее, `./MST_0.95` или `--toggle` (версия 0.95).
     fn minimize_to_tray(&mut self, ctx: &egui::Context) {
         self.hidden_to_tray = true;
         self.close_confirm = false;
-        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-        ctx.request_repaint();
+        self.allow_close = true;
+        tracing::info!("главное окно свёрнуто в трей — GUI-процесс выгружается");
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
-    /// Подтверждённый полный выход.
+    /// Подтверждённый полный выход: завершить демон (он закроет окна и сокет).
     fn quit_now(&mut self, ctx: &egui::Context) {
+        let _ = crate::ipc::send_command(&Command::Quit);
         self.allow_close = true;
         self.close_confirm = false;
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -573,50 +578,27 @@ fn hotkey_pressed(ctx: &egui::Context, combo: &str) -> bool {
 impl eframe::App for TranslatorApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        // Ссылка на контекст нужна фоновым потокам (слушатель IPC-сокета
-        // `mst.sock`, XDG GlobalShortcuts Portal, трей, поток снимка области):
-        // по ней они будят UI через `request_repaint()`.
+        // Ссылка на контекст нужна фоновым потокам (чтение состояния демона,
+        // канал перевода в демон): по ней они будят окно через
+        // `request_repaint()`.
         self.shared.set_egui_ctx(ctx.clone());
         for cmd in self.shared.drain_commands() {
             self.handle_command(cmd, &ctx);
         }
+        // Демон просит показать окно (клик по значку в трее, `--toggle`,
+        // `./MST_0.95` при уже открытом окне) — выводим его на передний план.
+        if self.shared.take_main_focus() {
+            self.show_window(&ctx);
+        }
         // Системное закрытие (Alt+F4 / кнопка ОС / крестик `×`) перехватываем
-        // и показываем диалог; программа завершается только после
-        // подтверждения (0.91).
+        // и показываем диалог; окно завершается только после подтверждения.
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.request_close();
         }
 
-        // Готовый перевод: если главное окно скрыто в трее, показываем
-        // компактное окно результата «MST — перевод» поверх всех окон.
-        if self.shared.take_result_ready() {
-            let cfg = self.store.snapshot();
-            let (from_snip, translation) = {
-                let mut s = self.shared.lock();
-                let from_snip = s.snip_active;
-                s.snip_active = false;
-                (from_snip, s.translation.clone())
-            };
-            // Перевод области по системному шорткату KDE: при включённой
-            // опции сразу кладём результат в буфер обмена.
-            if from_snip
-                && cfg.ui.auto_copy_result
-                && let Some(text) = translation.as_deref().filter(|t| !t.trim().is_empty())
-            {
-                ctx.copy_text(text.to_string());
-            }
-            if self.hidden_to_tray {
-                self.save_ui(|c| c.translation_window = true);
-                self.shared.request_translation_focus();
-            }
-            ctx.request_repaint();
-        }
-
         self.draw_running(ui, &ctx);
 
-        // Отдельное компактное окно результата (deferred viewport).
-        crate::translation_window::show(&ctx, self.shared.clone(), self.store.clone());
         self.draw_close_confirm(&ctx);
 
         // Локальный перехват горячих клавиш (работает и без XDG-портала).
@@ -638,11 +620,11 @@ impl eframe::App for TranslatorApp {
 mod tests {
     use super::*;
 
-    /// Версия `0.93.1` отображается в заголовке окна и в статус-баре, а отступ
-    /// надписи `ver. 0.93.1` от ресайз-грипа — 18–20 px.
+    /// Версия `0.95` отображается в заголовке окна и в статус-баре, а отступ
+    /// надписи `ver. 0.95` от ресайз-грипа — 18–20 px.
     #[test]
-    fn version_and_status_bar_spacing_match_0_93_1() {
-        assert_eq!(VERSION_LABEL, "0.93.1");
+    fn version_and_status_bar_spacing_match_0_95() {
+        assert_eq!(VERSION_LABEL, "0.95");
         assert!(
             (18.0..=20.0).contains(&STATUS_VERSION_GAP),
             "отступ {} px вне диапазона 18–20",

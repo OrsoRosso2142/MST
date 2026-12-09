@@ -360,6 +360,14 @@ pub struct Config {
 pub struct Store {
     path: PathBuf,
     inner: Mutex<Config>,
+    /// Время последней загрузки/записи файла конфигурации.
+    ///
+    /// В архитектуре 0.95 конфигурацию меняют два процесса: демон и главное
+    /// окно. По `mtime` [`Store::snapshot`] подхватывает изменения, сделанные
+    /// другим процессом, без перезапуска и без ручной синхронизации.
+    mtime: Mutex<Option<std::time::SystemTime>>,
+    /// Подхватывать изменения файла (выключено для тестового `ephemeral`).
+    reload: bool,
 }
 
 /// Текущая ревизия схемы конфигурации.
@@ -425,9 +433,12 @@ impl Store {
         };
         let migrated = migrate(&mut config);
         tracing::debug!(?path, migrated, migrated_paths, "loaded config");
+        let mtime = fs::metadata(&path).and_then(|m| m.modified()).ok();
         let store = Self {
             path,
             inner: Mutex::new(config),
+            mtime: Mutex::new(mtime),
+            reload: true,
         };
         // Миграция сохраняется сразу, чтобы её результат не потерялся.
         if migrated
@@ -440,11 +451,53 @@ impl Store {
     }
 
     /// Return a copy of the current configuration.
+    ///
+    /// Перед копией проверяется `mtime` файла: изменения, сделанные другим
+    /// процессом MST (демон ↔ главное окно), подхватываются автоматически
+    /// (версия 0.95).
     pub fn snapshot(&self) -> Config {
+        self.reload_if_changed();
         self.inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Перечитать конфигурацию, если файл изменил другой процесс.
+    ///
+    /// Ошибки чтения/разбора игнорируются: в памяти остаётся последняя
+    /// корректная конфигурация (частично записанный файл не должен ломать UI).
+    pub fn reload_if_changed(&self) {
+        if !self.reload {
+            return;
+        }
+        let Ok(modified) = fs::metadata(&self.path).and_then(|m| m.modified()) else {
+            return;
+        };
+        {
+            let seen = self
+                .mtime
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if *seen == Some(modified) {
+                return;
+            }
+        }
+        let Ok(text) = fs::read_to_string(&self.path) else {
+            return;
+        };
+        let Ok(config) = serde_json::from_str::<Config>(&text) else {
+            return;
+        };
+        *self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = config;
+        *self
+            .mtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(modified);
+        tracing::debug!(path = %self.path.display(), "конфигурация перечитана из файла");
     }
 
     /// Mutate the configuration and persist it atomically.
@@ -465,6 +518,12 @@ impl Store {
             file.sync_all().ok();
         }
         fs::rename(&tmp, &self.path).with_context(|| format!("rename into {:?}", self.path))?;
+        // Свой же файл не должен считаться «изменённым извне».
+        let mtime = fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+        *self
+            .mtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = mtime;
         Ok(())
     }
 
@@ -482,6 +541,8 @@ impl Store {
         Self {
             path: std::env::temp_dir().join(format!("mst-config-test-{}.json", std::process::id())),
             inner: Mutex::new(config),
+            mtime: Mutex::new(None),
+            reload: false,
         }
     }
 }

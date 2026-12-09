@@ -1,21 +1,30 @@
-//! MST 0.93.1 — Mishenkin Screen Translator.
+//! MST 0.95 — Mishenkin Screen Translator.
 //!
-//! Архитектура 0.93.1 (без постоянного захвата экрана):
-//! * **перевод области** — снимок выделения через KDE Spectacle
-//!   (`--region --background --nonotify --output /tmp/mst-snip.png`) или
-//!   резервный XDG Screenshot Portal, затем RapidOCR и перевод;
-//! * **ручной переводчик** — встроен в главное окно;
-//! * **RapidOCR** (PP-OCRv4 det + cyrillic/latin rec) скачивается в
-//!   `~/.local/share/mst/models/` с проверкой SHA-256.
+//! Архитектура 0.95 — «фоновый демон по умолчанию + независимые GUI-окна»:
+//! * **фоновый демон** (`--daemon`) поднимает `mst.sock`, значок в трее `ksni`
+//!   и держит в памяти модели RapidOCR, кэш и воркеры перевода — без окна
+//!   `eframe`, поэтому KWin (KDE Plasma 6 Wayland) не усыпляет фоновую работу;
+//! * **главное окно** (`--gui`) — отдельный лёгкий процесс: ручной переводчик,
+//!   настройки, история, распознанный текст; «Свернуть в трей» выгружает его
+//!   целиком, демон при этом продолжает работать;
+//! * **окно результата** (`--result-popup`) — самостоятельное компактное окно
+//!   «MST — перевод» поверх всех окон, открывается по системному шорткату;
+//! * обычный запуск `./MST_0.95` поднимает демон (если он ещё не запущен) и
+//!   открывает главное окно; при уже работающем демоне окно просто показывается
+//!   командой `show-main`.
 //!
-//! Настройки и история живут в `~/.config/mst/config.json`; IPC-сокет между
-//! экземплярами — `mst.sock` (команды `toggle`, `snip-translate`,
-//! `snip-image <путь>`, `quit`).
+//! Настройки и история живут в `~/.config/mst/config.json`, состояние демона
+//! для GUI-процессов — в `$XDG_RUNTIME_DIR/mst-state.json`, IPC-сокет —
+//! `mst.sock`. Модели RapidOCR скачиваются в `~/.local/share/mst/models/` с
+//! проверкой SHA-256.
 
 mod app;
 mod autostart;
 mod cli;
 mod config;
+mod daemon;
+mod daemon_state;
+mod gui;
 mod hotkeys;
 mod icon;
 mod ipc;
@@ -28,9 +37,13 @@ mod translate;
 mod translation_window;
 mod tray;
 
-use std::sync::Arc;
+use std::os::unix::process::CommandExt;
+use std::time::{Duration, Instant};
 
-use eframe::egui;
+use shared::Command;
+
+/// Сколько ждём, пока только что запущенный демон поднимет `mst.sock`.
+const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(8);
 
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -41,180 +54,126 @@ fn main() -> anyhow::Result<()> {
         .init();
 
     if cli::wants_autostart() {
-        match autostart::install() {
+        return match autostart::install() {
             Ok(path) => {
-                println!("autostart установлен: {}", path.display());
-                return Ok(());
+                println!("автозапуск установлен: {}", path.display());
+                Ok(())
             }
             Err(e) => {
-                eprintln!("не удалось установить autostart: {e:#}");
+                eprintln!("не удалось установить автозапуск: {e:#}");
                 std::process::exit(1);
             }
-        }
+        };
     }
-
-    let requested = cli::parse_command();
-
-    // `--snip-translate`: сначала снимок области через Spectacle/портал.
-    // Если экземпляр уже запущен, готовый файл передаётся ему по IPC
-    // (`snip-image <путь>`); иначе этот процесс становится главным окном и
-    // переводит снимок сам (версия 0.93.1).
-    let mut pending_snip: Option<image::RgbaImage> = None;
-    if matches!(requested, Some(shared::Command::SnipTranslate)) {
-        match snip::capture_file() {
-            Ok(path) => {
-                if ipc::is_alive() {
-                    let command = shared::Command::SnipImage(path.clone());
-                    if ipc::send_command(&command) {
-                        tracing::info!(
-                            path = %path.display(),
-                            "снимок области передан запущенному экземпляру"
-                        );
-                        std::process::exit(0);
-                    }
-                    tracing::warn!("IPC-сокет ответил, но снимок передать не удалось");
-                }
-                match snip::take_image(&path) {
-                    Ok(image) => pending_snip = Some(image),
-                    Err(e) => {
-                        tracing::warn!("снимок области не прочитан: {e:#}");
-                        return Ok(());
-                    }
-                }
+    if cli::wants_uninstall_autostart() {
+        return match autostart::uninstall() {
+            Ok(()) => {
+                println!("автозапуск удалён (mst.service / mst.desktop)");
+                Ok(())
             }
             Err(e) => {
-                // Выделение отменено (Esc) — тихо выходим без окна.
-                tracing::info!("снимок области не сделан: {e:#}");
-                return Ok(());
+                eprintln!("не удалось удалить автозапуск: {e:#}");
+                std::process::exit(1);
+            }
+        };
+    }
+
+    // Сервисные режимы одного бинарника: демон и самостоятельные окна.
+    if cli::wants_daemon() {
+        return daemon::run();
+    }
+    if cli::wants_result_popup() {
+        return translation_window::run_popup();
+    }
+    if cli::wants_main_window() {
+        return gui::run();
+    }
+
+    // Обычный запуск и команды запущенному демону.
+    match cli::parse_command() {
+        Some(Command::SnipTranslate) => snip_translate(),
+        Some(Command::Quit) => {
+            if ipc::is_alive() {
+                ipc::send_command(&Command::Quit);
+            }
+            Ok(())
+        }
+        // `./MST_0.95`, `--toggle`, `--show-main` — открыть главное окно.
+        _ => {
+            open_main_window();
+            Ok(())
+        }
+    }
+}
+
+/// Снимок области по системному шорткату: демон распознаёт и переводит его,
+/// а затем сам открывает окно результата «MST — перевод».
+fn snip_translate() -> anyhow::Result<()> {
+    // Демон поднимается заранее: пока пользователь выделяет область, модели
+    // RapidOCR уже загружаются в память.
+    ensure_daemon();
+    match snip::capture_file() {
+        Ok(path) => {
+            if ipc::send_command(&Command::SnipImage(path.clone())) {
+                tracing::info!(path = %path.display(), "снимок области передан демону");
+            } else {
+                tracing::warn!("демон MST не принял снимок области (mst.sock)");
+                let _ = std::fs::remove_file(&path);
             }
         }
-    } else if ipc::is_alive() {
-        // Один экземпляр: остальные команды просто передаются запущенной копии.
-        let cmd = requested.unwrap_or(shared::Command::ShowHide);
-        if ipc::send_command(&cmd) {
-            tracing::info!(
-                command = cmd.as_str(),
-                "команда передана запущенному экземпляру"
-            );
-        } else {
-            tracing::warn!(
-                command = cmd.as_str(),
-                "IPC-сокет ответил, но команду передать не удалось"
-            );
-        }
-        std::process::exit(0);
+        // Выделение отменено (Esc) — тихо выходим без окна.
+        Err(e) => tracing::info!("снимок области не сделан: {e:#}"),
     }
-
-    // Значок MST для панели задач / дока (Wayland и X11) и иконка самого файла
-    // бинарника. Best-effort: при отсутствии `gio` запуск продолжается.
-    icon::install_desktop_icon();
-    icon::install_file_icon();
-
-    // Установленный ранее системный шорткат KDE продолжает работать после
-    // обновления: путь `Exec=` в mst-snip.desktop обновляется на текущий
-    // бинарник (MST_0.91 → MST_0.93.1). Best-effort.
-    if let Some(exe) = hotkeys::current_exe_path() {
-        hotkeys::refresh_kde_shortcut_exe(&exe);
-    }
-
-    // Одноразовая миграция 0.81 → 0.82: уже скачанные модели OCR переносятся
-    // из ~/.local/share/screen-translator/models в ~/.local/share/mst/models.
-    ocr::models::migrate_legacy_models();
-
-    let store = Arc::new(config::Store::load());
-    let cfg = store.snapshot();
-    tracing::info!(config = %store.path().display(), "starting mst 0.93.1");
-
-    let shared = shared::Shared::new();
-    shared.lock().always_on_top = cfg.ui.always_on_top;
-
-    let secrets = Arc::new(secrets::Secrets::load());
-    if std::env::var("MST_SELFTEST").ok().as_deref() == Some("1") {
-        let _ = secrets.set("selftest", "value-42");
-        let got = secrets.get("selftest");
-        tracing::info!(got = ?got, "secret self-test");
-        let _ = secrets.delete("selftest");
-    }
-
-    // Перевод текста (снимок области / ручной ввод): LRU-кэш и отмена
-    // устаревших задач.
-    let (job_tx, job_rx) = std::sync::mpsc::channel::<translate::worker::Job>();
-    translate::worker::spawn(shared.clone(), store.clone(), secrets.clone(), job_rx);
-
-    // OCR-воркер получает только снимки области (Spectacle/портал).
-    let (snip_tx, snip_rx) = std::sync::mpsc::sync_channel::<std::sync::Arc<image::RgbaImage>>(2);
-    ocr::spawn(
-        shared.clone(),
-        store.clone(),
-        secrets.clone(),
-        snip_rx,
-        job_tx.clone(),
-    );
-
-    // Первый (или единственный) экземпляр: сразу отдаём снимок в OCR, чтобы
-    // перевод появился без дополнительных действий пользователя.
-    if let Some(image) = pending_snip {
-        let _ = snip_tx.send(Arc::new(image));
-    }
-
-    // IPC-сокет, трей и глобальные сочетания (XDG GlobalShortcuts Portal,
-    // нативно поддерживаемый KDE Plasma 6 Wayland).
-    ipc::serve(shared.clone());
-    tray::spawn(shared.clone());
-    hotkeys::spawn(shared.clone());
-
-    let window_level = if cfg.ui.always_on_top {
-        egui::WindowLevel::AlwaysOnTop
-    } else {
-        egui::WindowLevel::Normal
-    };
-
-    let window_icon = icon::shared();
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title("MST")
-        .with_app_id(icon::APP_ID)
-        .with_inner_size([app::WINDOW_SIZE.0, app::WINDOW_SIZE.1])
-        .with_min_inner_size([app::MIN_WINDOW_SIZE.0, app::MIN_WINDOW_SIZE.1])
-        .with_resizable(true)
-        .with_transparent(true)
-        .with_decorations(false)
-        .with_window_level(window_level)
-        .with_icon(window_icon.clone());
-    // Позиция окна сохраняется после перетаскивания (X11; на Wayland
-    // композитор игнорирует клиентское позиционирование).
-    if let Some((x, y)) = cfg.ui.window_pos {
-        viewport = viewport.with_position(egui::pos2(x, y));
-    }
-
-    let options = eframe::NativeOptions {
-        viewport,
-        renderer: eframe::Renderer::Glow,
-        ..Default::default()
-    };
-
-    eframe::run_native(
-        "MST",
-        options,
-        Box::new({
-            let shared = shared.clone();
-            let store = store.clone();
-            let job_tx = job_tx.clone();
-            let secrets = secrets.clone();
-            let snip_tx = snip_tx.clone();
-            move |cc| {
-                Ok(Box::new(app::TranslatorApp::new(
-                    cc,
-                    shared.clone(),
-                    store.clone(),
-                    job_tx.clone(),
-                    secrets.clone(),
-                    snip_tx.clone(),
-                )))
-            }
-        }),
-    )
-    .map_err(|e| anyhow::anyhow!("eframe failed: {e}"))?;
-
     Ok(())
 }
 
+/// Показать главное окно: демон запускает GUI-процесс либо просит уже
+/// открытое окно выйти на передний план (`show-main`).
+fn open_main_window() {
+    ensure_daemon();
+    if !ipc::send_command(&Command::ShowMain) {
+        tracing::warn!("не удалось отправить show-main: mst.sock не отвечает");
+    }
+}
+
+/// Поднять фоновый демон, если он ещё не запущен.
+///
+/// Демон стартует в собственной группе процессов (`process_group(0)`), поэтому
+/// закрытие терминала, из которого запущен MST, его не завершает.
+fn ensure_daemon() {
+    if ipc::is_alive() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        tracing::warn!("не удалось определить путь к бинарнику MST");
+        return;
+    };
+    let spawned = std::process::Command::new(exe)
+        .arg(cli::DAEMON_FLAG)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn();
+    match spawned {
+        Ok(child) => tracing::info!(pid = child.id(), "фоновый демон MST запускается"),
+        Err(e) => {
+            tracing::error!("не удалось запустить фоновый демон: {e}");
+            return;
+        }
+    }
+    let started = Instant::now();
+    while started.elapsed() < DAEMON_START_TIMEOUT {
+        if ipc::is_alive() {
+            tracing::info!(
+                ms = started.elapsed().as_millis() as u64,
+                "mst.sock готов — демон принимает команды"
+            );
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    tracing::warn!(
+        "демон MST не поднял mst.sock за {DAEMON_START_TIMEOUT:?}"
+    );
+}

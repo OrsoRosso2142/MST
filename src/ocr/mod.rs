@@ -617,10 +617,20 @@ fn run_worker(
             pending = Some(frame);
         }
 
-        if pending.is_some() && engine.is_none() && Instant::now() >= retry_at {
+        // Прогрев моделей (0.95): демон просит загрузить ONNX-сессии сразу при
+        // старте, чтобы первое нажатие системного шортката не ждало загрузки.
+        let warm = shared.take_ocr_warm();
+
+        if (pending.is_some() || warm) && engine.is_none() && Instant::now() >= retry_at {
+            if warm && pending.is_none() {
+                shared.set_ocr_status("загрузка моделей OCR (прогрев демона)…");
+            }
             engine = init_engine(&shared, &store, &secrets, &profile, &lang);
             if engine.is_some() {
                 backoff = OCR_RETRY_MIN;
+                if warm && pending.is_none() {
+                    shared.set_ocr_status("модели OCR загружены — готов к снимку области");
+                }
             } else {
                 retry_at = Instant::now() + backoff;
                 backoff = grow_backoff(backoff);
@@ -681,6 +691,8 @@ fn recognize_and_translate(
             if joined.trim().is_empty() {
                 shared.set_manual_status("текст не распознан");
                 shared.set_status("На снимке области не найден текст");
+                // Окно результата не появится — снимок считаем завершённым.
+                shared.lock().snip_active = false;
                 return;
             }
             {
@@ -704,6 +716,7 @@ fn recognize_and_translate(
             tracing::warn!("OCR снимка не удался: {e:#}");
             shared.set_ocr_status(format!("OCR ошибка: {e:#}"));
             shared.set_status("Распознавание не удалось");
+            shared.lock().snip_active = false;
         }
     }
 }

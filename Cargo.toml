@@ -1,9 +1,9 @@
 [package]
 name = "MST"
-version = "0.93.1"
+version = "0.95.0"
 edition = "2024"
 rust-version = "1.92"
-description = "MST — экранный переводчик (Spectacle snip + RapidOCR + ручной переводчик)"
+description = "MST — экранный переводчик: фоновый демон (RapidOCR + перевод) и независимые окна"
 
 [dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }

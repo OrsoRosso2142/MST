@@ -37,14 +37,29 @@ pub struct Shared {
 /// Команды трея, глобальных сочетаний и IPC-сокета.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Command {
-    /// Показать или скрыть главное окно.
+    /// Показать или скрыть главное окно (в архитектуре 0.95 демон трактует
+    /// команду как «открыть/показать главное окно»).
     ShowHide,
+    /// Открыть (или вывести на передний план) главное окно MST — `show-main`.
+    ShowMain,
     /// Снять область экрана (Spectacle / портал) и перевести её.
     SnipTranslate,
     /// Готовый файл снимка области от другого экземпляра MST
     /// (`--snip-translate` в отдельном процессе): запущенный экземпляр сам
     /// читает PNG, удаляет файл и переводит его.
     SnipImage(PathBuf),
+    /// Перевести текст из ручного переводчика (`translate-text "<json>"`).
+    TranslateText(String),
+    /// Проверить подключение выбранного движка перевода.
+    Check,
+    /// Проверить прокси.
+    CheckProxy,
+    /// Повторить инициализацию OCR (кнопка «Повторить»).
+    OcrRetry,
+    /// Открыть системный диалог настройки глобальных сочетаний XDG-портала.
+    ConfigureShortcuts,
+    /// Готовый перевод скопирован в буфер обмена GUI-процессом.
+    CopyDone,
     /// Выход.
     Quit,
 }
@@ -52,8 +67,10 @@ pub enum Command {
 impl Command {
     /// Разобрать строку из IPC-сокета / командной строки.
     ///
-    /// Формат: `snip-image /tmp/mst-snip.png` (путь через пробел) либо имя
-    /// команды без аргументов — `toggle`, `snip-translate`, `quit`.
+    /// Формат: `snip-image /tmp/mst-snip.png` (путь через пробел),
+    /// `translate-text "<json-строка>"` либо имя команды без аргументов —
+    /// `toggle`, `show-main`, `snip-translate`, `check`, `check-proxy`,
+    /// `ocr-retry`, `configure-shortcuts`, `copy-done`, `quit`.
     pub fn parse(s: &str) -> Option<Command> {
         let s = s.trim();
         if let Some(path) = s.strip_prefix("snip-image ") {
@@ -63,9 +80,24 @@ impl Command {
             }
             return Some(Command::SnipImage(PathBuf::from(path)));
         }
+        if let Some(payload) = s.strip_prefix("translate-text ") {
+            // Текст кодируется JSON-строкой: так по сокету безопасно
+            // передаются переносы строк, кавычки и юникод.
+            let text: String = serde_json::from_str(payload.trim()).ok()?;
+            if text.is_empty() {
+                return None;
+            }
+            return Some(Command::TranslateText(text));
+        }
         match s {
             "toggle" | "show-hide" => Some(Command::ShowHide),
+            "show-main" => Some(Command::ShowMain),
             "snip-translate" => Some(Command::SnipTranslate),
+            "check" => Some(Command::Check),
+            "check-proxy" => Some(Command::CheckProxy),
+            "ocr-retry" => Some(Command::OcrRetry),
+            "configure-shortcuts" => Some(Command::ConfigureShortcuts),
+            "copy-done" => Some(Command::CopyDone),
             "quit" => Some(Command::Quit),
             _ => None,
         }
@@ -75,18 +107,30 @@ impl Command {
     pub fn as_str(&self) -> &'static str {
         match self {
             Command::ShowHide => "toggle",
+            Command::ShowMain => "show-main",
             Command::SnipTranslate => "snip-translate",
             Command::SnipImage(_) => "snip-image",
+            Command::TranslateText(_) => "translate-text",
+            Command::Check => "check",
+            Command::CheckProxy => "check-proxy",
+            Command::OcrRetry => "ocr-retry",
+            Command::ConfigureShortcuts => "configure-shortcuts",
+            Command::CopyDone => "copy-done",
             Command::Quit => "quit",
         }
     }
 
-    /// Строка для отправки по IPC-сокету (с путём для `SnipImage`).
+    /// Строка для отправки по IPC-сокету (с путём для `SnipImage` и
+    /// JSON-строкой для `TranslateText`).
     pub fn to_wire(&self) -> String {
         match self {
             // Путь отделяется пробелом; кавычки вокруг пути не нужны, так как
             // он занимает всю остальную строку.
             Command::SnipImage(path) => format!("snip-image {}", path.display()),
+            Command::TranslateText(text) => match serde_json::to_string(text) {
+                Ok(json) => format!("translate-text {json}"),
+                Err(_) => Command::ShowHide.to_wire(),
+            },
             other => other.as_str().to_string(),
         }
     }
@@ -108,7 +152,7 @@ pub struct Paragraph {
 }
 
 /// One completed translation (newest entries are at the front of the list).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HistoryEntry {
     pub source: String,
     pub translation: String,
@@ -158,6 +202,19 @@ pub struct State {
     /// Готовый перевод появился — если главное окно скрыто в трее, UI
     /// показывает компактное окно «MST — перевод».
     pub result_ready: bool,
+    /// Одноразовый запрос вывести главное окно на передний план (демон →
+    /// GUI-процесс главного окна, версия 0.95).
+    pub main_focus: bool,
+    /// Разовый прогрев OCR: демон просит воркер загрузить модели в память
+    /// сразу при старте, не дожидаясь первого снимка области (0.95).
+    pub ocr_warm: bool,
+    /// Готовый перевод области нужно скопировать в буфер обмена (делает
+    /// GUI-процесс окна результата, у которого есть соединение с Wayland).
+    pub copy_pending: bool,
+    /// Счётчик запросов фокуса окна результата (демон → GUI-процессы, 0.95).
+    pub result_focus_seq: u64,
+    /// Счётчик запросов фокуса главного окна (демон → GUI-процесс, 0.95).
+    pub main_focus_seq: u64,
     /// Идёт снимок области / распознавание / перевод (кнопка и статус).
     pub snip_active: bool,
     /// Исходный текст для перевода (OCR снимка или ввод пользователя).
@@ -204,6 +261,11 @@ impl Default for State {
             configure_shortcuts: false,
             translation_focus: false,
             result_ready: false,
+            main_focus: false,
+            ocr_warm: false,
+            copy_pending: false,
+            result_focus_seq: 0,
+            main_focus_seq: 0,
             snip_active: false,
             manual_source: String::new(),
             manual_result: None,
@@ -376,6 +438,39 @@ impl Shared {
         std::mem::take(&mut self.lock().result_ready)
     }
 
+    /// Попросить главное окно выйти на передний план (демон → GUI, 0.95).
+    pub fn request_main_focus(&self) {
+        self.lock().main_focus = true;
+        self.wake_ui();
+    }
+
+    /// Забрать запрос фокуса главного окна (одноразовый).
+    pub fn take_main_focus(&self) -> bool {
+        std::mem::take(&mut self.lock().main_focus)
+    }
+
+    /// Попросить OCR-воркер загрузить модели в память сразу (0.95).
+    pub fn request_ocr_warm(&self) {
+        self.lock().ocr_warm = true;
+    }
+
+    /// Забрать запрос прогрева OCR (одноразовый флаг).
+    pub fn take_ocr_warm(&self) -> bool {
+        std::mem::take(&mut self.lock().ocr_warm)
+    }
+
+    /// Отметить запрос фокуса окна результата для GUI-процессов (0.95).
+    pub fn bump_result_focus(&self) {
+        let mut s = self.lock();
+        s.result_focus_seq = s.result_focus_seq.wrapping_add(1);
+    }
+
+    /// Отметить запрос фокуса главного окна для GUI-процесса (0.95).
+    pub fn bump_main_focus(&self) {
+        let mut s = self.lock();
+        s.main_focus_seq = s.main_focus_seq.wrapping_add(1);
+    }
+
     /// Попросить вывести окно результата на передний план.
     pub fn request_translation_focus(&self) {
         self.lock().translation_focus = true;
@@ -443,7 +538,17 @@ mod tests {
     /// Команды трея/CLI/IPC: имена и путь снимка (версия 0.91).
     #[test]
     fn commands_roundtrip_over_the_wire() {
-        for cmd in [Command::ShowHide, Command::SnipTranslate, Command::Quit] {
+        for cmd in [
+            Command::ShowHide,
+            Command::ShowMain,
+            Command::SnipTranslate,
+            Command::Check,
+            Command::CheckProxy,
+            Command::OcrRetry,
+            Command::ConfigureShortcuts,
+            Command::CopyDone,
+            Command::Quit,
+        ] {
             assert_eq!(Command::parse(&cmd.to_wire()), Some(cmd.clone()));
             assert_eq!(Command::parse(cmd.as_str()), Some(cmd.clone()));
         }
@@ -454,6 +559,27 @@ mod tests {
         assert_eq!(Command::parse("snip-image   "), None);
         assert_eq!(Command::parse("nonsense"), None);
         assert_eq!(Command::parse(""), None);
+    }
+
+    /// Ручной перевод из GUI-процесса передаётся демону JSON-строкой:
+    /// переносы строк и кавычки не ломают протокол (версия 0.95).
+    #[test]
+    fn translate_text_roundtrips_through_json() {
+        let text = "Привет, \"мир\"!\nВторая строка".to_string();
+        let cmd = Command::TranslateText(text.clone());
+        assert_eq!(cmd.as_str(), "translate-text");
+        let wire = cmd.to_wire();
+        assert!(wire.starts_with("translate-text \""), "wire: {wire}");
+        assert_eq!(Command::parse(&wire), Some(Command::TranslateText(text)));
+        assert_eq!(Command::parse("translate-text \"\""), None);
+        assert_eq!(Command::parse("translate-text not-json"), None);
+    }
+
+    /// Демон по умолчанию: `show-main` открывает главное окно (версия 0.95).
+    #[test]
+    fn show_main_command_is_recognised() {
+        assert_eq!(Command::parse("show-main\n"), Some(Command::ShowMain));
+        assert_eq!(Command::ShowMain.to_wire(), "show-main");
     }
 
     /// Разовый перевод области: одиночная команда `snip-translate`.

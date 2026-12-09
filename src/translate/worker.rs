@@ -36,6 +36,40 @@ pub enum Job {
 /// Sender used by the OCR worker and the UI.
 pub type JobSender = std::sync::mpsc::Sender<Job>;
 
+/// Канал перевода GUI-процесса → фоновый демон (версия 0.95).
+///
+/// Главное окно и окно результата — отдельные процессы без собственных
+/// воркеров: задача перевода передаётся демону по `mst.sock`
+/// (`translate-text "…"`, `check`, `check-proxy`), а результат возвращается
+/// через снимок состояния демона (`mst-state.json`).
+pub fn spawn_client_bridge(shared: Shared) -> JobSender {
+    let (tx, rx) = std::sync::mpsc::channel::<Job>();
+    let builder = std::thread::Builder::new()
+        .name("translate-bridge".to_owned())
+        .spawn(move || {
+            while let Ok(job) = rx.recv() {
+                let command = match job {
+                    Job::TranslateText(text) => crate::shared::Command::TranslateText(text),
+                    Job::Check => crate::shared::Command::Check,
+                    Job::CheckProxy => crate::shared::Command::CheckProxy,
+                };
+                if !crate::ipc::send_command(&command) {
+                    tracing::warn!(
+                        command = command.as_str(),
+                        "демон MST не отвечает по mst.sock"
+                    );
+                    shared.set_manual_error(
+                        "фоновый демон MST не запущен — перевод недоступен (mst.sock)",
+                    );
+                }
+            }
+        });
+    if let Err(e) = builder {
+        tracing::error!("не удалось запустить канал перевода GUI → демон: {e}");
+    }
+    tx
+}
+
 /// API keys resolved once per session (keyring value, else config fallback).
 struct ApiKeys {
     google_cloud: String,

@@ -135,7 +135,8 @@ impl TranslatorApp {
             )
             .clicked()
             {
-                self.shared.request_ocr_retry();
+                // Инициализацию OCR повторяет фоновый демон (0.95).
+                let _ = crate::ipc::send_command(&Command::OcrRetry);
             }
         });
     }
@@ -357,7 +358,7 @@ impl TranslatorApp {
             )
             .clicked()
             {
-                self.shared.request_configure_shortcuts();
+                let _ = crate::ipc::send_command(&Command::ConfigureShortcuts);
                 self.shared
                     .set_status("Открытие диалога настройки сочетаний XDG Global Shortcuts…");
             }
@@ -551,13 +552,14 @@ impl TranslatorApp {
 }
 
 impl TranslatorApp {
-    /// Вкладка «Система»: автозапуск, окно результата, пути, выход.
+    /// Вкладка «Система»: автозапуск демона (systemd --user), окно результата,
+    /// пути, выход.
     fn settings_system(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, cfg: &Config) {
         theme::group_box(ui, "Автозапуск и трей", |ui| {
             let mut installed = crate::autostart::is_installed();
             if theme::tooltip(
                 theme::checkbox(ui, &mut installed, "Запускать вместе с системой"),
-                "Добавить MST в автозапуск пользовательской сессии",
+                "Включить фоновый демон MST (systemd --user: ~/.config/systemd/user/mst.service)",
             )
             .changed()
             {
@@ -572,8 +574,17 @@ impl TranslatorApp {
                 }
             }
             ui.label(format!(
-                "Файл автозапуска: {}",
+                "Служба systemd --user: {}",
+                crate::autostart::service_path().display()
+            ));
+            ui.label(format!(
+                "Резервный автозапуск: {}",
                 crate::autostart::desktop_path().display()
+            ));
+            ui.label(format!(
+                "Фоновый демон: mst.sock {} · состояние {}",
+                crate::ipc::socket_path().display(),
+                crate::daemon_state::state_path().display()
             ));
             let mut on_top = cfg.ui.always_on_top;
             if theme::checkbox(ui, &mut on_top, "Держать окно поверх остальных").changed() {
@@ -583,7 +594,7 @@ impl TranslatorApp {
             let mut result_window = cfg.ui.translation_window;
             if theme::tooltip(
                 theme::checkbox(ui, &mut result_window, "Окно результата «MST — перевод»"),
-                "Показывать компактное окно с переводом, когда главное окно скрыто в трее",
+                "Открывать отдельное окно с переводом области поверх всех окон",
             )
             .changed()
             {

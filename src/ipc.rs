@@ -68,7 +68,11 @@ pub fn send_command(cmd: &Command) -> bool {
 }
 
 /// Bind the socket and dispatch incoming commands into the shared queue.
-pub fn serve(shared: Shared) {
+///
+/// Возвращает `false`, если сокет уже занят другим экземпляром (или создать его
+/// не удалось): демон в этом случае завершается, чтобы не плодить дубликаты
+/// (версия 0.95).
+pub fn try_serve(shared: Shared) -> bool {
     let path = socket_path();
     // Удаляем файл сокета только если он мёртвый: живой принадлежит
     // работающему экземпляру.
@@ -77,7 +81,7 @@ pub fn serve(shared: Shared) {
         Ok(listener) => listener,
         Err(e) => {
             tracing::warn!("IPC: не удалось создать сокет {path:?}: {e}");
-            return;
+            return false;
         }
     };
     tracing::info!(socket = %path.display(), "IPC socket ready");
@@ -94,9 +98,8 @@ pub fn serve(shared: Shared) {
                     Ok(_) => {
                         for line in buf.lines() {
                             if let Some(cmd) = Command::parse(line) {
-                                // `ui_ready` показывает, зарегистрирован ли уже
-                                // `egui::Context`: команда будит UI сразу, а до
-                                // первого кадра ждёт его (версия 0.86).
+                                // `ui_ready` показывает, известен ли уже
+                                // `egui::Context` (версия 0.86).
                                 tracing::info!(
                                     command = %cmd.as_str(),
                                     ui_ready = shared.has_egui_ctx(),
@@ -114,7 +117,9 @@ pub fn serve(shared: Shared) {
             }
         })
         .ok();
+    true
 }
+
 
 #[cfg(test)]
 mod tests {

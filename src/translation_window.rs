@@ -1,10 +1,15 @@
-//! Отдельное окно готового перевода в стиле Windows 2000.
+//! Самостоятельное окно результата перевода «MST — перевод» (версия 0.95).
 //!
-//! Окно создаётся как `deferred viewport` egui: у него собственный цикл
-//! перерисовки, поэтому перевод обновляется в реальном времени, даже когда
-//! главное окно свёрнуто в трей. Видимость, геометрия и прозрачность
-//! сохраняются в `~/.config/mst/config.json`
-//! (`ui.translation_window*`).
+//! Окно живёт **отдельным процессом** (`--result-popup`), который демон
+//! запускает сразу после готового перевода области. У процесса собственный
+//! цикл перерисовки и соединение с Wayland: поэтому окно выходит поверх всех
+//! окон (в том числе игр), а демон без GUI-поверхности может попросить его
+//! скопировать перевод в буфер обмена.
+//!
+//! Текст перевода, исходный OCR-текст, прозрачность и настройки приходят из
+//! состояния демона (`$XDG_RUNTIME_DIR/mst-state.json`, см.
+//! [`crate::daemon_state`]) и `~/.config/mst/config.json`
+//! (`ui.translation_window*`). Закрытие окна завершает только этот процесс.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,11 +17,12 @@ use std::time::Duration;
 use eframe::egui::{self, Rect, vec2};
 
 use crate::config::{Config, Store};
-use crate::shared::Shared;
+use crate::daemon_state::{self, ClientRole};
+use crate::shared::{Command, Shared};
 use crate::theme;
 
-/// Стабильный идентификатор вьюпорта окна перевода.
-const VIEWPORT_SALT: &str = "mst-translation-window";
+/// Флаг CLI: открыть только компактное окно результата перевода.
+pub const POPUP_FLAG: &str = crate::cli::RESULT_POPUP_FLAG;
 /// Размер окна по умолчанию (точки).
 pub const DEFAULT_SIZE: (f32, f32) = (380.0, 240.0);
 /// Минимальный размер окна (точки).
@@ -40,11 +46,6 @@ pub fn clamp_opacity(value: f32) -> f32 {
     value.clamp(OPACITY_RANGE.0, OPACITY_RANGE.1)
 }
 
-/// id вьюпорта окна перевода.
-pub fn viewport_id() -> egui::ViewportId {
-    egui::ViewportId::from_hash_of(VIEWPORT_SALT)
-}
-
 /// Прямоугольники кнопок «Свернуть» (`_`), «На весь экран» (`□`) и «Закрыть»
 /// (`×`) в синем заголовке. Геометрия общая с главным окном
 /// ([`theme::window_title_buttons`], версия 0.64).
@@ -52,17 +53,20 @@ pub fn title_buttons(area: Rect) -> (Rect, Rect, Rect) {
     theme::window_title_buttons(area)
 }
 
-/// Показать окно перевода, если оно включено в настройках.
-///
-/// Вызывается каждый кадр. Пока флаг `ui.translation_window` включён, вьюпорт
-/// существует; после выключения egui закрывает его сам.
-pub fn show(ctx: &egui::Context, shared: Shared, store: Arc<Store>) {
+/// Открыть самостоятельное окно результата перевода (`--result-popup`).
+pub fn run_popup() -> anyhow::Result<()> {
+    let store = Arc::new(Store::load());
     let cfg = store.snapshot();
-    if !cfg.ui.translation_window {
-        return;
-    }
+    let shared = Shared::new();
+    // Перевод, OCR-текст и просьба о копировании — из состояния демона.
+    daemon_state::spawn_client(shared.clone(), ClientRole::ResultPopup);
+    tracing::info!(
+        version = crate::app::VERSION_LABEL,
+        "окно результата «MST — перевод» открыто"
+    );
+
     let (width, height) = cfg.ui.translation_window_size.unwrap_or(DEFAULT_SIZE);
-    let mut builder = egui::ViewportBuilder::default()
+    let mut viewport = egui::ViewportBuilder::default()
         .with_title(TITLE)
         .with_app_id(crate::icon::APP_ID)
         .with_decorations(false)
@@ -77,13 +81,60 @@ pub fn show(ctx: &egui::Context, shared: Shared, store: Arc<Store>) {
         })
         .with_icon(crate::icon::shared());
     if let Some((x, y)) = cfg.ui.translation_window_pos {
-        builder = builder.with_position(egui::pos2(x, y));
+        viewport = viewport.with_position(egui::pos2(x, y));
     }
-    // Прозрачность применяется к фону окна (альфа заливки) в кадре отрисовки.
-    ctx.show_viewport_deferred(viewport_id(), builder, move |ui, _class| {
-        draw(ui, &shared, &store);
-    });
+
+    let options = eframe::NativeOptions {
+        viewport,
+        renderer: eframe::Renderer::Glow,
+        ..Default::default()
+    };
+    let app = ResultWindowApp {
+        shared: shared.clone(),
+        store: store.clone(),
+    };
+    eframe::run_native(
+        TITLE,
+        options,
+        Box::new(move |cc| {
+            theme::install_fonts(&cc.egui_ctx);
+            theme::apply(&cc.egui_ctx, theme::UI_FONT_SIZE);
+            Ok(Box::new(app))
+        }),
+    )
+    .map_err(|e| anyhow::anyhow!("eframe failed: {e}"))?;
+    Ok(())
 }
+
+/// Процесс окна результата: рисует окно и копирует перевод по просьбе демона.
+struct ResultWindowApp {
+    shared: Shared,
+    store: Arc<Store>,
+}
+
+impl eframe::App for ResultWindowApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.shared.set_egui_ctx(ctx.clone());
+        // Демон просит скопировать свежий перевод области (у демона нет
+        // соединения Wayland, чтобы владеть буфером обмена).
+        let (pending, text) = {
+            let s = self.shared.lock();
+            (s.copy_pending, s.translation.clone().unwrap_or_default())
+        };
+        if pending
+            && self.store.snapshot().ui.auto_copy_result
+            && !text.trim().is_empty()
+        {
+            ctx.copy_text(text);
+            let _ = crate::ipc::send_command(&Command::CopyDone);
+            self.shared.lock().copy_pending = false;
+            tracing::info!("перевод области скопирован в буфер обмена");
+        }
+        draw(ui, &self.shared, &self.store);
+    }
+}
+
 
 /// Содержимое окна перевода.
 fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>) {
@@ -316,13 +367,10 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>) {
     if maximize.clicked() {
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
     }
-    // Крестик скрывает только окно перевода — программа продолжает работу.
+    // Крестик `×` закрывает окно результата: процесс завершается, демон в
+    // трее остаётся и снова откроет окно по следующему шорткату (0.95).
     if close.clicked() || close_requested {
-        if close_requested {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        }
-        persist_geometry(&ctx, store, &cfg);
-        hide(&ctx, store);
+        hide(&ctx, store, &cfg);
     }
 
     // Собственный цикл перерисовки: текст обновляется и тогда, когда главное
@@ -331,12 +379,11 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>) {
 }
 
 /// Скрыть окно перевода (не завершая программу).
-fn hide(ctx: &egui::Context, store: &Arc<Store>) {
-    if let Err(e) = store.update(|c| c.ui.translation_window = false) {
-        tracing::warn!("не удалось скрыть окно перевода: {e:#}");
-    }
-    // Прячем окно сразу; следующий проход родителя окно уже не создаёт.
-    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+fn hide(ctx: &egui::Context, store: &Arc<Store>, cfg: &Config) {
+    // Самостоятельное окно результата просто закрывается: демон остаётся в
+    // трее, а следующее нажатие системного шортката снова его откроет (0.95).
+    persist_geometry(ctx, store, cfg);
+    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
 }
 
 /// Изменить прозрачность окна перевода на `delta` (с шагом 5 %).
@@ -392,9 +439,11 @@ mod tests {
         assert_eq!(clamp_opacity(2.0), 1.0);
     }
 
+    /// Флаг CLI окна результата — `--result-popup` (версия 0.95).
     #[test]
-    fn viewport_id_is_stable() {
-        assert_eq!(viewport_id(), viewport_id());
+    fn popup_flag_is_result_popup() {
+        assert_eq!(POPUP_FLAG, "--result-popup");
+        assert_eq!(TITLE, "MST — перевод");
     }
 
     #[test]

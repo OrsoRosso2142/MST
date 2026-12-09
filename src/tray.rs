@@ -35,10 +35,10 @@ impl Tray for TrayHandler {
         vec![crate::icon::tray_icon()]
     }
 
-    /// Левый клик по значку: показать/скрыть главное окно.
+    /// Левый клик по значку: открыть/показать главное окно (0.95).
     fn activate(&mut self, _x: i32, _y: i32) {
-        tracing::info!("трей: клик по значку — показать/скрыть окно MST");
-        self.shared.push_command(Command::ShowHide);
+        tracing::info!("трей: клик по значку — открыть окно MST");
+        self.shared.push_command(Command::ShowMain);
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
@@ -54,7 +54,7 @@ impl Tray for TrayHandler {
         };
         vec![
             item("Перевести область экрана…", Command::SnipTranslate),
-            item("Показать/Скрыть окно", Command::ShowHide),
+            item("Открыть MST", Command::ShowMain),
             MenuItem::Separator,
             item("Выход", Command::Quit),
         ]
