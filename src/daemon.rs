@@ -198,7 +198,7 @@ impl Daemon {
             }
             Command::ConfigureShortcuts => self.shared.request_configure_shortcuts(),
             Command::CopyDone => self.shared.lock().copy_pending = false,
-            // Окно результата и режим «Двигать HUD» (версия 0.95.3).
+            // Окно результата и режим «Двигать HUD».
             Command::ToggleResultWindow => self.toggle_result_window(),
             Command::HudMove => self.toggle_hud_move(),
             Command::Quit => self.quit_all(),
@@ -266,7 +266,11 @@ impl Daemon {
         });
         match result {
             Ok(()) => {
-                tracing::info!(passthrough = next, "режим «Двигать HUD» переключён");
+                tracing::info!(
+                    passthrough = next,
+                    reason = "ipc",
+                    "режим «Двигать HUD» переключён командой"
+                );
                 self.shared.set_status(if next {
                     "Окно перевода закреплено (сквозной клик включён)"
                 } else {
@@ -342,7 +346,7 @@ impl Daemon {
             }
         }
         // Настройка `ui.translation_window` = «открывать окно при новом
-        // переводе» (0.95.3). Если она выключена, окно само не появляется —
+        // переводе». Если она выключена, окно само не появляется —
         // его можно показать кнопкой «Окно перевода» или `--result-popup`.
         if cfg.ui.translation_window {
             self.show_result_popup();

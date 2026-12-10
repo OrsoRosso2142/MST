@@ -61,10 +61,10 @@ pub enum Command {
     /// Готовый перевод скопирован в буфер обмена GUI-процессом.
     CopyDone,
     /// Показать / скрыть окно результата перевода без передачи текста
-    /// (`--toggle-result-window`, версия 0.95.3).
+    /// (`--toggle-result-window`, версия 0.95.4).
     ToggleResultWindow,
     /// Переключить режим «Двигать HUD» (сквозной клик) окна перевода
-    /// (`--hud-move`, версия 0.95.3).
+    /// (`--hud-move`, версия 0.95.4).
     HudMove,
     /// Выход.
     Quit,
@@ -225,14 +225,14 @@ pub struct State {
     pub result_focus_seq: u64,
     /// Счётчик запросов фокуса главного окна (демон → GUI-процесс, 0.95).
     pub main_focus_seq: u64,
-    /// Окно результата перевода реально открыто сейчас (демон → GUI, 0.95.3).
+    /// Окно результата перевода реально открыто сейчас (демон → GUI, 0.95.4).
     ///
     /// Отдельно от настройки `cfg.ui.translation_window` («открывать ли окно
     /// автоматически при новом переводе»): кнопка «Окно перевода» в тулбаре
     /// показывает фактическое состояние окна.
     pub result_window_visible: bool,
     /// Счётчик запросов немедленной перерисовки окна результата
-    /// (`--hud-move`, `--toggle-result-window`, версия 0.95.3).
+    /// (`--hud-move`, `--toggle-result-window`, версия 0.95.4).
     pub hud_seq: u64,
     /// Идёт снимок области / распознавание / перевод (кнопка и статус).
     pub snip_active: bool,
@@ -492,7 +492,7 @@ impl Shared {
         s.main_focus_seq = s.main_focus_seq.wrapping_add(1);
     }
 
-    /// Попросить окно результата немедленно перерисоваться (0.95.3).
+    /// Попросить окно результата немедленно перерисоваться.
     ///
     /// Команды `--hud-move` и `--toggle-result-window` приходят в демон из
     /// другого процесса; окно узнаёт о них через снимок состояния
@@ -616,7 +616,7 @@ mod tests {
         assert_eq!(Command::ShowMain.to_wire(), "show-main");
     }
 
-    /// Команды 0.95.3: `--toggle-result-window` и `--hud-move` ходят по тому же
+    /// Команды окна результата и HUD (`--toggle-result-window`, `--hud-move`) ходят по тому же
     /// сокету `mst.sock`, что и остальные команды.
     #[test]
     fn result_window_and_hud_move_commands_are_recognised() {
@@ -633,7 +633,7 @@ mod tests {
 
     /// Видимость окна результата (`shared`) отдельна от настройки
     /// `cfg.ui.translation_window`: окно может быть открыто, когда автопоказ
-    /// выключен, и наоборот (версия 0.95.3).
+    /// выключен, и наоборот.
     #[test]
     fn result_window_visibility_is_separate_from_the_auto_open_setting() {
         let shared = Shared::new();
@@ -644,7 +644,7 @@ mod tests {
         shared.lock().result_window_visible = true;
         assert!(shared.lock().result_window_visible);
         assert_eq!(shared.lock().hud_seq, 0);
-        // Счётчик перерисовки HUD монотонно растёт по командам 0.95.3.
+        // Счётчик перерисовки HUD монотонно растёт по этим командам.
         shared.bump_hud_seq();
         assert_eq!(shared.lock().hud_seq, 1);
         shared.bump_hud_seq();

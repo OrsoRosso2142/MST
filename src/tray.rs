@@ -81,21 +81,25 @@ impl Tray for TrayHandler {
             item("Открыть MST", Command::ShowMain),
             MenuItem::Separator,
         ];
-        // Режим «Двигать HUD» (версия 0.95.3): та же команда `--hud-move`, что
+        // Режим «Двигать HUD»: та же команда `--hud-move`, что
         // и из системного сочетания KDE. Подпись показывает, что произойдёт.
-        let passthrough_on = self
-            .store
-            .snapshot()
-            .ui
-            .result_window_passthrough;
-        items.push(item(
-            if passthrough_on {
-                "Двигать HUD"
-            } else {
-                "Закрепить HUD"
-            },
-            Command::HudMove,
-        ));
+        let passthrough_on = self.store.snapshot().ui.result_window_passthrough;
+        items.push(
+            StandardItem {
+                label: if passthrough_on {
+                    "Двигать HUD".to_string()
+                } else {
+                    "Закрепить HUD".to_string()
+                },
+                activate: Box::new(|this: &mut TrayHandler| {
+                    // Причина смены режима для лога (0.95.4).
+                    tracing::info!(reason = "tray", "пункт трея «Двигать HUD / Закрепить HUD»");
+                    this.shared.push_command(Command::HudMove);
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
         // Сквозной клик тоже переключается из трея.
         items.push(passthrough_item);
         items.push(MenuItem::Separator);

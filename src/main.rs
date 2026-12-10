@@ -92,7 +92,7 @@ fn main() -> anyhow::Result<()> {
     // Обычный запуск и команды запущенному демону.
     match cli::parse_command() {
         Some(Command::SnipTranslate) => snip_translate(),
-        // `--toggle-result-window` и `--hud-move` (0.95.3) — команды демону:
+        // `--toggle-result-window` и `--hud-move` — команды демону:
         // окна процесса не открывают, работают без фокуса на окне MST.
         Some(cmd @ (Command::ToggleResultWindow | Command::HudMove)) => {
             send_daemon_command(cmd);
@@ -104,7 +104,7 @@ fn main() -> anyhow::Result<()> {
             }
             Ok(())
         }
-        // `./MST_0.95.3`, `--toggle`, `--show-main` — открыть главное окно.
+        // `./MST_0.95.4`, `--toggle`, `--show-main` — открыть главное окно.
         _ => {
             open_main_window();
             Ok(())

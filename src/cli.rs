@@ -30,9 +30,9 @@ where
             // Разовый перевод области экрана через Spectacle (или портал):
             // этот флаг удобно повесить на системную горячую клавишу.
             "--snip-translate" | "--translate-region" => return Some(Command::SnipTranslate),
-            // Окно результата: показать/скрыть без передачи текста (0.95.3).
+            // Окно результата: показать/скрыть без передачи текста.
             "--toggle-result-window" => return Some(Command::ToggleResultWindow),
-            // Режим «Двигать HUD»: сквозной клик вкл/выкл (0.95.3). Удобно
+            // Режим «Двигать HUD»: сквозной клик вкл/выкл. Удобно
             // повесить на системное сочетание KDE.
             "--hud-move" => return Some(Command::HudMove),
             "--quit" => return Some(Command::Quit),
@@ -132,7 +132,7 @@ mod tests {
         assert_eq!(parse_command_from([MAIN_WINDOW_FLAG]), None);
     }
 
-    /// Флаги 0.95.3 — это команды демону (окно результата и «Двигать HUD»),
+    /// Флаги — это команды демону (окно результата и «Двигать HUD»),
     /// а не сервисные режимы запуска процесса.
     #[test]
     fn result_window_flags_are_ipc_commands() {
@@ -145,7 +145,7 @@ mod tests {
             Some(Command::HudMove)
         );
         assert_eq!(
-            parse_command_from(["/home/mine/coding/MST/MST_0.95.3", "--hud-move"]),
+            parse_command_from(["/home/mine/coding/MST/MST_0.95.4", "--hud-move"]),
             Some(Command::HudMove)
         );
         // Ни один из них не запускает отдельный режим процесса.

@@ -264,7 +264,7 @@ impl TranslatorApp {
                     ui.spinner();
                 }
                 self.draw_engine_picker(ui, cfg);
-                // Кнопки окна результата перевода (0.95.3).
+                // Кнопки окна результата перевода.
                 self.draw_result_window_buttons(ui, cfg);
             });
             // Статус идёт отдельной строкой, чтобы селектор провайдера не
@@ -286,7 +286,7 @@ impl TranslatorApp {
         });
     }
 
-    /// Кнопки окна результата перевода в верхней панели (версия 0.95.3).
+    /// Кнопки окна результата перевода в верхней панели.
     ///
     /// * **«Окно перевода»** — переключатель видимости: нажатый вид означает,
     ///   что окно «MST — перевод» реально открыто (`shared.result_window_visible`
@@ -326,9 +326,12 @@ impl TranslatorApp {
                 "Отключить сквозной клик, чтобы перетащить игровое окно за верхний козырёк",
             )
             .clicked()
-            && !crate::ipc::send_command(&Command::HudMove)
         {
-            tracing::warn!("hud-move не доставлен: mst.sock не отвечает");
+            // Причина смены режима для лога (0.95.4): `RUST_LOG=info`.
+            tracing::info!(reason = "toolbar", "кнопка «Сквозной клик» в тулбаре");
+            if !crate::ipc::send_command(&Command::HudMove) {
+                tracing::warn!("hud-move не доставлен: mst.sock не отвечает");
+            }
         }
     }
 
