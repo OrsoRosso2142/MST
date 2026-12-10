@@ -243,7 +243,7 @@ impl Daemon {
             self.shared.set_status("Окно перевода скрыто");
             tracing::info!("окно результата закрыто по команде --toggle-result-window");
         } else {
-            self.show_result_popup();
+            self.show_result_popup(false);
             self.shared.lock().result_window_visible = true;
             self.shared.set_status("Окно перевода показано");
             tracing::info!("окно результата открыто по команде --toggle-result-window");
@@ -287,7 +287,7 @@ impl Daemon {
                         Children::running(&mut children.popup)
                     };
                     if !running {
-                        self.show_result_popup();
+                        self.show_result_popup(false);
                     }
                 }
             }
@@ -350,7 +350,9 @@ impl Daemon {
         // переводе». Если она выключена, окно само не появляется —
         // его можно показать кнопкой «Окно перевода» или `--result-popup`.
         if cfg.ui.translation_window {
-            self.show_result_popup();
+            // Новый перевод области: окно пересоздаётся и гарантированно
+            // выходит поверх игры на Wayland/KWin (0.97.3).
+            self.show_result_popup(true);
             self.shared.lock().result_window_visible = true;
         }
         self.shared.bump_hud_seq();
@@ -378,16 +380,48 @@ impl Daemon {
     }
 
     /// Открыть (или обновить) самостоятельное окно результата перевода.
-    fn show_result_popup(&self) {
+    ///
+    /// `from_snip` — перевод пришёл из нового снимка области. В этом случае
+    /// (0.97.3) уже открытое окно **пересоздаётся**: на Wayland (KWin, Plasma 6)
+    /// у давно открытого фонового окна нет токена активации от композитора,
+    /// поэтому `ViewportCommand::Focus` игнорируется и перевод остаётся скрытым
+    /// под игрой. Свежесозданное окно KWin выводит поверх активного окна игры,
+    /// поэтому новый перевод сразу появляется на переднем плане.
+    ///
+    /// Показ последнего перевода без нового снимка (`--toggle-result-window`,
+    /// вход в режим перемещения HUD) окно не пересоздаёт: достаточно попросить
+    /// его выйти вперёд.
+    fn show_result_popup(&self, from_snip: bool) {
+        let passthrough = self.store.snapshot().ui.result_window_passthrough;
         let mut children = self
             .children
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if Children::running(&mut children.popup) {
-            drop(children);
-            // Окно уже открыто: оно само перечитает перевод и выйдет вперёд.
-            self.shared.bump_result_focus();
-            return;
+        let running = Children::running(&mut children.popup);
+        if running {
+            if should_recreate_result_popup(running, from_snip, passthrough) {
+                // Свежий перевод должен попасть в `mst-state.json` до старта
+                // нового процесса: иначе новое окно на первом кадре показало бы
+                // прошлый перевод.
+                crate::daemon_state::write_now(&self.shared);
+                if let Some(mut child) = children.popup.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                tracing::info!(
+                    from_snip,
+                    "окно результата перезапущено: перевод выводится поверх игры"
+                );
+            } else {
+                drop(children);
+                // Окно уже открыто: оно само перечитает перевод и выйдет вперёд.
+                self.shared.bump_result_focus();
+                return;
+            }
+        } else {
+            // Окно ещё не запущено — состояние публикуем сразу, чтобы первый
+            // кадр нового процесса уже показывал свежий перевод.
+            crate::daemon_state::write_now(&self.shared);
         }
         match spawn_window(crate::translation_window::POPUP_FLAG) {
             Ok(child) => {
@@ -421,4 +455,71 @@ fn spawn_window(flag: &str) -> std::io::Result<Child> {
         .arg(flag)
         .stdin(Stdio::null())
         .spawn()
+}
+
+/// Пересоздавать ли уже открытое окно результата (версия 0.97.3).
+///
+/// На Wayland (KWin, KDE Plasma 6) клиент не может сам вывести своё окно на
+/// передний план: активацию выдаёт композитор по свежему окну, поэтому у давно
+/// открытого фонового окна `ViewportCommand::Focus` игнорируется и перевод
+/// остаётся под игрой. Новый процесс `--result-popup` создаёт новое окно, и
+/// KWin показывает его поверх активного окна игры.
+///
+/// * окно ещё не запущено — пересоздавать нечего, процесс просто запускается;
+/// * новый перевод области (`from_snip`) — пересоздаём **всегда**: именно этот
+///   случай раньше оставлял перевод скрытым под игрой;
+/// * закреплённый игровой HUD (`ui.result_window_passthrough`) пользователь не
+///   тащит и не настраивает — его тоже можно безопасно пересоздать;
+/// * показ последнего перевода без нового снимка (`--toggle-result-window`,
+///   вход в режим перемещения HUD) — только фокус, иначе перетаскивание окна
+///   обрывалось бы на ровном месте.
+pub fn should_recreate_result_popup(popup_running: bool, from_snip: bool, passthrough: bool) -> bool {
+    if !popup_running {
+        return false;
+    }
+    from_snip || passthrough
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Новый перевод области пересоздаёт окно результата (0.97.3): только так
+    /// на Wayland/KWin окно гарантированно оказывается поверх игры, потому что
+    /// `Focus` у уже открытого фонового окна композитор игнорирует.
+    #[test]
+    fn new_snip_translation_recreates_the_result_window() {
+        // Окна ещё нет — пересоздавать нечего, процесс просто запускается.
+        assert!(!should_recreate_result_popup(false, true, false));
+        assert!(!should_recreate_result_popup(false, false, false));
+        assert!(!should_recreate_result_popup(false, false, true));
+        // Окно открыто и пришёл новый перевод области — пересоздаём.
+        assert!(should_recreate_result_popup(true, true, false));
+        assert!(should_recreate_result_popup(true, true, true));
+        // Закреплённый HUD (сквозной клик) тоже пересоздаётся: пользователь его
+        // не тащит, окно не должно оставаться под игрой.
+        assert!(should_recreate_result_popup(true, false, true));
+        // Показ последнего перевода без нового снимка — только фокус.
+        assert!(!should_recreate_result_popup(true, false, false));
+    }
+
+    /// Уже открытое окно без нового перевода остаётся жить: демон просит его
+    /// выйти вперёд, а не перезапускает процесс (0.97.3).
+    #[test]
+    fn focus_keeps_the_existing_result_window() {
+        let shared = Shared::new();
+        assert_eq!(shared.lock().result_focus_seq, 0);
+        // Ветка «только фокус» — это счётчик запросов, окно не пересоздаётся.
+        shared.bump_result_focus();
+        assert_eq!(shared.lock().result_focus_seq, 1);
+        assert!(!should_recreate_result_popup(true, false, false));
+    }
+
+    /// Флаг окна результата — `--result-popup`: новый процесс после
+    /// пересоздания запускается именно с ним.
+    #[test]
+    fn recreated_popup_uses_the_result_popup_flag() {
+        assert_eq!(crate::translation_window::POPUP_FLAG, "--result-popup");
+        assert_eq!(crate::cli::RESULT_POPUP_FLAG, "--result-popup");
+    }
 }

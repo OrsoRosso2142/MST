@@ -203,6 +203,27 @@ pub fn spawn_writer(shared: Shared) {
     }
 }
 
+/// Немедленно опубликовать текущее состояние демона в `mst-state.json`
+/// (версия 0.97.3).
+///
+/// Поток [`spawn_writer`] пишет снимок раз в [`WRITE_INTERVAL`], а окно
+/// результата при каждом новом переводе области пересоздаётся сразу
+/// (см. `crate::daemon`). Без синхронной записи только что запущенный процесс
+/// `--result-popup` успел бы прочитать прошлый перевод и на мгновение показал
+/// бы его вместо свежего.
+pub fn write_now(shared: &Shared) {
+    write_now_to(shared, &state_path());
+}
+
+/// Записать снимок состояния в произвольный путь (тестируемая часть
+/// [`write_now`]).
+pub fn write_now_to(shared: &Shared, path: &std::path::Path) {
+    let snapshot = Snapshot::capture(shared);
+    if let Err(e) = snapshot.write_to(path) {
+        tracing::warn!("состояние демона не записано: {e}");
+    }
+}
+
 /// Роль GUI-процесса: главное окно или окно результата перевода.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ClientRole {
@@ -350,5 +371,28 @@ mod tests {
         assert!(paragraphs_from_text("").is_empty());
         assert!(paragraphs_from_text("   ").is_empty());
         assert_eq!(paragraphs_from_text("a\nb").len(), 2);
+    }
+
+    /// Свежий перевод публикуется в файл состояния немедленно (0.97.3): окно
+    /// результата пересоздаётся сразу после перевода области и должно с первого
+    /// кадра прочитать новый текст, а не прошлый.
+    #[test]
+    fn write_now_publishes_the_fresh_translation() {
+        let path = temp_state("write-now");
+        let shared = Shared::new();
+        shared.lock().translation = Some("прошлый перевод".to_owned());
+        write_now_to(&shared, &path);
+        assert_eq!(
+            Snapshot::read_from(&path).and_then(|s| s.translation),
+            Some("прошлый перевод".to_owned())
+        );
+
+        shared.lock().translation = Some("свежий перевод области".to_owned());
+        shared.lock().copy_pending = true;
+        write_now_to(&shared, &path);
+        let snapshot = Snapshot::read_from(&path).expect("снимок прочитан");
+        assert_eq!(snapshot.translation.as_deref(), Some("свежий перевод области"));
+        assert!(snapshot.copy_pending, "просьба о копировании тоже публикуется");
+        let _ = std::fs::remove_dir_all(path.parent().expect("dir"));
     }
 }

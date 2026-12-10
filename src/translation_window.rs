@@ -331,6 +331,25 @@ pub fn should_apply_window_level(
     on_top && (focus || mode_changed)
 }
 
+/// Команды, которые будят окно перевода при новом тексте (версия 0.97.3).
+///
+/// `Minimized(false)` возвращает свёрнутое окно на экран, `Focus` поднимает его
+/// поверх остальных окон на X11/XWayland. На Wayland композитор (KWin) не даёт
+/// давно открытому фоновому окну токен активации и `Focus` игнорирует — там
+/// демон пересоздаёт процесс окна при каждом новом переводе области
+/// (см. [`crate::daemon::should_recreate_result_popup`]).
+pub fn wake_commands(new_translation: bool, focus_requested: bool) -> Vec<egui::ViewportCommand> {
+    let mut commands = Vec::new();
+    if new_translation {
+        // Свёрнутое окно с новым переводом снова показывается.
+        commands.push(egui::ViewportCommand::Minimized(false));
+    }
+    if new_translation || focus_requested {
+        commands.push(egui::ViewportCommand::Focus);
+    }
+    commands
+}
+
 /// Работаем ли под Wayland (в том числе XWayland-клиенты Wayland-сессии).
 ///
 /// На Wayland клиент не может ни узнать координаты своего окна, ни задать их,
@@ -471,6 +490,9 @@ pub fn run_popup() -> anyhow::Result<()> {
         // Первый кадр всегда подтверждает уровень окна (0.97.2).
         on_top: false,
         game_mode: game,
+        // Первый прочитанный перевод считается новым: окно выходит вперёд
+        // (0.97.3).
+        translation: None,
     };
     eframe::run_native(
         TITLE,
@@ -500,6 +522,13 @@ struct ResultWindowApp {
     /// Последний применённый режим окна: смена «игровой / классический» заново
     /// подтверждает уровень окна (0.97.2).
     game_mode: bool,
+    /// Последний показанный текст перевода (0.97.3).
+    ///
+    /// Смена текста означает новый перевод: окно выводится на передний план
+    /// (`Minimized(false)` + `Focus`) и заново подтверждает уровень
+    /// `AlwaysOnTop` — на X11/XWayland этого достаточно, чтобы перевод снова
+    /// оказался поверх игры.
+    translation: Option<String>,
 }
 
 impl eframe::App for ResultWindowApp {
@@ -513,15 +542,31 @@ impl eframe::App for ResultWindowApp {
         // опустить окно под игру или браузер.
         let on_top = cfg.ui.translation_window_on_top;
         let focus = self.shared.take_translation_focus();
-        if focus {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        // Новый перевод (текст изменился) — окно выводится на передний план
+        // (0.97.3): `Minimized(false)` возвращает свёрнутое окно, `Focus`
+        // поднимает его поверх игры на X11/XWayland. На Wayland фоновое окно
+        // активации не получает — там демон пересоздаёт процесс окна.
+        let translation = self.shared.lock().translation.clone();
+        let new_translation = translation != self.translation;
+        self.translation = translation;
+        for command in wake_commands(new_translation, focus) {
+            ctx.send_viewport_cmd(command);
+        }
+        if new_translation {
+            tracing::info!("окно перевода: новый перевод — вывод на передний план");
         }
         let mode_changed = self.game_mode != cfg.ui.result_window_game_mode;
-        if should_apply_window_level(on_top, self.on_top, focus, mode_changed) {
+        if should_apply_window_level(
+            on_top,
+            self.on_top,
+            focus || new_translation,
+            mode_changed,
+        ) {
             ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(window_level(on_top)));
             tracing::info!(
                 on_top,
                 focus,
+                new_translation,
                 mode_changed,
                 "окно перевода: уровень окна подтверждён"
             );
@@ -950,6 +995,13 @@ fn draw_game(
             FontId::proportional(10.0),
             theme::with_alpha(GAME_TEXT, 0.6),
         );
+    }
+
+    // Позиция окна сохраняется в момент отпускания мыши (0.97.3): демон
+    // пересоздаёт окно при каждом новом переводе области, и на X11/XWayland
+    // новое окно открывается ровно там же (на Wayland позицию задаёт KWin).
+    if ctx.input(|i| i.pointer.any_released()) {
+        persist_geometry(&ctx, store, cfg);
     }
 
     ctx.request_repaint_after(Duration::from_millis(200));
@@ -1489,6 +1541,27 @@ mod tests {
         // Оба варианта выбора есть в списке настроек.
         let ids: Vec<&str> = RESULT_FONT_OPTIONS.iter().map(|(id, _)| *id).collect();
         assert_eq!(ids, vec!["proportional", "monospace"]);
+    }
+
+    /// Новый перевод будит окно (0.97.3): `Minimized(false)` возвращает
+    /// свёрнутое окно, `Focus` поднимает его поверх игры на X11/XWayland.
+    /// Кадр без нового перевода и без запроса демона окно не трогает.
+    #[test]
+    fn new_translation_wakes_the_result_window() {
+        use egui::ViewportCommand;
+        assert_eq!(
+            wake_commands(true, false),
+            vec![ViewportCommand::Minimized(false), ViewportCommand::Focus]
+        );
+        // Запрос демона без нового текста — только фокус.
+        assert_eq!(wake_commands(false, true), vec![ViewportCommand::Focus]);
+        // Ни нового перевода, ни запроса — команд нет.
+        assert!(wake_commands(false, false).is_empty());
+        // Новый перевод всегда разворачивает окно и просит фокус.
+        let commands = wake_commands(true, true);
+        assert!(commands.contains(&ViewportCommand::Minimized(false)));
+        assert!(commands.contains(&ViewportCommand::Focus));
+        assert_eq!(commands.len(), 2);
     }
 
 }
