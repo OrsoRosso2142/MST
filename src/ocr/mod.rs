@@ -94,7 +94,13 @@ impl Default for Settings {
             rec_height: 48,
             rec_max_width: 640,
             min_conf: 0.55,
-            min_len: 2,
+            // 1 (0.95.5): детектор RapidOCR выделяет каждое слово отдельным
+            // боксом, поэтому `min_len = 2` выбрасывал однобуквенные слова
+            // (`I`, `a`, `A`) ещё до склейки строки — из английских предложений
+            // пропадали артикли и местоимения. Одиночные знаки препинания и шум
+            // по-прежнему отсекаются проверкой `is_alphanumeric()` в
+            // [`merge::filter`].
+            min_len: 1,
             intra_threads: 0,
             game_preprocess: true,
         }
@@ -271,7 +277,7 @@ impl OcrEngine {
                 self.settings.det_thresh,
                 self.settings.box_thresh,
                 self.settings.unclip,
-                4,
+                DET_MIN_SIZE,
             )
         };
 
@@ -399,6 +405,12 @@ fn decode_batch_output(
 
 /// Maximum number of lines recognised in one ONNX run.
 const MAX_REC_BATCH: usize = 8;
+/// Минимальный размер компонента детектора в пикселях карты вероятностей.
+///
+/// `3` — значение RapidOCR по умолчанию (0.95.5): прежние `4` px отбрасывали
+/// мелкие короткие слова (`I`, `a`) ещё на этапе детекции, хотя распознаватель
+/// прочитал бы их уверенно.
+const DET_MIN_SIZE: usize = 3;
 /// Recognition widths are bucketed to this many pixels.
 const REC_BUCKET: u32 = 32;
 /// Жёсткий порог уверенности: распознавания ниже него — мусор (шум, рамки,
@@ -885,6 +897,19 @@ mod tests {
         assert!(h <= 1920);
         assert_eq!(w % 32, 0);
         assert_eq!(h % 32, 0);
+    }
+
+    /// Мелкие короткие слова не теряются на этапе детекции и фильтра:
+    /// `min_size = 3` px (значение RapidOCR по умолчанию) и `min_len = 1`
+    /// (однобуквенные `I` / `a` сохраняются, 0.95.5).
+    #[test]
+    fn short_words_are_kept_by_detector_and_filter() {
+        assert_eq!(DET_MIN_SIZE, 3, "min_size детектора должен быть 3 px");
+        assert_eq!(
+            Settings::default().min_len,
+            1,
+            "однобуквенные слова (I, a) должны проходить фильтр"
+        );
     }
 
     /// Число потоков ONNX по умолчанию — по ядрам CPU, и его можно задать.

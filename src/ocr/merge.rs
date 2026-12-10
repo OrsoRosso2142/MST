@@ -137,6 +137,47 @@ mod tests {
         assert_eq!(kept[0].text, "hello");
     }
 
+    /// Однобуквенные слова `I` и `a` с высокой уверенностью **не** удаляются
+    /// фильтром (`min_len = 1`, 0.95.5) и сохраняются в итоговой строке.
+    #[test]
+    fn single_letter_words_survive_filter_and_join() {
+        let lines = vec![
+            line("I", 0.92, 0, 40, 6, 20),
+            line("am", 0.90, 10, 41, 20, 20),
+            line("a", 0.88, 34, 39, 8, 20),
+            line("hero", 0.95, 46, 40, 40, 20),
+        ];
+        let kept = filter(lines, 0.55, 1);
+        assert_eq!(kept.len(), 4, "однобуквенные слова выброшены фильтром");
+        let joined = join_row_words(kept);
+        assert_eq!(joined.len(), 1);
+        assert_eq!(joined[0].text, "I am a hero");
+        // Минимальный порог уверенности по-прежнему действует.
+        let unsure = vec![
+            line("I", 0.30, 0, 0, 6, 20),
+            line("a", 0.30, 10, 0, 8, 20),
+            line("hero", 0.90, 22, 0, 40, 20),
+        ];
+        let kept = filter(unsure, 0.55, 1);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].text, "hero");
+    }
+
+    /// Одиночные знаки препинания и шум отсекаются даже при `min_len = 1`:
+    /// в слове обязан быть буквенно-цифровой символ.
+    #[test]
+    fn single_punctuation_is_still_junk() {
+        let lines = vec![
+            line(".", 0.9, 0, 0, 6, 20),
+            line("-", 0.9, 10, 0, 6, 20),
+            line("|", 0.9, 20, 0, 6, 20),
+            line("I", 0.9, 30, 0, 6, 20),
+        ];
+        let kept = filter(lines, 0.55, 1);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].text, "I");
+    }
+
     #[test]
     fn merges_stacked_lines_into_paragraph() {
         let lines = vec![

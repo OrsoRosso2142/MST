@@ -87,6 +87,16 @@ impl TranslatorApp {
                 )
                 .wrap(),
             );
+            // Подсказка выбора модели (0.95.5): какая модель точнее для игр на
+            // английском, а какая — для русского текста.
+            ui.add(
+                egui::Label::new(
+                    "Для игр на английском выбирайте «Английский» (модель PP-OCRv4 — \
+                     точнее читает латиницу), для русского текста — «Русский» \
+                     (PP-OCRv3 cyrillic).",
+                )
+                .wrap(),
+            );
             if crate::ocr::models::lang_rec(&cfg.ocr.lang).is_none() {
                 ui.add(
                     egui::Label::new(

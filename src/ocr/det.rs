@@ -76,9 +76,15 @@ pub fn postprocess(
         }
 
         // "Unclip": dilate the box proportional to area / perimeter.
+        //
+        // На очень широких боксах (`bw >> bh`, когда вся строка текста слилась
+        // в один бокс) формула `area / perimeter` даёт delta порядка 10–15 px:
+        // такая строка раздувалась по вертикали и захватывала соседние строки
+        // и рамки игрового интерфейса. Поэтому расширение по вертикали
+        // ограничено долей высоты бокса (0.95.5).
         let area = (bw * bh) as f32;
         let perimeter = (2 * (bw + bh)).max(1) as f32;
-        let delta = area * unclip / perimeter;
+        let delta = (area * unclip / perimeter).min(bh as f32 * 0.45);
 
         let x0 = ((min_x as f32 - delta).max(0.0) * scale_x).round();
         let y0 = ((min_y as f32 - delta).max(0.0) * scale_y).round();
@@ -186,6 +192,63 @@ mod tests {
         assert!(
             postprocess(&m, w, h, 1.0, 1.0, 0.3, 0.5, 1.6, 3).is_empty(),
             "слабые пиксели не должны становиться боксами"
+        );
+    }
+
+    /// Широкая строка (`bw = 400`, `bh = 16`) не раздувается по вертикали:
+    /// `unclip` ограничен `bh * 0.45`, поэтому бокс не захватывает соседнюю
+    /// строку с зазором 10 px (0.95.5).
+    #[test]
+    fn wide_row_unclip_does_not_reach_the_neighbouring_line() {
+        let (w, h) = (420usize, 64usize);
+        // Строка текста, слившаяся в один широкий бокс: 400 × 16 px.
+        let mut m = map_with_rect(w, h, 5, 4, 400, 16);
+        // Соседняя строка ниже (y = 30..46) с зазором 10 px.
+        for y in 30..46 {
+            for x in 5..405 {
+                m[y * w + x] = 0.9;
+            }
+        }
+        let boxes = postprocess(&m, w, h, 1.0, 1.0, 0.3, 0.5, 1.6, 3);
+        assert_eq!(boxes.len(), 2, "обе строки должны остаться отдельными боксами");
+        // Широкая строка — верхняя: unclip расширяет обе строки по горизонтали
+        // одинаково, поэтому ищем её по минимальному `y`, а не по ширине.
+        let wide = boxes
+            .iter()
+            .min_by_key(|b| b[1])
+            .copied()
+            .expect("широкий бокс");
+        assert!(wide[2] >= 400, "широкий бокс потерян: {wide:?}");
+        // Бокс по-прежнему содержит исходную строку…
+        assert!(wide[1] <= 4 && wide[1] + wide[3] >= 20, "{wide:?}");
+        // …но не дотягивается до соседней строки (её верх — y = 30).
+        assert!(
+            wide[1] + wide[3] < 30,
+            "unclip раздул широкую строку по вертикали: {wide:?}"
+        );
+        // Расширение сверху и снизу — не больше 0.45 высоты бокса (≈ 7 px).
+        assert!(
+            wide[3] <= 16 + 2 * 8,
+            "высота широкого бокса {} слишком велика",
+            wide[3]
+        );
+    }
+
+    /// `min_size = 3` (значение RapidOCR по умолчанию, 0.95.5): компонент 3×3
+    /// остаётся, 2×2 — шум и отбрасывается.
+    #[test]
+    fn min_size_three_keeps_the_smallest_letters() {
+        let (w, h) = (40usize, 20usize);
+        let m = map_with_rect(w, h, 4, 4, 3, 3);
+        assert_eq!(
+            postprocess(&m, w, h, 1.0, 1.0, 0.3, 0.5, 1.6, 3).len(),
+            1,
+            "компонент 3×3 должен остаться"
+        );
+        let tiny = map_with_rect(w, h, 4, 4, 2, 2);
+        assert!(
+            postprocess(&tiny, w, h, 1.0, 1.0, 0.3, 0.5, 1.6, 3).is_empty(),
+            "компонент 2×2 — шум"
         );
     }
 }

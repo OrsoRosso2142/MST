@@ -145,7 +145,7 @@ mod tests {
             Some(Command::HudMove)
         );
         assert_eq!(
-            parse_command_from(["/home/mine/coding/MST/MST_0.95.4", "--hud-move"]),
+            parse_command_from(["/home/mine/coding/MST/MST_0.95.5", "--hud-move"]),
             Some(Command::HudMove)
         );
         // Ни один из них не запускает отдельный режим процесса.
