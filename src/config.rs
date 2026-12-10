@@ -27,8 +27,12 @@ pub struct TranslateConfig {
     /// `yandex` | `openrouter`.
     pub engine: String,
     /// Source language code, `"auto"` for autodetection.
+    ///
+    /// По умолчанию — `"en"` (0.97): тексты в играх и программах чаще всего
+    /// английские, поэтому движок переводит их сразу, без лишнего шага
+    /// автоопределения.
     pub source_lang: String,
-    /// Target language code.
+    /// Target language code. По умолчанию — `"ru"` (русский).
     pub target_lang: String,
     pub google_cloud_key: String,
     pub yandex_key: String,
@@ -51,7 +55,8 @@ impl Default for TranslateConfig {
     fn default() -> Self {
         Self {
             engine: "google_free".to_string(),
-            source_lang: "auto".to_string(),
+            // 0.97: приоритетная пара перевода — английский → русский.
+            source_lang: "en".to_string(),
             target_lang: "ru".to_string(),
             google_cloud_key: String::new(),
             yandex_key: String::new(),
@@ -100,7 +105,9 @@ pub struct OcrConfig {
     /// читает латиницу в играх и программах. Для кириллицы выбирается `"ru"`
     /// (PP-OCRv3 cyrillic), `"auto"` — автоопределение движком.
     pub lang: String,
-    /// Профиль моделей: `"ppocrv4"` (встроенный) или каталог в `models/`.
+    /// Профиль моделей: `"ppocrv4"` (встроенный быстрый PP-OCRv4 Mobile),
+    /// `"ppocrv4-server"` (точная серверная модель PP-OCRv4 Server) или каталог
+    /// в `models/` с собственными `det.onnx` / `rec.onnx` / `dict.txt`.
     pub model: String,
     /// Потоки ONNX Runtime на сессию (`0` — авто: не больше 4, чтобы OCR не
     /// занимал все ядра процессора).
@@ -231,6 +238,38 @@ pub const OCR_LANGS: [(&str, &str); 8] = [
     ("zh", "Китайский"),
     ("de", "Немецкий"),
 ];
+
+/// Профили моделей OCR (в порядке отображения в «Настройки → OCR»).
+///
+/// * `ppocrv4` — встроенный быстрый набор: детектор PP-OCRv4 + распознаватель
+///   `ch_PP-OCRv4_rec_infer.onnx` (mobile), плюс языковые пары (cyrillic /
+///   latin / japan) для выбранного языка.
+/// * `ppocrv4-server` — точная серверная модель распознавания
+///   `ch_PP-OCRv4_rec_server_infer.onnx` (`rec_server.onnx` в каталоге
+///   `~/.local/share/mst/models/`), общий детектор `det.onnx` и словарь
+///   `dict.txt`. Обе модели хранятся рядом, поэтому переключение между ними
+///   мгновенное и без повторного скачивания.
+pub const OCR_MODELS: [(&str, &str); 2] = [
+    ("ppocrv4", "PP-OCRv4 Mobile (быстрый)"),
+    ("ppocrv4-server", "PP-OCRv4 Server (точная модель)"),
+];
+
+/// Подпись профиля модели OCR для интерфейса.
+///
+/// Неизвестное имя (локальный профиль-каталог, установленный вручную)
+/// показывается как есть, пустое — как быстрый PP-OCRv4.
+pub fn ocr_model_label(model: &str) -> &str {
+    let name = model.trim();
+    if name.is_empty() {
+        return OCR_MODELS[0].1;
+    }
+    for (id, label) in OCR_MODELS {
+        if name.eq_ignore_ascii_case(id) {
+            return label;
+        }
+    }
+    name
+}
 
 /// Коды целевых языков перевода.
 pub const TRANSLATE_LANGS: [(&str, &str); 8] = [
@@ -402,8 +441,9 @@ pub struct Store {
 /// Ревизия 4 (0.95.7): сквозной клик игрового HUD включается только вручную,
 /// поэтому старый `result_window_passthrough = true` сбрасывается — окно
 /// сначала можно спокойно перетащить на нужное место.
-/// Ревизия 5 (0.96.1): язык OCR по умолчанию — английский (PP-OCRv4 точнее
-/// читает латиницу в играх); после обновления он один раз выставляется всем.
+/// Ревизия 5 (0.97): включается приоритетная пара перевода EN → RU
+/// (`translate.source_lang = "en"`, `translate.target_lang = "ru"`) и
+/// английский язык OCR; после обновления это выставляется один раз всем.
 pub const CONFIG_REVISION: u32 = 5;
 
 /// Одноразовая миграция конфигурации. Возвращает `true`, если что-то изменено.
@@ -417,7 +457,8 @@ pub const CONFIG_REVISION: u32 = 5;
 ///   могла быть выключена в 0.92 — в 0.93 она включена по умолчанию.
 /// * До ревизии 4 (0.95.7) сквозной клик игрового HUD включался автоматически
 ///   (пробел, отпускание мыши, таймаут) — старый `true` сбрасывается.
-/// * До ревизии 5 (0.96.1) язык OCR принудительно становится `"en"`.
+/// * До ревизии 5 (0.97) включается приоритетный перевод EN → RU: источник
+///   `"en"`, цель `"ru"`, язык OCR `"en"`.
 ///
 /// Явный выбор пользователя после обновления (ревизия уже актуальная) не
 /// трогается.
@@ -442,9 +483,14 @@ pub fn migrate(cfg: &mut Config) -> bool {
     if cfg.config_revision < 4 {
         cfg.ui.result_window_passthrough = false;
     }
-    // 0.96.1: язык OCR по умолчанию — английский (PP-OCRv4). Ручной выбор
-    // после миграции сохраняется: ревизия уже актуальная.
-    cfg.ocr.lang = "en".to_string();
+    // 0.97: приоритетная языковая пара — английский → русский, а язык OCR —
+    // английский (PP-OCRv4 точнее читает латиницу). Ручной выбор после
+    // миграции сохраняется: ревизия уже актуальная.
+    if cfg.config_revision < 5 {
+        cfg.translate.source_lang = "en".to_string();
+        cfg.translate.target_lang = "ru".to_string();
+        cfg.ocr.lang = "en".to_string();
+    }
     cfg.config_revision = CONFIG_REVISION;
     true
 }
@@ -898,15 +944,50 @@ mod tests {
 mod tests_languages {
     use super::*;
 
-    /// «Авто» остаётся «авто» независимо от языка OCR.
+    /// «Авто» остаётся «авто» независимо от языка OCR, а по умолчанию пара
+    /// перевода — английский → русский (0.97).
     #[test]
     fn effective_source_keeps_auto_regardless_of_ocr_language() {
+        let default = Config::default();
+        assert_eq!(effective_source(&default), "en");
+        assert_eq!(default.translate.target_lang, "ru");
+
         let mut cfg = Config::default();
         cfg.ocr.lang = "ru".to_string();
         cfg.translate.source_lang = "auto".to_string();
         assert_eq!(effective_source(&cfg), "auto");
         cfg.translate.source_lang = "en".to_string();
         assert_eq!(effective_source(&cfg), "en");
+    }
+
+    /// 0.97: MST по умолчанию переводит с английского на русский без шага
+    /// автоопределения и читает экран английской моделью PP-OCRv4.
+    #[test]
+    fn defaults_translate_english_to_russian() {
+        let cfg = Config::default();
+        assert_eq!(cfg.translate.source_lang, "en");
+        assert_eq!(cfg.translate.target_lang, "ru");
+        assert_eq!(cfg.ocr.lang, "en");
+        assert_eq!(cfg.ocr.model, "ppocrv4");
+    }
+
+    /// Профили моделей OCR: быстрый PP-OCRv4 Mobile и точный PP-OCRv4 Server;
+    /// подписи выпадающего списка и разбор неизвестного имени.
+    #[test]
+    fn ocr_profiles_offer_fast_and_server_models() {
+        assert_eq!(OCR_MODELS.len(), 2);
+        assert_eq!(OCR_MODELS[0].0, "ppocrv4");
+        assert_eq!(OCR_MODELS[1].0, crate::ocr::models::SERVER_PROFILE);
+        assert!(OCR_MODELS[0].1.contains("Mobile"));
+        assert!(OCR_MODELS[1].1.contains("Server"));
+        assert_eq!(ocr_model_label("ppocrv4"), "PP-OCRv4 Mobile (быстрый)");
+        assert_eq!(
+            ocr_model_label(" PPOCRv4-SERVER "),
+            "PP-OCRv4 Server (точная модель)"
+        );
+        assert_eq!(ocr_model_label(""), "PP-OCRv4 Mobile (быстрый)");
+        // Локальный профиль-каталог показывается как есть.
+        assert_eq!(ocr_model_label("my-models"), "my-models");
     }
 
     /// Совпадение языков определяется с нормализацией кодов и игнором «auto».
@@ -930,7 +1011,7 @@ mod tests_languages {
     }
 
     /// Таблицы языков непустые, без дублей; по умолчанию распознаётся
-    /// английский текст (PP-OCRv4, версия 0.96.1).
+    /// английский текст (PP-OCRv4), а переводится он на русский (0.97).
     #[test]
     fn language_tables_are_usable_in_menu_order() {
         assert!(OCR_LANGS.len() >= 5);
@@ -945,42 +1026,52 @@ mod tests_languages {
         assert!(OCR_LANGS.iter().any(|(id, _)| *id == "ru"));
     }
 
-    /// Миграция ревизии 5 (0.96.1): язык OCR один раз становится английским,
-    /// а историческая нормализация источника `en → auto` сохраняется.
+    /// Миграция ревизии 5 (0.97): старый конфиг один раз получает приоритетную
+    /// пару EN → RU и английский OCR; повторная миграция ручной выбор не трогает.
     #[test]
-    fn old_config_gets_english_ocr_by_default() {
+    fn old_config_gets_english_to_russian_translation() {
         let mut cfg = Config::default();
         cfg.config_revision = 1;
         cfg.ocr.lang = "ru".to_string();
+        cfg.translate.source_lang = "auto".to_string();
+        cfg.translate.target_lang = "de".to_string();
         assert!(migrate(&mut cfg));
+        assert_eq!(
+            cfg.translate.source_lang, "en",
+            "источник перевода должен стать английским"
+        );
+        assert_eq!(
+            cfg.translate.target_lang, "ru",
+            "цель перевода должна стать русской"
+        );
         assert_eq!(cfg.ocr.lang, "en", "язык OCR должен стать английским");
         assert_eq!(cfg.config_revision, CONFIG_REVISION);
 
-        // Историческая нормализация «en» → «auto» осталась для старых конфигов.
-        let mut legacy = Config::default();
-        legacy.config_revision = 1;
-        legacy.ocr.lang = "auto".to_string();
-        legacy.translate.source_lang = "en".to_string();
-        assert!(migrate(&mut legacy));
-        assert_eq!(legacy.ocr.lang, "en");
-        assert_eq!(legacy.translate.source_lang, "auto");
-
         // Повторная миграция ручной выбор пользователя не трогает.
+        cfg.translate.source_lang = "auto".to_string();
+        cfg.translate.target_lang = "de".to_string();
         cfg.ocr.lang = "ru".to_string();
         assert!(!migrate(&mut cfg));
+        assert_eq!(cfg.translate.source_lang, "auto");
+        assert_eq!(cfg.translate.target_lang, "de");
         assert_eq!(cfg.ocr.lang, "ru");
     }
 
-    /// Конфиг 0.96 (ревизия 4) после обновления получает английский OCR, но
-    /// ручной выбор сквозного клика и предобработки уже не перезаписывается.
+    /// Конфиг 0.96.1 (ревизия 4) после обновления получает пару EN → RU и
+    /// английский OCR, но ручной выбор сквозного клика и предобработки не
+    /// перезаписывается.
     #[test]
-    fn revision_4_config_gets_english_ocr_only() {
+    fn revision_4_config_gets_en_ru_translation() {
         let mut cfg = Config::default();
         cfg.config_revision = 4;
         cfg.ocr.lang = "ru".to_string();
+        cfg.translate.source_lang = "auto".to_string();
+        cfg.translate.target_lang = "uk".to_string();
         cfg.ui.result_window_passthrough = true;
         cfg.ocr.game_preprocess = false;
         assert!(migrate(&mut cfg));
+        assert_eq!(cfg.translate.source_lang, "en");
+        assert_eq!(cfg.translate.target_lang, "ru");
         assert_eq!(cfg.ocr.lang, "en");
         assert!(cfg.ui.result_window_passthrough, "сквозной клик не трогаем");
         assert!(!cfg.ocr.game_preprocess, "предобработку не трогаем");

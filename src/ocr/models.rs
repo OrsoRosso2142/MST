@@ -5,9 +5,12 @@
 //! (`det.onnx`) плюс распознаватель под выбранный язык —
 //! `ch_PP-OCRv4_rec_infer.onnx` + `ppocr_keys_v1.txt` для латиницы и CJK либо
 //! `cyrillic_PP-OCRv3_rec_infer.onnx` + `dict_cyrillic.txt` (и аналогичные
-//! latin/japan) для остальных языков. Источники: RapidAI/RapidOCR (ModelScope
-//! v3.10.0) и зеркало SWHL/RapidOCR на Hugging Face; каждая ссылка закреплена
-//! за коммитом/тегом и проверяется по SHA-256.
+//! latin/japan) для остальных языков. Профиль `"ppocrv4-server"` скачивает
+//! точную серверную модель распознавания `ch_PP-OCRv4_rec_server_infer.onnx`
+//! (`rec_server.onnx`) рядом с быстрой, поэтому переключение между профилями
+//! мгновенное. Источники: RapidAI/RapidOCR (ModelScope v3.10.0) и зеркало
+//! SWHL/RapidOCR на Hugging Face; каждая ссылка закреплена за коммитом/тегом и
+//! проверяется по SHA-256.
 
 use std::fs;
 use std::io::{Read, Write};
@@ -28,6 +31,19 @@ const DET_SHA256: &str = "d2a7720d45a54257208b1e13e36a8479894cb74155a5efe2946251
 /// Встроенный распознаватель PP-OCRv4 (`ch_PP-OCRv4_rec_infer.onnx`).
 const REC_URL: &str = "https://huggingface.co/SWHL/RapidOCR/resolve/1cfba2e90fc938db55889873735088de210cc173/PP-OCRv4/ch_PP-OCRv4_rec_infer.onnx";
 const REC_SHA256: &str = "48fc40f24f6d2a207a2b1091d3437eb3cc3eb6b676dc3ef9c37384005483683b";
+/// Точный серверный распознаватель PP-OCRv4 (`ch_PP-OCRv4_rec_server_infer.onnx`,
+/// 90 530 732 байта), та же закреплённая ревизия RapidOCR `1cfba2e`.
+const SERVER_REC_URL: &str = "https://huggingface.co/SWHL/RapidOCR/resolve/1cfba2e90fc938db55889873735088de210cc173/PP-OCRv4/ch_PP-OCRv4_rec_server_infer.onnx";
+const SERVER_REC_SHA256: &str =
+    "6a2676219be9907c7fc9cf61ebaa843bf2898777def567925b78886fcd90c07a";
+
+/// Идентификатор встроенного профиля точной серверной модели.
+pub const SERVER_PROFILE: &str = "ppocrv4-server";
+/// Имя серверного распознавателя в каталоге `models` (рядом с быстрым `rec.onnx`).
+pub const SERVER_REC_FILE: &str = "rec_server.onnx";
+/// Имя отдельного серверного детектора: используется, только если его положили
+/// в каталог `models` вручную; иначе берётся общий быстрый `det.onnx`.
+pub const SERVER_DET_FILE: &str = "det_server.onnx";
 /// Словарь `ppocr_keys_v1.txt` (ревизия PaddleOCR `5cf9233`).
 const DICT_URL: &str = "https://raw.githubusercontent.com/PaddlePaddle/PaddleOCR/5cf92330404ea5860077b488557bdce2268e980e/ppocr/utils/ppocr_keys_v1.txt";
 const DICT_SHA256: &str = "a1c84d9bdb9ab29043c58896224d32941783eb821629618416dcb08f12886492";
@@ -126,6 +142,11 @@ pub fn rec_label(lang: &str) -> &'static str {
     }
 }
 
+/// Используется ли точная серверная модель (`"ppocrv4-server"`).
+pub fn is_server_profile(profile: &str) -> bool {
+    profile.trim().eq_ignore_ascii_case(SERVER_PROFILE)
+}
+
 /// Короткая подпись модели для вкладки «Настройки → OCR» (0.93).
 ///
 /// Рядом с выпадающим списком языка помещается компактное имя модели:
@@ -140,6 +161,35 @@ pub fn rec_short_label(lang: &str) -> &'static str {
             _ => "PP-OCRv4",
         },
         None => "PP-OCRv4",
+    }
+}
+
+/// Короткая подпись серверной модели для вкладки «Настройки → OCR».
+///
+/// Кириллица и другие языковые пары читаются своими моделями и в серверном
+/// профиле, поэтому подпись остаётся языковой (`PP-OCRv3 cyrillic`).
+pub fn server_rec_short_label(lang: &str) -> &'static str {
+    match lang_rec(lang) {
+        Some(_) => rec_short_label(lang),
+        None => "PP-OCRv4 Server",
+    }
+}
+
+/// Короткая подпись активного распознавателя с учётом профиля модели.
+pub fn active_rec_short_label(profile: &str, lang: &str) -> &'static str {
+    if is_server_profile(profile) {
+        server_rec_short_label(lang)
+    } else {
+        rec_short_label(lang)
+    }
+}
+
+/// Полная подпись активного распознавателя (статус «модели загружены (…)»).
+pub fn profile_rec_label(profile: &str, lang: &str) -> &'static str {
+    if is_server_profile(profile) && lang_rec(lang).is_none() {
+        "RapidOCR PP-OCRv4 Server (точная модель)"
+    } else {
+        rec_label(lang)
     }
 }
 
@@ -253,16 +303,17 @@ pub fn migrate_legacy_models() -> bool {
 
 /// Каталог выбранного профиля моделей.
 ///
-/// `"ppocrv4"` (и пустое значение) — встроенный набор в корне каталога
-/// `models`; любое другое имя — подкаталог с собственными
-/// `det.onnx`/`rec.onnx`/`dict.txt`. Имена с разделителями пути и `..`
-/// игнорируются (возвращается встроенный набор), чтобы выбор в UI не мог
+/// `"ppocrv4"` (и пустое значение) и встроенный `"ppocrv4-server"` — набор
+/// файлов в корне каталога `models`; любое другое имя — подкаталог с
+/// собственными `det.onnx`/`rec.onnx`/`dict.txt`. Имена с разделителями пути и
+/// `..` игнорируются (возвращается встроенный набор), чтобы выбор в UI не мог
 /// выйти за пределы каталога `models`.
 pub fn profile_dir(profile: &str) -> PathBuf {
     let base = models_dir();
     let name = profile.trim();
     let safe = !name.is_empty()
         && !name.eq_ignore_ascii_case("ppocrv4")
+        && !is_server_profile(name)
         && !name.contains('/')
         && !name.contains('\\')
         && !name.contains("..");
@@ -290,8 +341,26 @@ pub fn has_model_set(dir: &Path) -> bool {
 }
 
 /// Пути к файлам выбранного профиля (без скачивания).
+///
+/// Встроенные профили хранят файлы в корне `models`: быстрый —
+/// `det.onnx` + `rec.onnx` + `dict.txt`; точный серверный — `det.onnx` (или
+/// отдельный `det_server.onnx`, если его положили в каталог вручную) +
+/// `rec_server.onnx` + общий `dict.txt`.
 pub fn profile_paths(profile: &str) -> ModelPaths {
     let dir = profile_dir(profile);
+    if is_server_profile(profile) {
+        let det_server = dir.join(SERVER_DET_FILE);
+        return ModelPaths {
+            det: if det_server.is_file() {
+                det_server
+            } else {
+                dir.join("det.onnx")
+            },
+            rec: dir.join(SERVER_REC_FILE),
+            dict: dir.join("dict.txt"),
+            fallback_reason: None,
+        };
+    }
     ModelPaths {
         det: dir.join("det.onnx"),
         rec: dir.join("rec.onnx"),
@@ -300,10 +369,13 @@ pub fn profile_paths(profile: &str) -> ModelPaths {
     }
 }
 
-/// Ensure the files of `profile` exist for the selected OCR language: the
-/// built-in profile downloads the PP-OCRv4 detector plus the recogniser that
-/// matches `lang` (cyrillic / latin / japanese, else the built-in one); a custom
-/// profile must already contain all three files and is used as-is.
+/// Ensure the files of `profile` exist for the selected OCR language.
+///
+/// The built-in `"ppocrv4"` profile downloads the PP-OCRv4 detector plus the
+/// recogniser that matches `lang` (cyrillic / latin / japanese, else the fast
+/// built-in one); `"ppocrv4-server"` downloads the precise server recogniser
+/// (`rec_server.onnx`) next to the fast one, sharing `det.onnx` and `dict.txt`;
+/// a custom profile must already contain all three files and is used as-is.
 pub fn ensure_models_profile(
     profile: &str,
     lang: &str,
@@ -313,6 +385,12 @@ pub fn ensure_models_profile(
     let dir = models_dir();
     fs::create_dir_all(&dir).with_context(|| format!("create {dir:?}"))?;
     let paths = profile_paths(profile);
+    if is_server_profile(profile) {
+        // Точная серверная модель: общий детектор и словарь, отдельный rec.
+        let client =
+            crate::translate::proxy::build_download_client(proxy, password, DOWNLOAD_TIMEOUT)?;
+        return ensure_server_profile(&dir, paths, lang, &client);
+    }
     if paths.det != dir.join("det.onnx") {
         // Локальный профиль: используются ровно его файлы.
         for path in [&paths.det, &paths.rec, &paths.dict] {
@@ -336,11 +414,89 @@ pub fn ensure_models_profile(
         download_if_missing(&client, &paths.dict, DICT_URL, DICT_SHA256, DICT_MIN_BYTES)?;
         return Ok(paths);
     };
+    ensure_language_recognizer(&client, &dir, paths, lang, rec)
+}
+
+/// Подготовить профиль `"ppocrv4-server"`: точный серверный распознаватель
+/// (или языковая пара для кириллицы / латиницы с диакритикой / японского),
+/// общий детектор `det.onnx` и словарь `dict.txt`.
+///
+/// Если скачивание серверной модели не удалось (нет сети, битая контрольная
+/// сумма), профиль безопасно откатывается на быстрый встроенный `rec.onnx`
+/// с понятной причиной в [`ModelPaths::fallback_reason`].
+fn ensure_server_profile(
+    dir: &Path,
+    paths: ModelPaths,
+    lang: &str,
+    client: &reqwest::blocking::Client,
+) -> Result<ModelPaths> {
+    download_if_missing(client, &paths.det, DET_URL, DET_SHA256, MODEL_MIN_BYTES)?;
+    // Кириллица, латиница с диакритикой и японский серверной моделью не
+    // читаются — для них подключается та же языковая пара, что и в быстром
+    // профиле (rec_cyrillic.onnx и т. п.), а в статусе видно активную модель.
+    let Some(rec) = lang_rec(lang) else {
+        let ready = download_if_missing(
+            client,
+            &paths.rec,
+            SERVER_REC_URL,
+            SERVER_REC_SHA256,
+            MODEL_MIN_BYTES,
+        )
+        .and_then(|()| {
+            download_if_missing(client, &paths.dict, DICT_URL, DICT_SHA256, DICT_MIN_BYTES)
+        })
+        .map_err(|e| format!("{e:#}"));
+        return match choose_recognizer(ready) {
+            RecChoice::Language => {
+                tracing::info!(
+                    lang,
+                    rec = ?paths.rec,
+                    dict = ?paths.dict,
+                    "серверная модель OCR PP-OCRv4 Server"
+                );
+                Ok(paths)
+            }
+            RecChoice::Builtin(reason) => {
+                tracing::warn!(
+                    lang,
+                    reason = %reason,
+                    "серверная модель OCR недоступна — используется быстрая встроенная (PP-OCRv4 Mobile)"
+                );
+                for path in [&paths.rec, &paths.dict] {
+                    let _ = fs::remove_file(path.with_extension("part"));
+                }
+                let mobile = ModelPaths {
+                    rec: dir.join("rec.onnx"),
+                    fallback_reason: None,
+                    ..paths
+                };
+                download_if_missing(client, &mobile.rec, REC_URL, REC_SHA256, MODEL_MIN_BYTES)?;
+                download_if_missing(client, &mobile.dict, DICT_URL, DICT_SHA256, DICT_MIN_BYTES)?;
+                Ok(ModelPaths {
+                    fallback_reason: Some(format!("серверная модель OCR недоступна: {reason}")),
+                    ..mobile
+                })
+            }
+        };
+    };
+    ensure_language_recognizer(client, dir, paths, lang, rec)
+}
+
+/// Скачать языковую пару (`rec_cyrillic.onnx` + `dict_cyrillic.txt` и
+/// аналогичные) рядом со встроенными файлами и при ошибке безопасно
+/// откатиться на быстрый встроенный распознаватель `rec.onnx`.
+fn ensure_language_recognizer(
+    client: &reqwest::blocking::Client,
+    dir: &Path,
+    paths: ModelPaths,
+    lang: &str,
+    rec: LangRec,
+) -> Result<ModelPaths> {
     // Языковой распознаватель кладётся рядом, чтобы не затирать встроенный;
     // при выбранном языке используется всегда, а не «если найдётся».
-    let lang_paths = language_rec_paths(&dir, true, paths.clone(), lang);
+    let lang_paths = language_rec_paths(dir, true, paths.clone(), lang);
     let lang_ready = download_if_missing(
-        &client,
+        client,
         &lang_paths.rec,
         rec.rec_url,
         rec.rec_sha256,
@@ -348,7 +504,7 @@ pub fn ensure_models_profile(
     )
     .and_then(|()| {
         download_if_missing(
-            &client,
+            client,
             &lang_paths.dict,
             rec.dict_url,
             rec.dict_sha256,
@@ -381,11 +537,16 @@ pub fn ensure_models_profile(
             for path in [&lang_paths.rec, &lang_paths.dict] {
                 let _ = fs::remove_file(path.with_extension("part"));
             }
-            download_if_missing(&client, &paths.rec, REC_URL, REC_SHA256, MODEL_MIN_BYTES)?;
-            download_if_missing(&client, &paths.dict, DICT_URL, DICT_SHA256, DICT_MIN_BYTES)?;
+            let mobile = ModelPaths {
+                rec: dir.join("rec.onnx"),
+                fallback_reason: None,
+                ..paths
+            };
+            download_if_missing(client, &mobile.rec, REC_URL, REC_SHA256, MODEL_MIN_BYTES)?;
+            download_if_missing(client, &mobile.dict, DICT_URL, DICT_SHA256, DICT_MIN_BYTES)?;
             Ok(ModelPaths {
                 fallback_reason: Some(reason),
-                ..paths
+                ..mobile
             })
         }
     }
@@ -519,6 +680,81 @@ mod tests {
         assert_eq!(paths.det, dir.join("det.onnx"));
         assert_eq!(paths.rec, dir.join("rec.onnx"));
         assert_eq!(paths.dict, dir.join("dict.txt"));
+    }
+
+    /// Профиль точной серверной модели хранит `rec_server.onnx` в корне
+    /// каталога `models/` рядом с быстрым `rec.onnx` и общим `dict.txt`.
+    #[test]
+    fn server_profile_uses_the_models_root_with_its_own_recognizer() {
+        assert!(is_server_profile("ppocrv4-server"));
+        assert!(is_server_profile("  PPOCRv4-SERVER "));
+        assert!(!is_server_profile("ppocrv4"));
+        assert_eq!(profile_dir("ppocrv4-server"), models_dir());
+
+        let dir = models_dir();
+        let paths = profile_paths("ppocrv4-server");
+        assert_eq!(paths.rec, dir.join("rec_server.onnx"));
+        assert_eq!(paths.rec, dir.join(SERVER_REC_FILE));
+        // Быстрый распознаватель серверный профиль не перезаписывает.
+        assert_ne!(paths.rec, dir.join("rec.onnx"));
+        assert_eq!(paths.dict, dir.join("dict.txt"));
+        // Детектор общий; отдельный `det_server.onnx` — только если он уже
+        // лежит в каталоге моделей.
+        let expected_det = if dir.join(SERVER_DET_FILE).is_file() {
+            dir.join(SERVER_DET_FILE)
+        } else {
+            dir.join("det.onnx")
+        };
+        assert_eq!(paths.det, expected_det);
+    }
+
+    /// Точный серверный распознаватель — официальный файл RapidOCR
+    /// (`ch_PP-OCRv4_rec_server_infer.onnx`): ссылка закреплена коммитом
+    /// `1cfba2e`, SHA-256 — 64 hex-символа.
+    #[test]
+    fn server_recognizer_url_is_pinned_with_checksum() {
+        assert!(
+            SERVER_REC_URL.contains("ch_PP-OCRv4_rec_server_infer.onnx"),
+            "{SERVER_REC_URL}"
+        );
+        assert!(
+            SERVER_REC_URL.contains("1cfba2e90fc938db55889873735088de210cc173"),
+            "{SERVER_REC_URL}"
+        );
+        assert!(
+            !SERVER_REC_URL.contains("/main/") && !SERVER_REC_URL.contains("/master/"),
+            "ссылка на ветку: {SERVER_REC_URL}"
+        );
+        assert_eq!(
+            SERVER_REC_SHA256,
+            "6a2676219be9907c7fc9cf61ebaa843bf2898777def567925b78886fcd90c07a"
+        );
+        assert_eq!(SERVER_REC_SHA256.len(), 64);
+        assert!(
+            SERVER_REC_SHA256.chars().all(|c| c.is_ascii_hexdigit()),
+            "SHA-256 не hex: {SERVER_REC_SHA256}"
+        );
+    }
+
+    /// Подписи активного распознавателя учитывают профиль: серверная модель
+    /// для латиницы/авто, языковая пара — для кириллицы.
+    #[test]
+    fn server_profile_labels_describe_the_active_recognizer() {
+        assert_eq!(
+            active_rec_short_label("ppocrv4-server", "en"),
+            "PP-OCRv4 Server"
+        );
+        assert_eq!(
+            active_rec_short_label("ppocrv4-server", "auto"),
+            "PP-OCRv4 Server"
+        );
+        assert_eq!(
+            active_rec_short_label("ppocrv4-server", "ru"),
+            "PP-OCRv3 cyrillic"
+        );
+        assert_eq!(active_rec_short_label("ppocrv4", "en"), "PP-OCRv4");
+        assert!(profile_rec_label("ppocrv4-server", "en").contains("Server"));
+        assert_eq!(profile_rec_label("ppocrv4", "ru"), rec_label("ru"));
     }
 
     #[test]
@@ -750,6 +986,7 @@ mod tests {
         let files = [
             (DET_URL, DET_SHA256),
             (REC_URL, REC_SHA256),
+            (SERVER_REC_URL, SERVER_REC_SHA256),
             (DICT_URL, DICT_SHA256),
             (CYRILLIC.rec_url, CYRILLIC.rec_sha256),
             (CYRILLIC.dict_url, CYRILLIC.dict_sha256),

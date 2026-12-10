@@ -531,15 +531,15 @@ fn init_engine(
                         "используется встроенная модель OCR"
                     );
                     shared.set_ocr_status(format!(
-                        "языковая модель недоступна, используется встроенная \
-                         (латиница и китайский): {reason}"
+                        "выбранная модель OCR недоступна, используется встроенная быстрая \
+                         (PP-OCRv4 Mobile, латиница и китайский): {reason}"
                     ));
                 }
                 None => {
                     tracing::info!(profile, lang, "OCR engine ready");
                     shared.set_ocr_status(format!(
                         "модели загружены ({}) · ожидание стабильного кадра",
-                        models::rec_label(lang)
+                        models::profile_rec_label(profile, lang)
                     ));
                 }
             }

@@ -67,6 +67,33 @@ impl TranslatorApp {
     /// правой границей окна.
     fn settings_ocr(&mut self, ui: &mut egui::Ui, cfg: &Config) {
         theme::group_box(ui, "RapidOCR", |ui| {
+            // Профиль модели (0.97): быстрый PP-OCRv4 Mobile или точный
+            // PP-OCRv4 Server. Обе модели хранятся рядом в ~/.local/share/mst/
+            // models/, поэтому переключение мгновенное и без повторной загрузки.
+            ui.horizontal(|ui| {
+                ui.label("Модель OCR:");
+                let current = config::ocr_model_label(&cfg.ocr.model);
+                if let Some(id) = theme::combo(
+                    ui,
+                    "cfg-ocr-model",
+                    250.0,
+                    current,
+                    &config::OCR_MODELS,
+                ) {
+                    self.save_ocr(|c| c.model = id.to_string());
+                    self.shared.set_status(format!(
+                        "Модель OCR: {} — фоновый демон перезагрузит модель",
+                        config::ocr_model_label(id)
+                    ));
+                }
+            });
+            ui.add(
+                egui::Label::new(
+                    "Server-модель (~90 МБ) медленнее на CPU, но точнее читает \
+                     стилизованные игровые шрифты и мелкие буквы",
+                )
+                .wrap(),
+            );
             ui.horizontal(|ui| {
                 ui.label("Язык оригинала (OCR):");
                 if let Some(code) = theme::combo(
@@ -78,7 +105,10 @@ impl TranslatorApp {
                 ) {
                     self.save_ocr(|c| c.lang = code.to_string());
                 }
-                ui.label(crate::ocr::models::rec_short_label(&cfg.ocr.lang));
+                ui.label(crate::ocr::models::active_rec_short_label(
+                    &cfg.ocr.model,
+                    &cfg.ocr.lang,
+                ));
             });
             ui.add(
                 egui::Label::new(

@@ -49,7 +49,7 @@ pub const WINDOW_SIZE: (f32, f32) = (620.0, 600.0);
 pub const MIN_WINDOW_SIZE: (f32, f32) = (500.0, 460.0);
 
 /// Версия программы, отображаемая в заголовке окна и статус-баре.
-pub const VERSION_LABEL: &str = "0.96.1";
+pub const VERSION_LABEL: &str = "0.97";
 
 /// Отступ версии в статус-баре от треугольного ресайз-грипа (точки).
 ///
@@ -639,11 +639,11 @@ impl eframe::App for TranslatorApp {
 mod tests {
     use super::*;
 
-    /// Версия `0.96.1` отображается в заголовке окна и в статус-баре, а отступ
-    /// надписи `ver. 0.96.1` от ресайз-грипа — 18–20 px.
+    /// Версия `0.97` отображается в заголовке окна и в статус-баре, а отступ
+    /// надписи `ver. 0.97` от ресайз-грипа — 18–20 px.
     #[test]
-    fn version_and_status_bar_spacing_match_0_96_1() {
-        assert_eq!(VERSION_LABEL, "0.96.1");
+    fn version_and_status_bar_spacing_match_0_97() {
+        assert_eq!(VERSION_LABEL, "0.97");
         assert!(
             (18.0..=20.0).contains(&STATUS_VERSION_GAP),
             "отступ {} px вне диапазона 18–20",
