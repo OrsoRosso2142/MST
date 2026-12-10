@@ -1,4 +1,3 @@
-
 MST — Mishenkin Screen Translator
 
 Экранный переводчик для Linux (KDE Plasma / Wayland) в стиле Windows 2000. Написан на Rust, чтобы закрыть потребность в лёгком и нативном переводчике игр и приложений под KDE Wayland — если бы я сам нашёл что-то похожее в поиске, не стал бы писать своё.
@@ -14,14 +13,12 @@ MST — Mishenkin Screen Translator
 
 Зависимости и сборка (Ubuntu / KDE Plasma)
 
-Установка зависимостей (Ubuntu / Debian + KDE Plasma):
-sudo apt update && sudo apt install -y build-essential pkg-config cmake clang libclang-dev libdbus-1-dev libssl-dev rustc cargo xdg-desktop-portal xdg-desktop-portal-kde spectacle
-Сборка и запуск (MST_0.97.1):
-1. Соберите релизный бинарник:
-cargo build --release && cp -f target/release/MST MST_0.97.1
-2. Запустите программу (поднимет фоновый демон в трее и откроет главное окно):
+1. Установка зависимостей:
+sudo apt update && sudo apt install -y build-essential pkg-config cmake clang libclang-dev libdbus-1-dev libssl-dev rustc cargo xdg-desktop-portal xdg-desktop-portal-kde spectacle2. Сборка релизного бинарника:
+cargo build --release && cp -f target/release/MST MST_0.97.13. Запуск программы (поднимет фоновый демон в трее и откроет главное окно):
 ./MST_0.97.1
-Основные ключи командной строки:
+Основные ключи командной строки
+
 • ./MST_0.97.1 — запуск демона (если ещё не запущен) и главного окна
 • ./MST_0.97.1 --snip-translate — выделить область экрана через Spectacle и перевести (удобно повесить на системный шорткат KDE)
 • ./MST_0.97.1 --toggle — показать или вывести на передний план главное окно
@@ -30,4 +27,7 @@ cargo build --release && cp -f target/release/MST MST_0.97.1
 • ./MST_0.97.1 --daemon — запуск только в фоновом режиме (для автозапуска)
 • ./MST_0.97.1 --install-autostart — добавить автозапуск демона в systemd --user
 • ./MST_0.97.1 --quit — полностью завершить работу демона и всех окон
-Лицензия: MIT
+
+Лицензия
+
+MIT
