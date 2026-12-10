@@ -2,7 +2,7 @@
 
 use eframe::egui;
 
-use crate::config::Config;
+use crate::config::{self, Config};
 use crate::theme;
 use crate::translate::EngineKind;
 
@@ -15,6 +15,14 @@ use super::*;
 /// «Перевести область экрана…» укладывается в стандартную ширину окна
 /// 620 px без обрезки правым краем (версия 0.95.1).
 pub const TOOLBAR_ENGINE_WIDTH: f32 = 190.0;
+
+/// Ширина выпадающего списка языка OCR в верхней панели (точки).
+///
+/// 118 px вмещает самую длинную подпись (`Английский`, `Украинский`,
+/// `Болгарский`) в шрифте Tahoma 13 px: кнопка «Перевести область экрана…»,
+/// «Провайдер:» с селектором и «OCR:» с селектором укладываются в стандартную
+/// ширину окна 620 px без обрезки (версия 0.96.1).
+pub const TOOLBAR_OCR_WIDTH: f32 = 118.0;
 
 impl TranslatorApp {
     /// Собственный заголовок окна Win2000: градиент, название, три кнопки
@@ -264,6 +272,7 @@ impl TranslatorApp {
                     ui.spinner();
                 }
                 self.draw_engine_picker(ui, cfg);
+                self.draw_ocr_lang_picker(ui, cfg);
                 // Кнопки окна результата перевода.
                 self.draw_result_window_buttons(ui, cfg);
             });
@@ -369,6 +378,38 @@ impl TranslatorApp {
             let id = id.to_string();
             tracing::info!(engine = %id, "провайдер перевода выбран в верхней панели");
             self.save_translate(|c| c.engine = id);
+        }
+    }
+
+    /// Быстрый выбор языка распознавания текста в верхней панели (0.96.1).
+    ///
+    /// Список — [`config::OCR_LANGS`] (`Авто`, `Английский`, `Русский`,
+    /// `Украинский`, `Болгарский`, `Японский`, `Китайский`, `Немецкий`). Выбор
+    /// сразу сохраняется в `~/.config/mst/config.json` (`ocr.lang`): фоновый
+    /// демон подхватывает файл по `mtime`, и следующий снимок области
+    /// распознаётся уже моделью RapidOCR выбранного языка.
+    fn draw_ocr_lang_picker(&mut self, ui: &mut egui::Ui, cfg: &Config) {
+        ui.label("OCR:");
+        let (response, picked) = theme::combo_response(
+            ui,
+            "mst-toolbar-ocr-lang",
+            TOOLBAR_OCR_WIDTH,
+            theme::label_for(&cfg.ocr.lang, &config::OCR_LANGS),
+            &config::OCR_LANGS,
+        );
+        theme::tooltip(
+            response,
+            "Язык текста на экране для распознавания (OCR): для игр на английском \
+             выбирайте «Английский» (PP-OCRv4), для кириллицы — «Русский»",
+        );
+        if let Some(code) = picked
+            && code != cfg.ocr.lang
+        {
+            let code = code.to_string();
+            let label = theme::label_for(&code, &config::OCR_LANGS);
+            tracing::info!(ocr_lang = %code, "язык OCR выбран в верхней панели");
+            self.save_ocr(move |c| c.lang = code);
+            self.shared.set_status(format!("Язык распознавания: {label}"));
         }
     }
 }
@@ -539,6 +580,48 @@ mod tests {
             theme::TOOLTIP_BG,
             egui::Color32::from_rgb(0xFF, 0xFF, 0xE1)
         );
+    }
+
+    /// Быстрый выбор языка OCR в верхней панели (0.96.1): список содержит все
+    /// языки `config::OCR_LANGS`, каждая подпись находится, а выбранный код
+    /// сохраняется в `ocr.lang` и переживает запись конфигурации.
+    #[test]
+    fn toolbar_ocr_picker_lists_and_saves_every_language() {
+        let options: Vec<(&str, &str)> = config::OCR_LANGS.to_vec();
+        assert_eq!(options.len(), 8, "языков OCR: {}", options.len());
+        for (code, label) in &options {
+            assert!(!label.is_empty(), "пустая подпись для {code}");
+            assert_eq!(
+                theme::label_for(code, &config::OCR_LANGS),
+                *label,
+                "язык {code} не находится в списке"
+            );
+            // Пункт списка сохраняется в `ocr.lang` — ровно так селектор
+            // вызывает `save_ocr`, и значение переживает запись config.json.
+            let mut cfg = Config::default();
+            cfg.ocr.lang = (*code).to_string();
+            let json = serde_json::to_string(&cfg).expect("сериализация конфига");
+            let back: Config = serde_json::from_str(&json).expect("десериализация конфига");
+            assert_eq!(back.ocr.lang, *code, "язык {code} не сохранился");
+        }
+        // Подписи из требований на месте.
+        assert_eq!(theme::label_for("auto", &config::OCR_LANGS), "Авто");
+        assert_eq!(theme::label_for("en", &config::OCR_LANGS), "Английский");
+        assert_eq!(theme::label_for("ru", &config::OCR_LANGS), "Русский");
+        assert_eq!(theme::label_for("uk", &config::OCR_LANGS), "Украинский");
+        assert_eq!(theme::label_for("bg", &config::OCR_LANGS), "Болгарский");
+        assert_eq!(theme::label_for("ja", &config::OCR_LANGS), "Японский");
+        assert_eq!(theme::label_for("zh", &config::OCR_LANGS), "Китайский");
+        assert_eq!(theme::label_for("de", &config::OCR_LANGS), "Немецкий");
+
+        // Селектор компактный: строка верхней панели укладывается в окно 620 px.
+        assert!(
+            (100.0..=150.0).contains(&TOOLBAR_OCR_WIDTH),
+            "ширина селектора OCR {} px",
+            TOOLBAR_OCR_WIDTH
+        );
+        let row = 180.0 + 65.0 + TOOLBAR_ENGINE_WIDTH + 40.0 + TOOLBAR_OCR_WIDTH;
+        assert!(row <= 620.0, "верхняя панель шире окна: {row} px");
     }
 }
 

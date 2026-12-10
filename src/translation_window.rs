@@ -15,8 +15,8 @@
 //!   включается **только вручную** (0.95.7): кнопкой «Закрепить» на козырьке,
 //!   кнопкой «Сквозной клик» в главном окне, галочкой в настройках или пунктом
 //!   трея — без `Space` и автотаймеров. Без сквозного клика окно можно тащить
-//!   сколь угодно долго, растягивать за края, разворачивать на весь экран
-//!   кнопкой `□` и закрывать компактной кнопкой `×`.
+//!   сколь угодно долго, растягивать за края, сворачивать кнопкой `_`,
+//!   разворачивать на весь экран кнопкой `□` и закрывать компактной кнопкой `×`.
 //!
 //! Текст перевода, исходный OCR-текст, прозрачность и настройки приходят из
 //! состояния демона (`$XDG_RUNTIME_DIR/mst-state.json`, см.
@@ -74,6 +74,8 @@ pub const HUD_PIN_TOOLTIP: &str =
 /// Подсказка кнопки «□» на козырьке игрового HUD (версия 0.95.7).
 pub const HUD_MAXIMIZE_TOOLTIP: &str =
     "Развернуть окно перевода на весь экран / восстановить размер";
+/// Подсказка кнопки «_» на козырьке игрового HUD (версия 0.96.1).
+pub const HUD_MINIMIZE_TOOLTIP: &str = "Свернуть окно перевода";
 /// Подсказка кнопки «×» на козырьке игрового HUD.
 pub const HUD_CLOSE_TOOLTIP: &str = "Скрыть окно перевода (программа продолжит работу)";
 /// Цвет текста игрового HUD.
@@ -151,27 +153,32 @@ pub fn handle_rect(outer: Rect) -> Rect {
     Rect::from_min_size(outer.min, vec2(outer.width(), HUD_HANDLE_HEIGHT))
 }
 
-/// Прямоугольники кнопок на козырьке слева направо (0.95.7):
-/// `(Закрепить, □ — развернуть/восстановить, × — закрыть)`.
+/// Прямоугольники кнопок на козырьке слева направо (0.96.1):
+/// `(Закрепить, _ — свернуть, □ — развернуть/восстановить, × — закрыть)`.
 ///
-/// Кнопка `□` стоит между «Закрепить» и `×`: все три помещаются в полоску
-/// высотой [`HUD_HANDLE_HEIGHT`] и не перекрываются.
-pub fn handle_buttons(handle: Rect) -> (Rect, Rect, Rect) {
+/// Все четыре кнопки помещаются в полоску высотой [`HUD_HANDLE_HEIGHT`] и идут
+/// с зазором 4 px, поэтому не перекрываются и не заезжают на подпись козырька.
+pub fn handle_buttons(handle: Rect) -> (Rect, Rect, Rect, Rect) {
     let button_size = HUD_HANDLE_HEIGHT - 5.0;
+    let top = handle.top() + 2.5;
+    let bottom = handle.bottom() - 2.5;
     let close = Rect::from_center_size(
         pos2(handle.right() - 3.0 - button_size * 0.5, handle.center().y),
         vec2(button_size, button_size),
     );
-    let maximize = Rect::from_min_max(
-        pos2(close.left() - 4.0 - button_size, handle.top() + 2.5),
-        pos2(close.left() - 4.0, handle.bottom() - 2.5),
-    );
+    // Квадратная кнопка, прижатая правым краем к `right`.
+    let square = |right: f32| {
+        Rect::from_min_max(pos2(right - button_size, top), pos2(right, bottom))
+    };
+    let maximize = square(close.left() - 4.0);
+    // «_» (Свернуть) — слева от «□», между «Закрепить» и разворачиванием.
+    let minimize = square(maximize.left() - 4.0);
     let pin_width = 62.0;
     let pin = Rect::from_min_max(
-        pos2(maximize.left() - 4.0 - pin_width, handle.top() + 2.5),
-        pos2(maximize.left() - 4.0, handle.bottom() - 2.5),
+        pos2(minimize.left() - 4.0 - pin_width, top),
+        pos2(minimize.left() - 4.0, bottom),
     );
-    (pin, maximize, close)
+    (pin, minimize, maximize, close)
 }
 
 /// Прямоугольники кнопок «Свернуть» (`_`), «На весь экран» (`□`) и «Закрыть»
@@ -667,12 +674,12 @@ fn draw_game(
 /// ([`handle_rect`]), а не панелью egui: после `CentralPanel` панель получила
 /// бы уже израсходованную область и нулевой размер (ошибка 0.95.3, исправлено
 /// в 0.95.4). Сквозной клик меняет **только** кнопка «Закрепить» (0.95.7);
-/// кнопка `□` разворачивает окно на весь экран и возвращает размер.
-/// Возвращает `true`, если нажата кнопка закрытия.
+/// кнопка `_` сворачивает окно (0.96.1), кнопка `□` разворачивает его на весь
+/// экран и возвращает размер. Возвращает `true`, если нажата кнопка закрытия.
 fn draw_hud_handle(ui: &mut egui::Ui, store: &Arc<Store>, passthrough: bool) -> bool {
     let ctx = ui.ctx().clone();
     let rect = handle_rect(ui.max_rect());
-    let (pin_rect, maximize_rect, close_rect) = handle_buttons(rect);
+    let (pin_rect, minimize_rect, maximize_rect, close_rect) = handle_buttons(rect);
     let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
 
     // Интерактив: сначала козырёк, затем кнопки (более поздние виджеты
@@ -689,6 +696,14 @@ fn draw_hud_handle(ui: &mut egui::Ui, store: &Arc<Store>, passthrough: bool) -> 
             egui::Sense::click(),
         ),
         HUD_PIN_TOOLTIP,
+    );
+    let minimize = theme::tooltip(
+        ui.interact(
+            minimize_rect,
+            ui.id().with("mst-hud-minimize"),
+            egui::Sense::click(),
+        ),
+        HUD_MINIMIZE_TOOLTIP,
     );
     let maximize = theme::tooltip(
         ui.interact(
@@ -766,6 +781,13 @@ fn draw_hud_handle(ui: &mut egui::Ui, store: &Arc<Store>, passthrough: bool) -> 
         ],
         stroke,
     );
+    // «_» — свернуть окно (0.96.1).
+    theme::window_button(
+        painter,
+        minimize_rect,
+        minimize.is_pointer_button_down_on(),
+        theme::WindowGlyph::Minimize,
+    );
     // «□» — развернуть на весь экран / восстановить размер (0.95.7).
     let glyph = if maximized {
         theme::WindowGlyph::Restore
@@ -792,7 +814,10 @@ fn draw_hud_handle(ui: &mut egui::Ui, store: &Arc<Store>, passthrough: bool) -> 
         Color32::from_rgb(20, 20, 24),
     );
 
-    let over_button = pin.hovered() || maximize.hovered() || close.hovered();
+    let over_button = pin.hovered()
+        || minimize.hovered()
+        || maximize.hovered()
+        || close.hovered();
     if handle.drag_started() && !over_button {
         ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
     }
@@ -800,6 +825,10 @@ fn draw_hud_handle(ui: &mut egui::Ui, store: &Arc<Store>, passthrough: bool) -> 
     // классического окна (0.95.7).
     if handle.double_clicked() && !over_button {
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+    }
+    if minimize.clicked() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        tracing::info!("окно перевода: свернуть");
     }
     if maximize.clicked() {
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
@@ -943,9 +972,9 @@ mod tests {
         );
     }
 
-    /// Геометрия козырька: полоса во всю ширину окна сверху, три кнопки
-    /// («Закрепить», `□`, `×`) внутри неё, слева направо и без перекрытий
-    /// (версия 0.95.7).
+    /// Геометрия козырька: полоса во всю ширину окна сверху, четыре кнопки
+    /// («Закрепить», `_`, `□`, `×`) внутри неё, слева направо и без перекрытий
+    /// (версия 0.96.1).
     #[test]
     fn handle_rect_and_buttons_match_the_spec() {
         let outer = Rect::from_min_size(egui::pos2(40.0, 60.0), vec2(300.0, 120.0));
@@ -954,9 +983,10 @@ mod tests {
         assert_eq!(handle.width(), outer.width(), "козырёк во всю ширину окна");
         assert_eq!(handle.height(), HUD_HANDLE_HEIGHT);
         assert!(outer.contains_rect(handle));
-        let (pin, maximize, close) = handle_buttons(handle);
+        let (pin, minimize, maximize, close) = handle_buttons(handle);
         for (rect, name) in [
             (pin, "Закрепить"),
+            (minimize, "_"),
             (maximize, "□"),
             (close, "×"),
         ] {
@@ -966,11 +996,19 @@ mod tests {
                 "кнопка {name} не помещается по высоте"
             );
         }
-        // Кнопка `□` — строго между «Закрепить» и `×`, без перекрытий.
-        assert!(pin.right() < maximize.left(), "«Закрепить» и `□` перекрываются");
+        // Порядок справа налево: ×, □, _, «Закрепить» — без перекрытий.
+        assert!(pin.right() < minimize.left(), "«Закрепить» и `_` перекрываются");
+        assert!(minimize.right() < maximize.left(), "`_` и `□` перекрываются");
         assert!(maximize.right() < close.left(), "`□` и `×` перекрываются");
-        assert_eq!(maximize.width(), maximize.height(), "`□` должна быть квадратной");
+        for (rect, name) in [(minimize, "_"), (maximize, "□"), (close, "×")] {
+            assert_eq!(
+                rect.width(),
+                rect.height(),
+                "кнопка {name} должна быть квадратной"
+            );
+        }
         assert!(pin.left() > handle.left(), "«Закрепить» выходит за левый край");
+        assert_eq!(HUD_MINIMIZE_TOOLTIP, "Свернуть окно перевода");
     }
 
     /// Сквозной клик включается **только** явным нажатием «Закрепить» (0.95.7).

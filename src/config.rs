@@ -96,9 +96,9 @@ impl Default for ProxyConfig {
 pub struct OcrConfig {
     /// Язык оригинала: `"auto"` или код (`"en"`, `"ru"`, `"ja"`, …).
     ///
-    /// По умолчанию — `"ru"`: кириллическая модель PP-OCRv3 cyrillic. Значение
-    /// `"auto"` использует встроенную модель PP-OCRv4 (латиница и китайский),
-    /// которая не умеет читать кириллицу и выдаёт латинские «двойники» букв.
+    /// По умолчанию — `"en"` (0.96.1): встроенная модель PP-OCRv4 точнее всего
+    /// читает латиницу в играх и программах. Для кириллицы выбирается `"ru"`
+    /// (PP-OCRv3 cyrillic), `"auto"` — автоопределение движком.
     pub lang: String,
     /// Профиль моделей: `"ppocrv4"` (встроенный) или каталог в `models/`.
     pub model: String,
@@ -114,7 +114,8 @@ pub struct OcrConfig {
 impl Default for OcrConfig {
     fn default() -> Self {
         Self {
-            lang: "ru".to_string(),
+            // 0.96.1: английский — встроенная PP-OCRv4 точнее читает латиницу.
+            lang: "en".to_string(),
             model: "ppocrv4".to_string(),
             intra_threads: 0,
             game_preprocess: true,
@@ -401,21 +402,22 @@ pub struct Store {
 /// Ревизия 4 (0.95.7): сквозной клик игрового HUD включается только вручную,
 /// поэтому старый `result_window_passthrough = true` сбрасывается — окно
 /// сначала можно спокойно перетащить на нужное место.
-pub const CONFIG_REVISION: u32 = 4;
+/// Ревизия 5 (0.96.1): язык OCR по умолчанию — английский (PP-OCRv4 точнее
+/// читает латиницу в играх); после обновления он один раз выставляется всем.
+pub const CONFIG_REVISION: u32 = 5;
 
 /// Одноразовая миграция конфигурации. Возвращает `true`, если что-то изменено.
 ///
+/// Каждый шаг применяется по номеру ревизии, поэтому обновление с любой
+/// версии выполняет только недостающие шаги:
 /// * До ревизии 2 язык OCR `"en"`/`"auto"` означал встроенную модель PP-OCRv4
 ///   (латиница и китайский): кириллица в ней читалась как похожие латинские
-///   буквы (`KraHHbM…` вместо `Экранный…`). Такие конфиги переключаются на
-///   `"ru"` (PP-OCRv3 cyrillic).
+///   буквы. Тогда же явный источник `en` уступал автоопределению.
 /// * До ревизии 3 игровая предобработка (`2×` CatmullRom + автоинверсия + Оцу)
-///   могла быть выключена в 0.92 — в 0.93 она включена по умолчанию, поэтому
-///   миграция включает её автоматически.
+///   могла быть выключена в 0.92 — в 0.93 она включена по умолчанию.
 /// * До ревизии 4 (0.95.7) сквозной клик игрового HUD включался автоматически
-///   (пробел, отпускание мыши, таймаут). Теперь он только ручной, поэтому старый
-///   `result_window_passthrough = true` сбрасывается: окно сначала можно
-///   перетащить и растянуть, а затем нажать «Закрепить».
+///   (пробел, отпускание мыши, таймаут) — старый `true` сбрасывается.
+/// * До ревизии 5 (0.96.1) язык OCR принудительно становится `"en"`.
 ///
 /// Явный выбор пользователя после обновления (ревизия уже актуальная) не
 /// трогается.
@@ -423,20 +425,26 @@ pub fn migrate(cfg: &mut Config) -> bool {
     if cfg.config_revision >= CONFIG_REVISION {
         return false;
     }
-    if matches!(cfg.ocr.lang.as_str(), "auto" | "en") {
-        cfg.ocr.lang = "ru".to_string();
-        // Явный «en» был привязан к старой латинской модели. Теперь «Авто»
-        // передаётся движку как auto, и язык определяет он сам, поэтому старый
-        // источник сбрасывается в «auto».
-        if cfg.translate.source_lang == "en" {
-            cfg.translate.source_lang = "auto".to_string();
-        }
+    // До ревизии 2: явный «en» был привязан к старой латинской модели. Теперь
+    // «Авто» передаётся движку как auto, и язык определяет он сам, поэтому
+    // старый источник сбрасывается в «auto».
+    if cfg.config_revision < 2
+        && matches!(cfg.ocr.lang.as_str(), "auto" | "en")
+        && cfg.translate.source_lang == "en"
+    {
+        cfg.translate.source_lang = "auto".to_string();
     }
-    // 0.93: простая игровая предобработка (2× + автоинверсия + Оцу) — всегда
-    // включена у пользователя после обновления.
-    cfg.ocr.game_preprocess = true;
+    // 0.93: простая игровая предобработка (2× + автоинверсия + Оцу).
+    if cfg.config_revision < 3 {
+        cfg.ocr.game_preprocess = true;
+    }
     // 0.95.7: сквозной клик — только вручную, без `Space` и автотаймеров.
-    cfg.ui.result_window_passthrough = false;
+    if cfg.config_revision < 4 {
+        cfg.ui.result_window_passthrough = false;
+    }
+    // 0.96.1: язык OCR по умолчанию — английский (PP-OCRv4). Ручной выбор
+    // после миграции сохраняется: ревизия уже актуальная.
+    cfg.ocr.lang = "en".to_string();
     cfg.config_revision = CONFIG_REVISION;
     true
 }
@@ -921,7 +929,8 @@ mod tests_languages {
         assert_eq!(back.ocr.intra_threads, 3);
     }
 
-    /// Таблицы языков непустые, без дублей, с русским языком OCR по умолчанию.
+    /// Таблицы языков непустые, без дублей; по умолчанию распознаётся
+    /// английский текст (PP-OCRv4, версия 0.96.1).
     #[test]
     fn language_tables_are_usable_in_menu_order() {
         assert!(OCR_LANGS.len() >= 5);
@@ -930,29 +939,52 @@ mod tests_languages {
         ids.sort_unstable();
         ids.dedup();
         assert_eq!(ids.len(), OCR_LANGS.len());
-        assert_eq!(Config::default().ocr.lang, "ru");
+        assert_eq!(OcrConfig::default().lang, "en");
+        assert_eq!(Config::default().ocr.lang, "en");
+        assert!(OCR_LANGS.iter().any(|(id, _)| *id == "en"));
         assert!(OCR_LANGS.iter().any(|(id, _)| *id == "ru"));
     }
 
-    /// Миграция ревизии 2: `"en"`/`"auto"` переключаются на кириллицу.
+    /// Миграция ревизии 5 (0.96.1): язык OCR один раз становится английским,
+    /// а историческая нормализация источника `en → auto` сохраняется.
     #[test]
-    fn old_english_ocr_config_is_migrated_to_cyrillic() {
+    fn old_config_gets_english_ocr_by_default() {
         let mut cfg = Config::default();
         cfg.config_revision = 1;
-        cfg.ocr.lang = "en".to_string();
-        cfg.translate.source_lang = "en".to_string();
+        cfg.ocr.lang = "ru".to_string();
         assert!(migrate(&mut cfg));
-        assert_eq!(cfg.ocr.lang, "ru");
-        assert_eq!(cfg.translate.source_lang, "auto");
+        assert_eq!(cfg.ocr.lang, "en", "язык OCR должен стать английским");
         assert_eq!(cfg.config_revision, CONFIG_REVISION);
 
-        // Повторная миграция ничего не меняет.
+        // Историческая нормализация «en» → «auto» осталась для старых конфигов.
+        let mut legacy = Config::default();
+        legacy.config_revision = 1;
+        legacy.ocr.lang = "auto".to_string();
+        legacy.translate.source_lang = "en".to_string();
+        assert!(migrate(&mut legacy));
+        assert_eq!(legacy.ocr.lang, "en");
+        assert_eq!(legacy.translate.source_lang, "auto");
+
+        // Повторная миграция ручной выбор пользователя не трогает.
+        cfg.ocr.lang = "ru".to_string();
         assert!(!migrate(&mut cfg));
-        let mut cyrillic = Config::default();
-        cyrillic.config_revision = 1;
-        cyrillic.ocr.lang = "ru".to_string();
-        assert!(migrate(&mut cyrillic));
-        assert_eq!(cyrillic.ocr.lang, "ru");
+        assert_eq!(cfg.ocr.lang, "ru");
+    }
+
+    /// Конфиг 0.96 (ревизия 4) после обновления получает английский OCR, но
+    /// ручной выбор сквозного клика и предобработки уже не перезаписывается.
+    #[test]
+    fn revision_4_config_gets_english_ocr_only() {
+        let mut cfg = Config::default();
+        cfg.config_revision = 4;
+        cfg.ocr.lang = "ru".to_string();
+        cfg.ui.result_window_passthrough = true;
+        cfg.ocr.game_preprocess = false;
+        assert!(migrate(&mut cfg));
+        assert_eq!(cfg.ocr.lang, "en");
+        assert!(cfg.ui.result_window_passthrough, "сквозной клик не трогаем");
+        assert!(!cfg.ocr.game_preprocess, "предобработку не трогаем");
+        assert_eq!(cfg.config_revision, CONFIG_REVISION);
     }
 
     /// Миграция ревизии 3: игровая предобработка (2× + автоинверсия + Оцу)
