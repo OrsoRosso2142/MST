@@ -92,17 +92,39 @@ fn main() -> anyhow::Result<()> {
     // Обычный запуск и команды запущенному демону.
     match cli::parse_command() {
         Some(Command::SnipTranslate) => snip_translate(),
+        // `--toggle-result-window` и `--hud-move` (0.95.3) — команды демону:
+        // окна процесса не открывают, работают без фокуса на окне MST.
+        Some(cmd @ (Command::ToggleResultWindow | Command::HudMove)) => {
+            send_daemon_command(cmd);
+            Ok(())
+        }
         Some(Command::Quit) => {
             if ipc::is_alive() {
                 ipc::send_command(&Command::Quit);
             }
             Ok(())
         }
-        // `./MST_0.95`, `--toggle`, `--show-main` — открыть главное окно.
+        // `./MST_0.95.3`, `--toggle`, `--show-main` — открыть главное окно.
         _ => {
             open_main_window();
             Ok(())
         }
+    }
+}
+
+/// Отправить команду демону, подняв его при необходимости.
+///
+/// Используется командами `--toggle-result-window` и `--hud-move`: они должны
+/// работать из системного сочетания KDE без открытия окон и без фокуса.
+fn send_daemon_command(cmd: Command) {
+    ensure_daemon();
+    if ipc::send_command(&cmd) {
+        tracing::info!(command = cmd.as_str(), "команда передана демону");
+    } else {
+        tracing::warn!(
+            command = cmd.as_str(),
+            "демон MST не отвечает по mst.sock — команда не доставлена"
+        );
     }
 }
 

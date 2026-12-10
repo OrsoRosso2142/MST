@@ -1,4 +1,4 @@
-//! Самостоятельное окно результата перевода «MST — перевод» (версия 0.95.2).
+//! Самостоятельное окно результата перевода «MST — перевод» (версия 0.95.3).
 //!
 //! Окно живёт **отдельным процессом** (`--result-popup`), который демон
 //! запускает сразу после готового перевода области. У процесса собственный
@@ -6,7 +6,7 @@
 //! окон (в том числе игр), а демон без GUI-поверхности может попросить его
 //! скопировать перевод в буфер обмена.
 //!
-//! Два режима оформления (`ui.result_window_game_mode`, версия 0.95.2):
+//! Два режима оформления (`ui.result_window_game_mode`):
 //! * **классический** — окно Windows 2000: синий заголовок `_`/`□`/`×`,
 //!   толстая 3D-рамка, нижняя панель «Копировать | - 100% +»;
 //! * **игровой** — минималистичный полупрозрачный HUD без заголовка и нижней
@@ -22,7 +22,7 @@
 //! (`ui.translation_window*`). Закрытие окна завершает только этот процесс.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Align2, Color32, FontId, Rect, Stroke, StrokeKind, pos2, vec2};
 
@@ -64,10 +64,68 @@ pub fn game_border() -> Color32 {
 pub const GAME_HINT: &str = "Space — вернуть сквозной клик";
 /// Цвет текста игрового HUD.
 pub const GAME_TEXT: Color32 = Color32::from_rgb(240, 240, 240);
+/// Высота козырька (drag handle) игрового HUD (18–20 px, версия 0.95.3).
+pub const HUD_HANDLE_HEIGHT: f32 = 19.0;
+/// Сколько режим «Двигать HUD» живёт без действий пользователя.
+///
+/// По истечении окно снова «закрепляется» (сквозной клик включается), чтобы
+/// HUD не перехватывал клики из игры (версия 0.95.3).
+pub const HUD_MOVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Заглушка окна, пока перевода ещё нет.
+pub const RESULT_PLACEHOLDER: &str = "Ожидание перевода…";
 
 /// Ограничить прозрачность допустимым диапазоном.
 pub fn clamp_opacity(value: f32) -> f32 {
     value.clamp(OPACITY_RANGE.0, OPACITY_RANGE.1)
+}
+
+/// Работаем ли под Wayland (в том числе XWayland-клиенты Wayland-сессии).
+///
+/// На Wayland клиент не может ни узнать координаты своего окна, ни задать их,
+/// поэтому позиция окна перевода там не восстанавливается и не сохраняется
+/// (версия 0.95.3).
+pub fn is_wayland() -> bool {
+    is_wayland_env(
+        std::env::var_os("WAYLAND_DISPLAY").is_some(),
+        std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
+    )
+}
+
+/// Тестируемая часть [`is_wayland`]: признак `WAYLAND_DISPLAY` и тип сессии.
+pub fn is_wayland_env(wayland_display: bool, session_type: Option<&str>) -> bool {
+    wayland_display || matches!(session_type, Some(t) if t.eq_ignore_ascii_case("wayland"))
+}
+
+/// Стоит ли сохранять позицию окна в конфиг.
+///
+/// Возвращает `Some(pos)`, если позицию нужно записать: только на X11 и только
+/// когда окно действительно сообщило координаты (на Wayland `outer_rect`
+/// отсутствует, да и протокол не позволяет клиенту задавать позицию).
+pub fn position_to_persist(
+    wayland: bool,
+    outer_pos: Option<(f32, f32)>,
+) -> Option<(f32, f32)> {
+    if wayland {
+        return None;
+    }
+    outer_pos
+}
+
+/// Следует ли автоматически вернуть «закреплённый» режим HUD.
+///
+/// `since` — когда включили режим перемещения; `released` — в этом кадре
+/// отпущена кнопка мыши (конец перетаскивания). Чистая функция без egui —
+/// покрыта юнит-тестами (версия 0.95.3).
+pub fn hud_move_expired(
+    since: Option<Instant>,
+    now: Instant,
+    released: bool,
+    timeout: Duration,
+) -> bool {
+    if released {
+        return true;
+    }
+    since.is_some_and(|started| now.saturating_duration_since(started) >= timeout)
 }
 
 /// Прямоугольники кнопок «Свернуть» (`_`), «На весь экран» (`□`) и «Закрыть»
@@ -90,7 +148,7 @@ pub fn run_popup() -> anyhow::Result<()> {
     );
 
     let (width, height) = cfg.ui.translation_window_size.unwrap_or(DEFAULT_SIZE);
-    // Сквозной клик включается сразу при создании окна (версия 0.95.2):
+    // Сквозной клик включается сразу при создании окна:
     // клики по HUD в игровом режиме уходят прямо в игру под ним.
     let game = cfg.ui.result_window_game_mode;
     let passthrough = game && cfg.ui.result_window_passthrough;
@@ -109,7 +167,11 @@ pub fn run_popup() -> anyhow::Result<()> {
             egui::WindowLevel::Normal
         })
         .with_icon(crate::icon::shared());
-    if let Some((x, y)) = cfg.ui.translation_window_pos {
+    if let Some((x, y)) = cfg.ui.translation_window_pos
+        && !is_wayland()
+    {
+        // Позиция восстанавливается только на X11/XWayland: на Wayland клиент
+        // не может задать координаты окна (0.95.3).
         viewport = viewport.with_position(egui::pos2(x, y));
     }
 
@@ -122,6 +184,7 @@ pub fn run_popup() -> anyhow::Result<()> {
         shared: shared.clone(),
         store: store.clone(),
         passthrough,
+        move_since: None,
     };
     eframe::run_native(
         TITLE,
@@ -143,6 +206,8 @@ struct ResultWindowApp {
     store: Arc<Store>,
     /// Последнее применённое значение сквозного клика (`MousePassthrough`).
     passthrough: bool,
+    /// Когда включён режим «Двигать HUD» (для автовозврата в закреплённый).
+    move_since: Option<Instant>,
 }
 
 impl eframe::App for ResultWindowApp {
@@ -150,14 +215,31 @@ impl eframe::App for ResultWindowApp {
         let ctx = ui.ctx().clone();
         self.shared.set_egui_ctx(ctx.clone());
         let cfg = self.store.snapshot();
-        // Сквозной клик мог измениться из настроек, трея или пробелом —
-        // применяем к живому окну через `ViewportCommand::MousePassthrough`.
+        // Сквозной клик мог измениться из настроек, трея, `--hud-move` или
+        // пробелом — применяем к живому окну через `MousePassthrough`.
         let passthrough =
             cfg.ui.result_window_game_mode && cfg.ui.result_window_passthrough;
         if passthrough != self.passthrough {
             self.passthrough = passthrough;
             ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(passthrough));
             tracing::info!(passthrough, "окно результата: сквозной клик");
+        }
+        // Автовозврат режима «Двигать HUD» в закреплённый (0.95.3): после
+        // отпускания кнопки мыши или через `HUD_MOVE_TIMEOUT` без действий.
+        let now = Instant::now();
+        if cfg.ui.result_window_game_mode && !cfg.ui.result_window_passthrough {
+            let since = *self.move_since.get_or_insert(now);
+            let released = ctx.input(|i| i.pointer.any_released());
+            if hud_move_expired(Some(since), now, released, HUD_MOVE_TIMEOUT) {
+                self.move_since = None;
+                set_passthrough(&self.store, true);
+                ctx.request_repaint();
+            } else {
+                // Перерисовываемся к моменту тайм-аута, чтобы закрепиться вовремя.
+                ctx.request_repaint_after(HUD_MOVE_TIMEOUT / 4);
+            }
+        } else {
+            self.move_since = None;
         }
         // Демон просит скопировать свежий перевод области (у демона нет
         // соединения Wayland, чтобы владеть буфером обмена).
@@ -325,7 +407,7 @@ fn draw_classic(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>) {
                     true,
                     |ui| {
                         if text.trim().is_empty() {
-                            ui.label("Перевод ещё не готов.");
+                            ui.label(RESULT_PLACEHOLDER);
                         } else {
                             // Label переносит строки по ширине доступной области.
                             ui.label(egui::RichText::new(&text).size(font_size));
@@ -467,20 +549,11 @@ fn draw_game(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>, cfg: &Confi
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(8)))
         .show(ui, |ui| {
-            let drag = if passthrough {
-                None
-            } else {
-                Some(ui.interact(
-                    ui.max_rect(),
-                    ui.id().with("mst-game-drag"),
-                    egui::Sense::click_and_drag(),
-                ))
-            };
             let body = |ui: &mut egui::Ui| {
                 ui.set_min_width(ui.available_width());
                 if text.trim().is_empty() {
                     ui.label(
-                        egui::RichText::new("Перевод ещё не готов.")
+                        egui::RichText::new(RESULT_PLACEHOLDER)
                             .size(font_size)
                             .color(Color32::from_rgba_unmultiplied(240, 240, 240, 140)),
                     );
@@ -495,61 +568,28 @@ fn draw_game(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>, cfg: &Confi
                 // Без сквозного клика длинный перевод можно листать мышью.
                 theme::scroll_area(ui, "mst-game-scroll", None, true, body);
             }
-            if let Some(drag) = drag
-                && drag.drag_started()
-            {
-                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
-            }
         });
 
     if !passthrough {
+        // Козырёк (drag handle): верхняя полоска окна с точками захвата,
+        // кнопками «×» и «Закрепить» (версия 0.95.3).
+        if draw_hud_handle(ui, store) {
+            hide(&ctx, store, cfg);
+            return;
+        }
         // Растягивание за края (без нарисованного грипа — HUD остаётся чистым).
         if let Some(direction) = theme::resize_handles(ui, outer) {
             ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
         }
-        // Компактная полупрозрачная кнопка закрытия `×` в правом верхнем углу.
-        let close_rect = Rect::from_min_size(
-            pos2(outer.right() - 20.0, outer.top() + 6.0),
-            vec2(14.0, 14.0),
-        );
-        let close = ui.interact(
-            close_rect,
-            ui.id().with("mst-game-close"),
-            egui::Sense::click(),
-        );
-        let (hovered, clicked) = (close.hovered(), close.clicked());
-        let bg_alpha = if hovered { 210 } else { 140 };
-        let painter = ui.painter();
-        painter.circle_filled(
-            close_rect.center(),
-            7.0,
-            Color32::from_rgba_unmultiplied(150, 40, 40, bg_alpha),
-        );
-        let arm = 3.0;
-        let stroke = Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 255, 255, 220));
-        painter.line_segment(
-            [
-                close_rect.center() - vec2(arm, arm),
-                close_rect.center() + vec2(arm, arm),
-            ],
-            stroke,
-        );
-        painter.line_segment(
-            [
-                close_rect.center() + vec2(arm, -arm),
-                close_rect.center() + vec2(-arm, arm),
-            ],
-            stroke,
-        );
         // Подсказка, как вернуть сквозной клик.
-        painter.text(
+        ui.painter().text(
             pos2(outer.left() + 8.0, outer.bottom() - 6.0),
             Align2::LEFT_BOTTOM,
             GAME_HINT,
             FontId::proportional(10.0),
             Color32::from_rgba_unmultiplied(235, 235, 235, 150),
         );
-        if clicked || close_requested {
+        if close_requested {
             hide(&ctx, store, cfg);
         }
     } else if close_requested {
@@ -557,6 +597,125 @@ fn draw_game(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>, cfg: &Confi
     }
 
     ctx.request_repaint_after(Duration::from_millis(200));
+}
+
+/// Козырёк игрового HUD: перетаскивание окна и кнопки «×» / «Закрепить».
+///
+/// Возвращает `true`, если пользователь нажал «×» (окно нужно закрыть).
+/// Козырёк виден только в режиме перемещения (`result_window_passthrough ==
+/// false`): в закреплённом режиме окно не принимает клики, поэтому кнопки на
+/// нём были бы бесполезны (версия 0.95.3).
+fn draw_hud_handle(ui: &mut egui::Ui, store: &Arc<Store>) -> bool {
+    let ctx = ui.ctx().clone();
+    let mut close_clicked = false;
+    egui::Panel::top("mst-hud-handle")
+        .frame(egui::Frame::NONE.inner_margin(egui::Margin::ZERO))
+        .show(ui, |ui| {
+            let width = ui.available_width().max(1.0);
+            let (rect, drag) = ui.allocate_exact_size(
+                vec2(width, HUD_HANDLE_HEIGHT),
+                egui::Sense::click_and_drag(),
+            );
+            // Полупрозрачная тёмная плашка козырька с тонким контуром 1 px.
+            let painter = ui.painter();
+            painter.rect_filled(
+                rect,
+                egui::CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(58, 62, 72, 220),
+            );
+            painter.rect_stroke(
+                rect,
+                egui::CornerRadius::ZERO,
+                Stroke::new(1.0, game_border()),
+                StrokeKind::Inside,
+            );
+            // Два ряда светлых точек по центру — символ захвата.
+            let dots = 6;
+            let gap = 5.0;
+            let total = (dots - 1) as f32 * gap;
+            let start_x = rect.center().x - total * 0.5;
+            let dot = Color32::from_rgba_unmultiplied(238, 238, 238, 210);
+            for row in [-2.5_f32, 2.5] {
+                for index in 0..dots {
+                    painter.circle_filled(
+                        pos2(start_x + index as f32 * gap, rect.center().y + row),
+                        1.3,
+                        dot,
+                    );
+                }
+            }
+            // Кнопки справа: «×» (закрыть) и «Закрепить» (сквозной клик).
+            let button_size = HUD_HANDLE_HEIGHT - 5.0;
+            let close_rect = Rect::from_center_size(
+                pos2(rect.right() - 3.0 - button_size * 0.5, rect.center().y),
+                vec2(button_size, button_size),
+            );
+            let pin_width = 62.0;
+            let pin_rect = Rect::from_min_max(
+                pos2(close_rect.left() - 4.0 - pin_width, rect.top() + 2.5),
+                pos2(close_rect.left() - 4.0, rect.bottom() - 2.5),
+            );
+            // Интерактив кнопок создаётся после козырька — они приоритетнее.
+            let close = ui.interact(
+                close_rect,
+                ui.id().with("mst-hud-close"),
+                egui::Sense::click(),
+            );
+            let pin = ui.interact(
+                pin_rect,
+                ui.id().with("mst-hud-pin"),
+                egui::Sense::click(),
+            );
+            let painter = ui.painter();
+            // «×» — компактная полупрозрачная кнопка.
+            painter.rect_filled(
+                close_rect,
+                egui::CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(150, 40, 40, if close.hovered() { 220 } else { 170 }),
+            );
+            let arm = 3.0;
+            let stroke = Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 255, 255, 230));
+            painter.line_segment(
+                [
+                    close_rect.center() - vec2(arm, arm),
+                    close_rect.center() + vec2(arm, arm),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    close_rect.center() + vec2(arm, -arm),
+                    close_rect.center() + vec2(-arm, arm),
+                ],
+                stroke,
+            );
+            // «Закрепить» — светлая кнопка с текстом.
+            painter.rect_filled(
+                pin_rect,
+                egui::CornerRadius::ZERO,
+                Color32::from_rgba_unmultiplied(200, 205, 215, if pin.hovered() { 245 } else { 210 }),
+            );
+            painter.text(
+                pin_rect.center(),
+                Align2::CENTER_CENTER,
+                "Закрепить",
+                FontId::proportional(10.0),
+                Color32::from_rgb(20, 20, 24),
+            );
+
+            if pin.clicked() {
+                set_passthrough(store, true);
+                ctx.request_repaint();
+            }
+            if close.clicked() {
+                close_clicked = true;
+            }
+            // Козырёк тащит окно; кнопки перекрывают перетаскивание.
+            if drag.drag_started() && !pin.hovered() && !close.hovered() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+        });
+    close_clicked
 }
 
 /// Переключить сквозной клик игрового HUD и сохранить настройку.
@@ -583,22 +742,28 @@ fn set_opacity(store: &Arc<Store>, current: f32, delta: f32) {
     }
 }
 
-/// Сохранить позицию и размер окна перевода (только если они изменились).
+/// Сохранить размер окна перевода и (только на X11) его позицию.
+///
+/// На Wayland клиент не может ни узнать координаты своего окна, ни задать их,
+/// поэтому позиция в конфиг не пишется, а размер продолжает сохраняться
+/// (версия 0.95.3).
 fn persist_geometry(ctx: &egui::Context, store: &Arc<Store>, cfg: &Config) {
-    let (outer, inner) = ctx.input(|i| {
+    let (outer_pos, inner) = ctx.input(|i| {
         let viewport = i.viewport();
-        (viewport.outer_rect, viewport.inner_rect)
+        (
+            viewport.outer_rect.map(|rect| (rect.min.x, rect.min.y)),
+            viewport.inner_rect,
+        )
     });
-    let Some(outer) = outer else {
-        // Wayland не сообщает координаты окна — сохранять нечего.
-        return;
-    };
-    let pos = (outer.min.x, outer.min.y);
+    let pos = position_to_persist(is_wayland(), outer_pos);
     let size = inner.map(|rect| (rect.width(), rect.height()));
-    let pos_changed = cfg
-        .ui
-        .translation_window_pos
-        .is_none_or(|(x, y)| (x - pos.0).abs() > 0.5 || (y - pos.1).abs() > 0.5);
+    let pos_changed = match pos {
+        Some(pos) => cfg
+            .ui
+            .translation_window_pos
+            .is_none_or(|(x, y)| (x - pos.0).abs() > 0.5 || (y - pos.1).abs() > 0.5),
+        None => false,
+    };
     let size_changed = match (size, cfg.ui.translation_window_size) {
         (Some(a), Some(b)) => (a.0 - b.0).abs() > 0.5 || (a.1 - b.1).abs() > 0.5,
         (Some(_), None) => true,
@@ -608,7 +773,9 @@ fn persist_geometry(ctx: &egui::Context, store: &Arc<Store>, cfg: &Config) {
         return;
     }
     if let Err(e) = store.update(|c| {
-        c.ui.translation_window_pos = Some(pos);
+        if let Some(pos) = pos {
+            c.ui.translation_window_pos = Some(pos);
+        }
         if let Some(size) = size {
             c.ui.translation_window_size = Some(size);
         }
@@ -633,6 +800,70 @@ mod tests {
     fn popup_flag_is_result_popup() {
         assert_eq!(POPUP_FLAG, "--result-popup");
         assert_eq!(TITLE, "MST — перевод");
+    }
+
+    /// Козырёк HUD (0.95.3): высота 18–20 px, тайм-аут автовозврата 10 с,
+    /// заглушка «Ожидание перевода…».
+    #[test]
+    fn hud_handle_constants_match_the_spec() {
+        assert!(
+            (18.0..=20.0).contains(&HUD_HANDLE_HEIGHT),
+            "высота козырька {} px",
+            HUD_HANDLE_HEIGHT
+        );
+        assert_eq!(HUD_MOVE_TIMEOUT, Duration::from_secs(10));
+        assert!(RESULT_PLACEHOLDER.contains("Ожидание перевода"));
+        assert!(GAME_HINT.contains("Space"));
+    }
+
+    /// Автовозврат «Двигать HUD» в закреплённый режим: по отпусканию кнопки
+    /// мыши и по тайм-ауту без действий (чистая функция, версия 0.95.3).
+    #[test]
+    fn hud_move_auto_pins_on_release_or_timeout() {
+        let start = Instant::now();
+        let timeout = HUD_MOVE_TIMEOUT;
+        // Только что вошли в режим, кнопка не отпущена — ещё двигаем.
+        assert!(!hud_move_expired(Some(start), start, false, timeout));
+        assert!(!hud_move_expired(
+            Some(start),
+            start + Duration::from_secs(5),
+            false,
+            timeout
+        ));
+        // Отпустили кнопку мыши — сразу закрепляемся.
+        assert!(hud_move_expired(Some(start), start, true, timeout));
+        // Прошло 10 секунд без действий — закрепляемся автоматически.
+        assert!(hud_move_expired(
+            Some(start),
+            start + timeout,
+            false,
+            timeout
+        ));
+        assert!(hud_move_expired(
+            Some(start),
+            start + timeout + Duration::from_millis(1),
+            false,
+            timeout
+        ));
+        // Режим не включён — закреплять нечего.
+        assert!(!hud_move_expired(None, start, false, timeout));
+    }
+
+    /// Позиция окна сохраняется и восстанавливается только на X11; на Wayland
+    /// она не пишется в конфиг (версия 0.95.3).
+    #[test]
+    fn window_position_is_persisted_only_on_x11() {
+        assert_eq!(position_to_persist(false, Some((10.0, 20.0))), Some((10.0, 20.0)));
+        assert_eq!(position_to_persist(true, Some((10.0, 20.0))), None);
+        assert_eq!(position_to_persist(false, None), None);
+        assert_eq!(position_to_persist(true, None), None);
+        // Определение Wayland по окружению.
+        assert!(is_wayland_env(true, None));
+        assert!(is_wayland_env(true, Some("x11")));
+        assert!(is_wayland_env(false, Some("wayland")));
+        assert!(is_wayland_env(false, Some("Wayland")));
+        assert!(!is_wayland_env(false, Some("x11")));
+        assert!(!is_wayland_env(false, None));
     }
 
     /// Игровой режим (версия 0.95.2): HUD собран без заголовка и нижней панели,

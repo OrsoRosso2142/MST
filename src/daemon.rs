@@ -159,6 +159,7 @@ impl Daemon {
                 self.handle(command);
             }
             self.watch_result();
+            self.sync_result_window_visibility();
             std::thread::sleep(TICK);
         }
     }
@@ -197,6 +198,9 @@ impl Daemon {
             }
             Command::ConfigureShortcuts => self.shared.request_configure_shortcuts(),
             Command::CopyDone => self.shared.lock().copy_pending = false,
+            // Окно результата и режим «Двигать HUD» (версия 0.95.3).
+            Command::ToggleResultWindow => self.toggle_result_window(),
+            Command::HudMove => self.toggle_hud_move(),
             Command::Quit => self.quit_all(),
         }
     }
@@ -210,6 +214,98 @@ impl Daemon {
         }
         self.snip_started = Some(Instant::now());
         crate::snip::spawn_capture(self.shared.clone(), self.snip_tx.clone());
+    }
+
+    /// `--toggle-result-window`: показать или скрыть окно результата.
+    ///
+    /// Это команда «только видимость»: текст не передаётся, окно показывает
+    /// последний перевод (или заглушку «Ожидание перевода…»). Настройку
+    /// `ui.translation_window` меняет GUI (кнопка «Окно перевода»), чтобы она
+    /// оставалась «открывать ли окно при новом переводе».
+    fn toggle_result_window(&mut self) {
+        let running = {
+            let mut children = self
+                .children
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Children::running(&mut children.popup)
+        };
+        if running {
+            let mut children = self
+                .children
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(mut child) = children.popup.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            self.shared.lock().result_window_visible = false;
+            self.shared.set_status("Окно перевода скрыто");
+            tracing::info!("окно результата закрыто по команде --toggle-result-window");
+        } else {
+            self.show_result_popup();
+            self.shared.lock().result_window_visible = true;
+            self.shared.set_status("Окно перевода показано");
+            tracing::info!("окно результата открыто по команде --toggle-result-window");
+        }
+        self.shared.bump_hud_seq();
+        self.shared.wake_ui();
+    }
+
+    /// `--hud-move`: переключить режим «Двигать HUD» (сквозной клик).
+    ///
+    /// Флаг `ui.result_window_passthrough` общий для трея, кнопки тулбара и
+    /// пробела в окне перевода. В режиме перемещения (`false`) окно результата
+    /// при необходимости открывается, чтобы его можно было перетащить за
+    /// козырёк; сам режим автоматически возвращается в «закреплённый».
+    fn toggle_hud_move(&mut self) {
+        let mut next = false;
+        let result = self.store.update(|c| {
+            c.ui.result_window_passthrough = !c.ui.result_window_passthrough;
+            next = c.ui.result_window_passthrough;
+        });
+        match result {
+            Ok(()) => {
+                tracing::info!(passthrough = next, "режим «Двигать HUD» переключён");
+                self.shared.set_status(if next {
+                    "Окно перевода закреплено (сквозной клик включён)"
+                } else {
+                    "Двигать HUD: перетащите окно за козырёк, затем нажмите «Закрепить»"
+                });
+                if !next {
+                    // Входим в режим перемещения — окно должно быть на экране.
+                    let running = {
+                        let mut children = self
+                            .children
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        Children::running(&mut children.popup)
+                    };
+                    if !running {
+                        self.show_result_popup();
+                    }
+                }
+            }
+            Err(e) => tracing::warn!("режим «Двигать HUD» не сохранён: {e:#}"),
+        }
+        self.shared.bump_hud_seq();
+        self.shared.wake_ui();
+    }
+
+    /// Синхронизировать «окно результата открыто» с реальным дочерним
+    /// процессом (крестик `×`, падение процесса, `--toggle-result-window`).
+    fn sync_result_window_visibility(&self) {
+        let running = {
+            let mut children = self
+                .children
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Children::running(&mut children.popup)
+        };
+        let mut state = self.shared.lock();
+        if state.result_window_visible != running {
+            state.result_window_visible = running;
+        }
     }
 
     /// Готовый перевод: окно результата «MST — перевод» поверх всех окон и
@@ -240,12 +336,19 @@ impl Daemon {
                     .is_some_and(|text| !text.trim().is_empty())
             };
             if has_text {
-                // Копирует окно результата: только у GUI-процесса есть
-                // соединение с Wayland, чтобы владеть буфером обмена.
+                // Копирует окно MST (у GUI-процесса есть соединение с Wayland,
+                // чтобы владеть буфером обмена).
                 self.shared.lock().copy_pending = true;
             }
         }
-        self.show_result_popup();
+        // Настройка `ui.translation_window` = «открывать окно при новом
+        // переводе» (0.95.3). Если она выключена, окно само не появляется —
+        // его можно показать кнопкой «Окно перевода» или `--result-popup`.
+        if cfg.ui.translation_window {
+            self.show_result_popup();
+            self.shared.lock().result_window_visible = true;
+        }
+        self.shared.bump_hud_seq();
     }
 
     /// Открыть (или вывести на передний план) главное окно MST.

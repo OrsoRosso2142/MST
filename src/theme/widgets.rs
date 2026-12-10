@@ -180,6 +180,41 @@ pub fn button_enabled(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Re
     }
     response
 }
+/// Кнопка-переключатель в стиле Windows 2000 (версия 0.95.3).
+///
+/// В нажатом состоянии (`active == true`) рисуется вдавленной и с «липким»
+/// фоном, поэтому видно, что режим включён (например, кнопка «Окно перевода»
+/// в верхней панели главного окна).
+pub fn toggle_button(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    let font = TextStyle::Button.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
+    let padding = ui.spacing().button_padding;
+    let size = vec2(
+        galley.size().x + padding.x * 2.0,
+        galley.size().y + padding.y * 2.0,
+    )
+    .max(ui.spacing().interact_size);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let pressed = response.is_pointer_button_down_on() || active;
+        let painter = ui.painter();
+        // Включённый режим — светло-жёлтая «залипающая» подложка Win2000.
+        let fill = if active {
+            Color32::from_rgb(0xFF, 0xF8, 0xD0)
+        } else {
+            FACE
+        };
+        painter.rect_filled(rect, CornerRadius::ZERO, fill);
+        bevel(painter, rect, !pressed);
+        let offset = if pressed { vec2(1.0, 1.0) } else { Vec2::ZERO };
+        let pos = rect.center() - galley.size() * 0.5 + offset;
+        painter.galley(pos, galley, TEXT);
+    }
+    response
+}
+
 /// Классический чекбокс (белый вдавленный квадрат + галочка).
 pub fn checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> egui::Response {
     let font = TextStyle::Button.resolve(ui.style());
@@ -218,7 +253,7 @@ pub fn checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> egui::Res
 /// Классическая радиокнопка Windows 2000: круг с точкой и подписью.
 ///
 /// Используется для взаимоисключающего выбора (например, режим окна
-/// результата перевода: классический / игровой, версия 0.95.2).
+/// результата перевода: классический / игровой).
 pub fn radio(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response {
     let font = TextStyle::Button.resolve(ui.style());
     let galley = ui
@@ -257,7 +292,7 @@ pub fn radio(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response {
 ///
 /// Возвращает [`egui::Response`]; `response.changed()` — значение изменилось
 /// (шаг `step`, диапазон `range`). Используется для прозрачности окна
-/// результата перевода (20–100 %, версия 0.95.2).
+/// результата перевода (20–100 %).
 pub fn trackbar(
     ui: &mut egui::Ui,
     id_salt: &str,

@@ -49,12 +49,12 @@ pub const WINDOW_SIZE: (f32, f32) = (620.0, 600.0);
 pub const MIN_WINDOW_SIZE: (f32, f32) = (500.0, 460.0);
 
 /// Версия программы, отображаемая в заголовке окна и статус-баре.
-pub const VERSION_LABEL: &str = "0.95.2";
+pub const VERSION_LABEL: &str = "0.95.3";
 
 /// Отступ версии в статус-баре от треугольного ресайз-грипа (точки).
 ///
 /// Грип занимает правые `theme::RESIZE_GRIP` px, ещё 19 px — чёткий зазор,
-/// чтобы надпись `ver. 0.95.2` не упиралась в уголок окна.
+/// чтобы надпись `ver. 0.95.3` не упиралась в уголок окна.
 pub const STATUS_VERSION_GAP: f32 = 19.0;
 
 /// Родительская директория файла для кнопки «Открыть папку» в «О программе».
@@ -176,7 +176,9 @@ impl TranslatorApp {
             | Command::CheckProxy
             | Command::OcrRetry
             | Command::ConfigureShortcuts
-            | Command::CopyDone => {
+            | Command::CopyDone
+            | Command::ToggleResultWindow
+            | Command::HudMove => {
                 if !crate::ipc::send_command(&cmd) {
                     tracing::warn!(
                         command = cmd.as_str(),
@@ -586,9 +588,25 @@ impl eframe::App for TranslatorApp {
             self.handle_command(cmd, &ctx);
         }
         // Демон просит показать окно (клик по значку в трее, `--toggle`,
-        // `./MST_0.95` при уже открытом окне) — выводим его на передний план.
+        // `./MST_0.95.3` при уже открытом окне) — выводим его на передний план.
         if self.shared.take_main_focus() {
             self.show_window(&ctx);
+        }
+        // Автокопирование перевода области (0.95.3): если окно результата
+        // закрыто, копирует главное окно — у него тоже есть соединение с
+        // Wayland, чтобы владеть буфером обмена. Просьбу снимает `copy-done`.
+        let (copy_pending, copy_text) = {
+            let s = self.shared.lock();
+            (s.copy_pending, s.translation.clone().unwrap_or_default())
+        };
+        if copy_pending
+            && self.store.snapshot().ui.auto_copy_result
+            && !copy_text.trim().is_empty()
+        {
+            ctx.copy_text(copy_text);
+            let _ = crate::ipc::send_command(&Command::CopyDone);
+            self.shared.lock().copy_pending = false;
+            tracing::info!("перевод области скопирован в буфер обмена (главное окно)");
         }
         // Системное закрытие (Alt+F4 / кнопка ОС / крестик `×`) перехватываем
         // и показываем диалог; окно завершается только после подтверждения.
@@ -620,11 +638,11 @@ impl eframe::App for TranslatorApp {
 mod tests {
     use super::*;
 
-    /// Версия `0.95.2` отображается в заголовке окна и в статус-баре, а отступ
-    /// надписи `ver. 0.95.2` от ресайз-грипа — 18–20 px.
+    /// Версия `0.95.3` отображается в заголовке окна и в статус-баре, а отступ
+    /// надписи `ver. 0.95.3` от ресайз-грипа — 18–20 px.
     #[test]
-    fn version_and_status_bar_spacing_match_0_95_2() {
-        assert_eq!(VERSION_LABEL, "0.95.2");
+    fn version_and_status_bar_spacing_match_0_95_3() {
+        assert_eq!(VERSION_LABEL, "0.95.3");
         assert!(
             (18.0..=20.0).contains(&STATUS_VERSION_GAP),
             "отступ {} px вне диапазона 18–20",

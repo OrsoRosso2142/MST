@@ -2,7 +2,7 @@
 //!
 //! Значок MST в трее KDE Plasma: левый клик открывает/показывает главное окно
 //! (`show-main`), меню повторяет действия «Перевести область экрана…»,
-//! «Открыть MST», «Сквозной клик окна перевода» (игровой HUD, версия 0.95.2) и
+//! «Открыть MST», «Сквозной клик окна перевода» (игровой HUD) и
 //! «Выход». Трей живёт в фоновом демоне и работает, даже если главное окно
 //! выгружено.
 
@@ -57,7 +57,7 @@ impl Tray for TrayHandler {
             }
             .into()
         };
-        // Сквозной клик игрового HUD переключается прямо из трея (0.95.2):
+        // Сквозной клик игрового HUD переключается прямо из трея:
         // окно результата подхватывает настройку по `mtime` конфига.
         let passthrough = self.store.snapshot().ui.result_window_passthrough;
         let passthrough_item: MenuItem<TrayHandler> = CheckmarkItem {
@@ -76,14 +76,31 @@ impl Tray for TrayHandler {
             ..Default::default()
         }
         .into();
-        vec![
+        let mut items: Vec<MenuItem<TrayHandler>> = vec![
             item("Перевести область экрана…", Command::SnipTranslate),
             item("Открыть MST", Command::ShowMain),
             MenuItem::Separator,
-            passthrough_item,
-            MenuItem::Separator,
-            item("Выход", Command::Quit),
-        ]
+        ];
+        // Режим «Двигать HUD» (версия 0.95.3): та же команда `--hud-move`, что
+        // и из системного сочетания KDE. Подпись показывает, что произойдёт.
+        let passthrough_on = self
+            .store
+            .snapshot()
+            .ui
+            .result_window_passthrough;
+        items.push(item(
+            if passthrough_on {
+                "Двигать HUD"
+            } else {
+                "Закрепить HUD"
+            },
+            Command::HudMove,
+        ));
+        // Сквозной клик тоже переключается из трея.
+        items.push(passthrough_item);
+        items.push(MenuItem::Separator);
+        items.push(item("Выход", Command::Quit));
+        items
     }
 }
 

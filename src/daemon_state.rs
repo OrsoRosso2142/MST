@@ -71,6 +71,10 @@ pub struct Snapshot {
     /// Счётчики «показать окно результата» / «показать главное окно».
     pub result_focus_seq: u64,
     pub main_focus_seq: u64,
+    /// Окно результата перевода сейчас открыто (0.95.3).
+    pub result_window_visible: bool,
+    /// Счётчик запросов немедленной перерисовки окна результата (0.95.3).
+    pub hud_seq: u64,
 }
 
 impl Snapshot {
@@ -101,6 +105,8 @@ impl Snapshot {
             copy_pending: s.copy_pending,
             result_focus_seq: s.result_focus_seq,
             main_focus_seq: s.main_focus_seq,
+            result_window_visible: s.result_window_visible,
+            hud_seq: s.hud_seq,
         }
     }
 
@@ -129,6 +135,8 @@ impl Snapshot {
         s.copy_pending = self.copy_pending;
         s.result_focus_seq = self.result_focus_seq;
         s.main_focus_seq = self.main_focus_seq;
+        s.result_window_visible = self.result_window_visible;
+        s.hud_seq = self.hud_seq;
     }
 
     /// Записать снимок в `path` (атомарно: `tmp` + `rename`).

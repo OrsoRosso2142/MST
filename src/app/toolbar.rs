@@ -264,6 +264,8 @@ impl TranslatorApp {
                     ui.spinner();
                 }
                 self.draw_engine_picker(ui, cfg);
+                // Кнопки окна результата перевода (0.95.3).
+                self.draw_result_window_buttons(ui, cfg);
             });
             // Статус идёт отдельной строкой, чтобы селектор провайдера не
             // сдвигал его и не обрезался правым краем окна.
@@ -282,6 +284,52 @@ impl TranslatorApp {
                 });
             }
         });
+    }
+
+    /// Кнопки окна результата перевода в верхней панели (версия 0.95.3).
+    ///
+    /// * **«Окно перевода»** — переключатель видимости: нажатый вид означает,
+    ///   что окно «MST — перевод» реально открыто (`shared.result_window_visible`
+    ///   из демона). Один клик показывает окно и включает настройку
+    ///   `ui.translation_window` («открывать при новом переводе»), второй —
+    ///   скрывает окно и выключает настройку.
+    /// * **«Сквозной клик»** — только в игровом режиме: переключает
+    ///   `ui.result_window_passthrough`, чтобы перетащить HUD за козырёк.
+    fn draw_result_window_buttons(&mut self, ui: &mut egui::Ui, cfg: &Config) {
+        let visible = self.shared.lock().result_window_visible;
+        if theme::tooltip(
+            theme::toggle_button(ui, "Окно перевода", visible),
+            "Показать или скрыть отдельное окно результата перевода",
+        )
+        .clicked()
+        {
+            if !crate::ipc::send_command(&Command::ToggleResultWindow) {
+                tracing::warn!("toggle-result-window не доставлен: mst.sock не отвечает");
+            }
+            let next = !visible;
+            // Настройка «открывать окно при новом переводе» следует за кнопкой.
+            self.save_ui(|c| c.translation_window = next);
+            self.shared.set_status(if next {
+                "Окно перевода открыто (будет открываться и при новом переводе)"
+            } else {
+                "Окно перевода скрыто (автопоказ выключен)"
+            });
+            ui.ctx().request_repaint();
+        }
+        if cfg.ui.result_window_game_mode
+            && theme::tooltip(
+                theme::toggle_button(
+                    ui,
+                    "Сквозной клик",
+                    cfg.ui.result_window_passthrough,
+                ),
+                "Отключить сквозной клик, чтобы перетащить игровое окно за верхний козырёк",
+            )
+            .clicked()
+            && !crate::ipc::send_command(&Command::HudMove)
+        {
+            tracing::warn!("hud-move не доставлен: mst.sock не отвечает");
+        }
     }
 
     /// Быстрый выбор провайдера перевода в верхней панели (версия 0.95.1).

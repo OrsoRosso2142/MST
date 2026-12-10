@@ -617,7 +617,7 @@ impl TranslatorApp {
             }
         });
 
-        // Окно результата: классический Win2000 или игровой HUD (0.95.2).
+        // Окно результата: классический Win2000 или игровой HUD.
         theme::group_box(ui, "Окно результата перевода", |ui| {
             let game_mode = cfg.ui.result_window_game_mode;
             ui.label("Режим окна «MST — перевод»:");
@@ -669,7 +669,7 @@ impl TranslatorApp {
             {
                 self.save_ui(|c| c.result_window_passthrough = passthrough);
             }
-            // Прозрачность окна результата: ползунок 20–100 % (0.95.2).
+            // Прозрачность окна результата: ползунок 20–100 %.
             ui.horizontal(|ui| {
                 ui.label("Прозрачность:");
                 let mut percent = (clamp_opacity(cfg.ui.translation_window_opacity) * 100.0)
@@ -698,6 +698,16 @@ impl TranslatorApp {
             } else {
                 "Классический режим: окно Windows 2000 с заголовком, рамкой и нижней панелью."
             });
+            // Ограничение Wayland: позицию окна клиент не знает и не задаёт
+            // (версия 0.95.3).
+            if crate::translation_window::is_wayland() {
+                ui.add(egui::Label::new(
+                    "Wayland: позиция окна перевода не сохраняется — задайте правило окна \
+                     KWin (Системные настройки → Правила окон → «MST — перевод» → \
+                     «Положение» → «Применить сначала»).",
+                )
+                .wrap());
+            }
         });
 
         theme::group_box(ui, "Прочее", |ui| {

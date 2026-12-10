@@ -1,6 +1,6 @@
 [package]
 name = "MST"
-version = "0.95.2"
+version = "0.95.3"
 edition = "2024"
 rust-version = "1.92"
 description = "MST — экранный переводчик: фоновый демон (RapidOCR + перевод) и независимые окна"

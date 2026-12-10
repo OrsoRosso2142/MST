@@ -60,6 +60,12 @@ pub enum Command {
     ConfigureShortcuts,
     /// Готовый перевод скопирован в буфер обмена GUI-процессом.
     CopyDone,
+    /// Показать / скрыть окно результата перевода без передачи текста
+    /// (`--toggle-result-window`, версия 0.95.3).
+    ToggleResultWindow,
+    /// Переключить режим «Двигать HUD» (сквозной клик) окна перевода
+    /// (`--hud-move`, версия 0.95.3).
+    HudMove,
     /// Выход.
     Quit,
 }
@@ -98,6 +104,8 @@ impl Command {
             "ocr-retry" => Some(Command::OcrRetry),
             "configure-shortcuts" => Some(Command::ConfigureShortcuts),
             "copy-done" => Some(Command::CopyDone),
+            "toggle-result-window" => Some(Command::ToggleResultWindow),
+            "hud-move" => Some(Command::HudMove),
             "quit" => Some(Command::Quit),
             _ => None,
         }
@@ -116,6 +124,8 @@ impl Command {
             Command::OcrRetry => "ocr-retry",
             Command::ConfigureShortcuts => "configure-shortcuts",
             Command::CopyDone => "copy-done",
+            Command::ToggleResultWindow => "toggle-result-window",
+            Command::HudMove => "hud-move",
             Command::Quit => "quit",
         }
     }
@@ -215,6 +225,15 @@ pub struct State {
     pub result_focus_seq: u64,
     /// Счётчик запросов фокуса главного окна (демон → GUI-процесс, 0.95).
     pub main_focus_seq: u64,
+    /// Окно результата перевода реально открыто сейчас (демон → GUI, 0.95.3).
+    ///
+    /// Отдельно от настройки `cfg.ui.translation_window` («открывать ли окно
+    /// автоматически при новом переводе»): кнопка «Окно перевода» в тулбаре
+    /// показывает фактическое состояние окна.
+    pub result_window_visible: bool,
+    /// Счётчик запросов немедленной перерисовки окна результата
+    /// (`--hud-move`, `--toggle-result-window`, версия 0.95.3).
+    pub hud_seq: u64,
     /// Идёт снимок области / распознавание / перевод (кнопка и статус).
     pub snip_active: bool,
     /// Исходный текст для перевода (OCR снимка или ввод пользователя).
@@ -266,6 +285,8 @@ impl Default for State {
             copy_pending: false,
             result_focus_seq: 0,
             main_focus_seq: 0,
+            result_window_visible: false,
+            hud_seq: 0,
             snip_active: false,
             manual_source: String::new(),
             manual_result: None,
@@ -471,6 +492,17 @@ impl Shared {
         s.main_focus_seq = s.main_focus_seq.wrapping_add(1);
     }
 
+    /// Попросить окно результата немедленно перерисоваться (0.95.3).
+    ///
+    /// Команды `--hud-move` и `--toggle-result-window` приходят в демон из
+    /// другого процесса; окно узнаёт о них через снимок состояния
+    /// (`mst-state.json`) и должно перерисоваться сразу, не дожидаясь
+    /// следующего 200-мс кадра.
+    pub fn bump_hud_seq(&self) {
+        let mut s = self.lock();
+        s.hud_seq = s.hud_seq.wrapping_add(1);
+    }
+
     /// Попросить вывести окно результата на передний план.
     pub fn request_translation_focus(&self) {
         self.lock().translation_focus = true;
@@ -547,6 +579,8 @@ mod tests {
             Command::OcrRetry,
             Command::ConfigureShortcuts,
             Command::CopyDone,
+            Command::ToggleResultWindow,
+            Command::HudMove,
             Command::Quit,
         ] {
             assert_eq!(Command::parse(&cmd.to_wire()), Some(cmd.clone()));
@@ -580,6 +614,41 @@ mod tests {
     fn show_main_command_is_recognised() {
         assert_eq!(Command::parse("show-main\n"), Some(Command::ShowMain));
         assert_eq!(Command::ShowMain.to_wire(), "show-main");
+    }
+
+    /// Команды 0.95.3: `--toggle-result-window` и `--hud-move` ходят по тому же
+    /// сокету `mst.sock`, что и остальные команды.
+    #[test]
+    fn result_window_and_hud_move_commands_are_recognised() {
+        assert_eq!(
+            Command::parse("toggle-result-window\n"),
+            Some(Command::ToggleResultWindow)
+        );
+        assert_eq!(Command::parse("hud-move\n"), Some(Command::HudMove));
+        assert_eq!(Command::ToggleResultWindow.to_wire(), "toggle-result-window");
+        assert_eq!(Command::HudMove.to_wire(), "hud-move");
+        assert_eq!(Command::ToggleResultWindow.as_str(), "toggle-result-window");
+        assert_eq!(Command::HudMove.as_str(), "hud-move");
+    }
+
+    /// Видимость окна результата (`shared`) отдельна от настройки
+    /// `cfg.ui.translation_window`: окно может быть открыто, когда автопоказ
+    /// выключен, и наоборот (версия 0.95.3).
+    #[test]
+    fn result_window_visibility_is_separate_from_the_auto_open_setting() {
+        let shared = Shared::new();
+        let cfg = crate::config::Config::default();
+        // Настройка автопоказа по умолчанию выключена…
+        assert!(!cfg.ui.translation_window);
+        // …но окно может быть открыто прямо сейчас.
+        shared.lock().result_window_visible = true;
+        assert!(shared.lock().result_window_visible);
+        assert_eq!(shared.lock().hud_seq, 0);
+        // Счётчик перерисовки HUD монотонно растёт по командам 0.95.3.
+        shared.bump_hud_seq();
+        assert_eq!(shared.lock().hud_seq, 1);
+        shared.bump_hud_seq();
+        assert_eq!(shared.lock().hud_seq, 2);
     }
 
     /// Разовый перевод области: одиночная команда `snip-translate`.
