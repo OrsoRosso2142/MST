@@ -1,0 +1,15 @@
+wine_tahoma.ttf — свободный шрифт проекта WineHQ
+=================================================
+
+Файл `wine_tahoma.ttf` — это `tahoma.ttf` из официального репозитория WineHQ
+(https://gitlab.winehq.org/wine/wine/-/raw/master/fonts/tahoma.ttf), свободная
+метрически совместимая замена проприетарной Tahoma с поддержкой кириллицы.
+
+Проект Wine распространяется на условиях GNU Lesser General Public License
+версии 2.1 (GNU LGPL-2.1): https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html
+Текст лицензии также входит в исходники WineHQ (файл COPYING.LIB).
+
+Шрифт используется в MST (Mishenkin Screen Translator) как шрифт интерфейса и
+встроен в бинарник через `include_bytes!`, поэтому исходный файл не
+модифицируется. Проприетарные шрифты Microsoft в репозитории и релизах MST
+не поставляются.

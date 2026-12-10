@@ -5,6 +5,11 @@
 //! (инвертированные фаски). Здесь собраны палитра, загрузка шрифта и
 //! небольшие виджеты, которые рисуют такие фаски вручную — egui по умолчанию
 //! рисует современные скруглённые формы.
+//!
+//! Шрифт интерфейса — **свободный Wine Tahoma** (GNU LGPL-2.1, проект WineHQ):
+//! он совместим по метрикам с Tahoma и поддерживает кириллицу. Копия лежит в
+//! `assets/fonts/wine_tahoma.ttf` и дополнительно встроена в бинарник через
+//! [`BUNDLED_FONT_BYTES`], поэтому MST рисуется им даже без папки `assets`.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -50,9 +55,21 @@ pub const MENU_HILIGHT: Color32 = TITLE_ACTIVE_LEFT;
 /// Классический тёмно-красный цвет сообщений об ошибках.
 pub const ERROR_TEXT: Color32 = Color32::from_rgb(0x80, 0x00, 0x00);
 
-/// Имена шрифтов в порядке приоритета: Tahoma, затем безопасные fallback-и с
-/// поддержкой кириллицы и латиницы.
-pub const FONT_PRIORITY: [&str; 4] = [
+/// Имя свободного шрифта Wine Tahoma из комплекта MST (GNU LGPL-2.1).
+pub const BUNDLED_FONT_NAME: &str = "wine_tahoma.ttf";
+
+/// Встроенная копия свободного шрифта **Wine Tahoma** (GNU LGPL-2.1, WineHQ).
+///
+/// `include_bytes!` кладёт шрифт прямо в бинарник: даже одиночный файл
+/// `MST_0.96` без папки `assets` рисует интерфейс свободным Tahoma-совместимым
+/// шрифтом с поддержкой кириллицы.
+pub const BUNDLED_FONT_BYTES: &[u8] = include_bytes!("../../assets/fonts/wine_tahoma.ttf");
+
+/// Имена шрифтов в порядке приоритета: свободный Wine Tahoma из комплекта MST,
+/// затем установленный в системе Tahoma (если пользователь поставил его сам),
+/// затем безопасные fallback-и с поддержкой кириллицы и латиницы.
+pub const FONT_PRIORITY: [&str; 5] = [
+    BUNDLED_FONT_NAME,
     "tahoma.ttf",
     "tahomabd.ttf",
     "DejaVuSans.ttf",
@@ -71,8 +88,9 @@ pub fn with_alpha(color: Color32, alpha: f32) -> Color32 {
 
 /// Каталоги `assets/fonts` рядом с запущенным бинарником и в рабочей директории.
 ///
-/// Они проверяются первыми: `assets/fonts/tahoma.ttf` из поставки MST имеет
-/// приоритет над системными шрифтами (версия 0.81).
+/// Они проверяются первыми: `assets/fonts/wine_tahoma.ttf` из поставки MST
+/// (свободный шрифт Wine Tahoma, LGPL-2.1) имеет приоритет над системными
+/// шрифтами (версия 0.81; имя файла — с 0.96).
 pub fn asset_font_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Ok(exe) = std::env::current_exe()
@@ -170,16 +188,18 @@ pub fn find_font_file_in(dirs: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
-/// Найти `tahoma.ttf` (или fallback) в системе. `MST_FONT_PATH` переопределяет
-/// поиск (полезно для тестов и для шрифта, положенного рядом с программой).
+/// Найти шрифт интерфейса (или fallback) в системе. `MST_FONT_PATH`
+/// переопределяет поиск (полезно для тестов и для шрифта, положенного рядом с
+/// программой).
 ///
-/// Порядок (версия 0.81):
-/// 1. `assets/fonts/tahoma.ttf` рядом с бинарником или в рабочем каталоге;
-/// 2. `~/.local/share/fonts/tahoma/tahoma.ttf`, `~/.local/share/fonts/tahoma.ttf`,
+/// Порядок (имя комплекта — `wine_tahoma.ttf`, версия 0.96):
+/// 1. `assets/fonts/wine_tahoma.ttf` рядом с бинарником или в рабочем каталоге,
+///    затем `tahoma.ttf`/`tahomabd.ttf` (если пользователь положил их сам);
+/// 2. `~/.local/share/fonts/tahoma/wine_tahoma.ttf`, `…/tahoma.ttf`,
 ///    `~/.fonts`;
 /// 3. системные каталоги через `fc-match Tahoma` и `/usr/share/fonts`;
 /// 4. fallback `DejaVuSans.ttf` / `LiberationSans-Regular.ttf`, иначе
-///    встроенные шрифты egui.
+///    встроенная копия Wine Tahoma ([`BUNDLED_FONT_BYTES`]) в `install_fonts`.
 pub fn find_font_file() -> Option<PathBuf> {
     if let Some(custom) = std::env::var_os("MST_FONT_PATH") {
         let path = PathBuf::from(custom);
@@ -188,8 +208,8 @@ pub fn find_font_file() -> Option<PathBuf> {
         }
     }
 
-    // 1. Шрифт из комплекта MST: assets/fonts рядом с бинарником или в cwd.
-    for name in ["tahoma.ttf", "tahomabd.ttf"] {
+    // 1. Шрифт из комплекта MST: `wine_tahoma.ttf` рядом с бинарником или в cwd.
+    for name in [BUNDLED_FONT_NAME, "tahoma.ttf", "tahomabd.ttf"] {
         let candidates: Vec<PathBuf> = asset_font_dirs()
             .iter()
             .map(|dir| dir.join(name))
@@ -201,7 +221,7 @@ pub fn find_font_file() -> Option<PathBuf> {
 
     // 2. Пользовательский Tahoma (~/.local/share/fonts/tahoma/…).
     let user_dirs = user_font_dirs();
-    for name in ["tahoma.ttf", "tahomabd.ttf"] {
+    for name in [BUNDLED_FONT_NAME, "tahoma.ttf", "tahomabd.ttf"] {
         if let Some(found) = find_font_file_named_in(&user_dirs, name) {
             return Some(found);
         }
@@ -256,15 +276,29 @@ fn find_file_named(dir: &Path, name: &str, depth: usize, max_depth: usize) -> Op
         .find_map(|sub| find_file_named(sub, name, depth + 1, max_depth))
 }
 
-/// Установить Tahoma (или fallback) как основной шрифт интерфейса.
+/// Установить Tahoma (Wine Tahoma или fallback) как основной шрифт интерфейса.
 ///
-/// Возвращает путь к использованному файлу (`None` — остались встроенные
-/// шрифты egui). Базовые шрифты остаются в списке fallback-ов, поэтому
-/// эмодзи и редкие глифы продолжают отображаться.
+/// Источники по порядку: файл из [`find_font_file`] (комплект
+/// `assets/fonts/wine_tahoma.ttf`, пользовательский или системный Tahoma,
+/// резервные DejaVu/Liberation), затем — **встроенная копия** свободного Wine
+/// Tahoma ([`BUNDLED_FONT_BYTES`]). Поэтому `Some(...)` возвращается всегда, и
+/// интерфейс никогда не падает на встроенные шрифты egui без Tahoma.
+/// Базовые шрифты egui остаются в fallback-ах, чтобы отображались эмодзи и
+/// редкие глифы.
 pub fn install_fonts(ctx: &egui::Context) -> Option<String> {
-    let path = find_font_file()?;
-    let bytes = std::fs::read(&path).ok()?;
-    let name = "MST-Tahoma".to_owned();
+    let (bytes, source) = match find_font_file().and_then(|path| {
+        std::fs::read(&path)
+            .ok()
+            .map(|bytes| (bytes, path.display().to_string()))
+    }) {
+        Some(found) => found,
+        // Одиночный бинарник без папки assets: берём встроенный Wine Tahoma.
+        None => (
+            BUNDLED_FONT_BYTES.to_vec(),
+            format!("{BUNDLED_FONT_NAME} (встроенный, LGPL-2.1)"),
+        ),
+    };
+    let name = "MST-WineTahoma".to_owned();
     let mut fonts = FontDefinitions::default();
     fonts
         .font_data
@@ -275,8 +309,8 @@ pub fn install_fonts(ctx: &egui::Context) -> Option<String> {
         .or_default()
         .insert(0, name);
     ctx.set_fonts(fonts);
-    tracing::info!(font = %path.display(), "установлен шрифт интерфейса");
-    Some(path.display().to_string())
+    tracing::info!(font = %source, "установлен свободный шрифт интерфейса Wine Tahoma");
+    Some(source)
 }
 
 /// Применить классическую тему и кегль основного текста.
@@ -414,30 +448,63 @@ mod tests {
     use super::*;
     use eframe::egui::{Pos2, Sense, Vec2};
 
+    /// Свободный Wine Tahoma из комплекта MST идёт первым, затем системный
+    /// Tahoma пользователя и безопасные fallback-и (версия 0.96).
     #[test]
-    fn font_priority_starts_with_tahoma() {
-        assert_eq!(FONT_PRIORITY[0], "tahoma.ttf");
+    fn font_priority_starts_with_bundled_wine_tahoma() {
+        assert_eq!(BUNDLED_FONT_NAME, "wine_tahoma.ttf");
+        assert_eq!(FONT_PRIORITY[0], BUNDLED_FONT_NAME);
+        assert_eq!(FONT_PRIORITY[1], "tahoma.ttf");
+        assert!(FONT_PRIORITY.contains(&"tahomabd.ttf"));
         assert!(FONT_PRIORITY.contains(&"DejaVuSans.ttf"));
         assert!(FONT_PRIORITY.contains(&"LiberationSans-Regular.ttf"));
     }
 
+    /// Встроенная копия — валидный TrueType-шрифт, а не HTML-страница ошибки:
+    /// магия `0x00010000`, таблица `glyf` и заметный размер (Wine Tahoma).
     #[test]
-    fn font_search_prefers_tahoma_over_fallback_in_same_dir() {
+    fn bundled_wine_tahoma_is_a_valid_ttf() {
+        assert!(
+            BUNDLED_FONT_BYTES.len() > 100_000,
+            "размер встроенного шрифта {} байт",
+            BUNDLED_FONT_BYTES.len()
+        );
+        assert_eq!(
+            &BUNDLED_FONT_BYTES[..4],
+            &[0x00, 0x01, 0x00, 0x00],
+            "встроенный файл не является TrueType-шрифтом"
+        );
+        let head = String::from_utf8_lossy(&BUNDLED_FONT_BYTES[..64]).to_lowercase();
+        assert!(
+            !head.contains("<!doctype") && !head.contains("<html"),
+            "вместо шрифта встроена HTML-страница"
+        );
+        // Каталог таблиц TTF лежит в первых 1 КБ — там обязательна `glyf`.
+        let tables = &BUNDLED_FONT_BYTES[..1024.min(BUNDLED_FONT_BYTES.len())];
+        assert!(
+            tables.windows(4).any(|window| window == b"glyf"),
+            "в TrueType-шрифте нет таблицы glyf"
+        );
+    }
+
+    #[test]
+    fn font_search_prefers_wine_tahoma_over_fallback_in_same_dir() {
         let base = std::env::temp_dir().join("mst-theme-font-test");
+        let _ = std::fs::remove_dir_all(&base);
         let sub = base.join("truetype/fonts");
         std::fs::create_dir_all(&sub).unwrap();
         for name in FONT_PRIORITY {
             std::fs::write(sub.join(name), b"fake-font").unwrap();
         }
         let found = find_font_file_in(std::slice::from_ref(&base)).expect("font found");
-        assert!(found.ends_with("tahoma.ttf"), "found {found:?}");
+        assert!(found.ends_with(BUNDLED_FONT_NAME), "found {found:?}");
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Функция выбора находит `tahoma.ttf` по заданному пути и пропускает
-    /// отсутствующие кандидаты (версия 0.81).
+    /// Функция выбора находит `wine_tahoma.ttf` по заданному пути и пропускает
+    /// отсутствующие кандидаты (версия 0.81; имя файла — с 0.96).
     #[test]
-    fn first_existing_font_finds_tahoma_and_skips_missing_paths() {
+    fn first_existing_font_finds_wine_tahoma_and_skips_missing_paths() {
         let base = std::env::temp_dir().join(format!(
             "mst-font-first-{}-{}",
             std::process::id(),
@@ -447,8 +514,8 @@ mod tests {
                 .unwrap_or(0)
         ));
         std::fs::create_dir_all(&base).unwrap();
-        let tahoma = base.join("tahoma.ttf");
-        std::fs::write(&tahoma, b"fake-tahoma").unwrap();
+        let tahoma = base.join(BUNDLED_FONT_NAME);
+        std::fs::write(&tahoma, b"fake-wine-tahoma").unwrap();
 
         let candidates = [
             base.join("missing.ttf"),
@@ -457,21 +524,21 @@ mod tests {
         ];
         assert_eq!(first_existing_font(&candidates), Some(tahoma.clone()));
 
-        // Если Tahoma нет, первый существующий fallback находится корректно.
+        // Если Wine Tahoma нет, первый существующий fallback находится корректно.
         let fallback = base.join("DejaVuSans.ttf");
         std::fs::write(&fallback, b"fake-dejavu").unwrap();
         assert_eq!(
             first_existing_font(&[base.join("missing.ttf"), fallback.clone()]),
             Some(fallback)
         );
-        // Совсем нет файлов — None (в приложении остаётся встроенный egui-шрифт).
+        // Совсем нет файлов — None (тогда `install_fonts` берёт встроенный Wine Tahoma).
         assert_eq!(first_existing_font(&[base.join("absent.ttf")]), None);
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    /// Если `tahoma.ttf` отсутствует, поиск откатывается на DejaVuSans.ttf.
+    /// Если `wine_tahoma.ttf` отсутствует, поиск откатывается на DejaVuSans.ttf.
     #[test]
-    fn font_search_falls_back_when_tahoma_is_absent() {
+    fn font_search_falls_back_when_wine_tahoma_is_absent() {
         let base = std::env::temp_dir().join(format!(
             "mst-font-fallback-{}-{}",
             std::process::id(),
