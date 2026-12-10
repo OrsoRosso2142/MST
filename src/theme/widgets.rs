@@ -685,7 +685,7 @@ pub fn combo_response<'a>(
         .show(|ui| {
             ui.set_min_width(ui.available_width());
             let scroll_id = format!("mst-combo-scroll-{id_salt}");
-            scroll_area(ui, &scroll_id, Some(COMBO_MAX_HEIGHT), false, |ui| {
+            let _ = scroll_area(ui, &scroll_id, Some(COMBO_MAX_HEIGHT), false, |ui| {
                 for (code, label) in options {
                     if ui.selectable_label(false, *label).clicked() {
                         picked = Some(*code);

@@ -38,7 +38,7 @@ impl TranslatorApp {
                     }
                 });
                 theme::separator(ui);
-                theme::scroll_area(ui, "mst-settings-scroll", Some(380.0), false, |ui| {
+                let _ = theme::scroll_area(ui, "mst-settings-scroll", Some(380.0), false, |ui| {
                     match tab {
                         SettingsTab::Ocr => self.settings_ocr(ui, cfg),
                         SettingsTab::Translate => {

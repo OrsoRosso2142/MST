@@ -444,9 +444,15 @@ fn draw_classic(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>) {
                 ui.id().with("mst-translation-drag"),
                 egui::Sense::click_and_drag(),
             );
+            // Полоса прокрутки создаёт свои интерактивные области уже после
+            // `mst-translation-drag` (более поздние виджеты egui перехватывают
+            // мышь первыми) и дополнительно возвращает свой прямоугольник:
+            // клик по бегунку, дорожке или стрелке никогда не тащит окно
+            // (версия 0.97.1).
+            let mut scrollbar: Option<egui::Rect> = None;
             theme::output_box_with_alpha(ui, opacity, |ui| {
                 ui.set_min_height((body_height - 8.0).max(10.0));
-                theme::scroll_area(
+                scrollbar = theme::scroll_area(
                     ui,
                     "mst-translation-window-scroll",
                     None,
@@ -461,7 +467,8 @@ fn draw_classic(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>) {
                     },
                 );
             });
-            if drag.drag_started() {
+            let over_scrollbar = scrollbar.is_some_and(|bar| ui.rect_contains_pointer(bar));
+            if drag.drag_started() && !over_scrollbar {
                 ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
             }
         });
@@ -603,8 +610,25 @@ fn draw_game(
         );
     }
 
+    // 1) Перетаскивание за любую свободную область окна (края заняты
+    //    растягиванием). Создаётся **до** содержимого: полоса прокрутки
+    //    `mst-game-scroll` регистрируется позже и потому перехватывает мышь
+    //    первой, а решение о начале перетаскивания принимается после отрисовки
+    //    (версия 0.97.1).
+    let mut drag_started = false;
+    if !passthrough {
+        let drag_area = outer.shrink(theme::RESIZE_BORDER.max(6.0));
+        let background = ui.interact(
+            drag_area,
+            ui.id().with("mst-hud-drag-all"),
+            egui::Sense::click_and_drag(),
+        );
+        drag_started = background.drag_started();
+    }
+
     // Текст перевода: верхний отступ всегда резервирует место под козырёк,
     // поэтому текст не прыгает при переключении режимов (0.95.4).
+    let mut scrollbar: Option<Rect> = None;
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.inner_margin(egui::Margin {
             left: 8,
@@ -630,20 +654,14 @@ fn draw_game(
                 body(ui);
             } else {
                 // Без сквозного клика длинный перевод можно листать мышью.
-                theme::scroll_area(ui, "mst-game-scroll", None, true, body);
+                scrollbar = theme::scroll_area(ui, "mst-game-scroll", None, true, body);
             }
         });
 
     if !passthrough {
-        // 1) Перетаскивание за любую свободную область окна (края заняты
-        //    растягиванием). Создаётся первым — приоритет ниже козырька.
-        let drag_area = outer.shrink(theme::RESIZE_BORDER.max(6.0));
-        let background = ui.interact(
-            drag_area,
-            ui.id().with("mst-hud-drag-all"),
-            egui::Sense::click_and_drag(),
-        );
-        if background.drag_started() {
+        // Клик по полосе прокрутки (бегунок, дорожка, стрелки) окно не тащит.
+        let over_scrollbar = scrollbar.is_some_and(|bar| ui.rect_contains_pointer(bar));
+        if drag_started && !over_scrollbar {
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
 

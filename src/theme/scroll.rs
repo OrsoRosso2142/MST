@@ -13,6 +13,8 @@ pub const SCROLLBAR_HANDLE_MIN: f32 = 20.0;
 pub const SCROLLBAR_ARROW: f32 = 16.0;
 /// Шаг прокрутки при клике по стрелке (точки).
 pub const SCROLL_STEP: f32 = 24.0;
+/// Доля видимой высоты, на которую прокручивает клик по дорожке (0.85).
+pub const SCROLL_PAGE: f32 = 0.85;
 /// Светло-серая дорожка прокрутки Win2000.
 pub const SCROLL_TRACK: Color32 = Color32::from_rgb(0xEF, 0xEF, 0xEF);
 /// Второй тон дорожки — лёгкая вдавленная грань у текста.
@@ -66,6 +68,36 @@ pub fn scroll_geometry(
     (up, down, track, thumb)
 }
 
+/// Дельта прокрутки при перетаскивании бегунка на `drag_dy` точек (0.97.1).
+///
+/// Свободная часть дорожки (`track_height - thumb_height`) отображается на всю
+/// доступную прокрутку (`content - viewport`), поэтому перетаскивание бегунка
+/// ровно на свободный ход дорожки прокручивает контент до конца. Вырожденные
+/// случаи (дорожка короче бегунка, контент целиком виден) дают `0.0`, а не
+/// деление на ноль и не `NaN`.
+pub fn scroll_drag_delta(
+    drag_dy: f32,
+    track_height: f32,
+    thumb_height: f32,
+    viewport: f32,
+    content: f32,
+) -> f32 {
+    let scrollable_track = (track_height - thumb_height).max(1.0);
+    let max_offset = (content - viewport).max(0.0);
+    drag_dy * (max_offset / scrollable_track)
+}
+
+/// Новое смещение прокрутки после клика по дорожке: страница `viewport * 0.85`.
+///
+/// `up = true` — клик выше бегунка (прокрутка вверх), `false` — ниже
+/// (прокрутка вниз). Результат всегда в диапазоне `0.0 ..= content - viewport`.
+pub fn scroll_page_offset(offset: f32, viewport: f32, content: f32, up: bool) -> f32 {
+    let max_offset = (content - viewport).max(0.0);
+    let page = viewport.max(0.0) * SCROLL_PAGE;
+    let next = if up { offset - page } else { offset + page };
+    next.clamp(0.0, max_offset)
+}
+
 /// Квадратная кнопка прокрутки с 3D-фаской и чёрной стрелкой `▲` / `▼`.
 pub fn scroll_arrow(painter: &egui::Painter, rect: Rect, pressed: bool, up: bool) {
     painter.rect_filled(rect, CornerRadius::ZERO, FACE);
@@ -91,7 +123,17 @@ pub fn scroll_arrow(painter: &egui::Painter, rect: Rect, pressed: bool, up: bool
     painter.add(egui::Shape::convex_polygon(points, TEXT, Stroke::NONE));
 }
 
-/// Нарисовать дорожку, стрелки и 3D-бегунок; вернуть шаг от нажатых стрелок.
+/// Нарисовать дорожку, стрелки и 3D-бегунок; вернуть новое смещение прокрутки.
+///
+/// Полоса полностью интерактивна (0.97.1):
+/// * `▲` / `▼` — шаг [`SCROLL_STEP`] за клик;
+/// * клик выше/ниже бегунка по дорожке — страница [`SCROLL_PAGE`] от видимой
+///   высоты ([`scroll_page_offset`]);
+/// * бегунок тянется мышью — смещение переводится в прокрутку контента через
+///   [`scroll_drag_delta`], так что полный ход дорожки прокручивает до конца.
+///
+/// Возвращает `Some(new_offset)`, если смещение нужно применить: вызывающий
+/// код передаёт его в `ScrollArea::vertical_scroll_offset` следующего кадра.
 fn paint_scrollbar(
     ui: &mut egui::Ui,
     id: egui::Id,
@@ -99,7 +141,7 @@ fn paint_scrollbar(
     offset: f32,
     viewport: f32,
     content: f32,
-) -> f32 {
+) -> Option<f32> {
     let (up, down, track, thumb) = scroll_geometry(bar, offset, viewport, content);
     let painter = ui.painter();
     // Дорожка: светло-серый Win2000 с лёгкой вдавленной гранью у текста.
@@ -112,6 +154,14 @@ fn paint_scrollbar(
     );
     let up_response = ui.interact(up, id.with("up"), Sense::click());
     let down_response = ui.interact(down, id.with("down"), Sense::click());
+    // Дорожка и бегунок интерактивны: дорожка — клик страницей, бегунок —
+    // перетаскивание. Бегунок регистрируется последним и потому лежит поверх
+    // дорожки, поэтому его захват мыши имеет приоритет.
+    let track_response = ui.interact(track, id.with("track"), Sense::click());
+    let thumb_response = ui.interact(thumb, id.with("thumb"), Sense::click_and_drag());
+    if thumb_response.hovered() || thumb_response.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    }
     scroll_arrow(painter, up, up_response.is_pointer_button_down_on(), true);
     scroll_arrow(
         painter,
@@ -119,51 +169,103 @@ fn paint_scrollbar(
         down_response.is_pointer_button_down_on(),
         false,
     );
-    // Бегунок: серый `#D4D0C8` с выпуклой двойной 3D-фаской.
+    // Бегунок: серый `#D4D0C8` с 3D-фаской; при захвате фаска вдавленная.
     painter.rect_filled(thumb, CornerRadius::ZERO, FACE);
-    bevel(painter, thumb, true);
-    let mut step = 0.0;
+    bevel(painter, thumb, !thumb_response.is_pointer_button_down_on());
+
+    let max_offset = (content - viewport).max(0.0);
+    let mut next: Option<f32> = None;
     if up_response.clicked() {
-        step -= SCROLL_STEP;
+        next = Some(offset - SCROLL_STEP);
     }
     if down_response.clicked() {
-        step += SCROLL_STEP;
+        next = Some(offset + SCROLL_STEP);
     }
-    step
+    if track_response.clicked()
+        && let Some(pos) = track_response.interact_pointer_pos()
+    {
+        if pos.y < thumb.top() {
+            next = Some(scroll_page_offset(offset, viewport, content, true));
+        } else if pos.y > thumb.bottom() {
+            next = Some(scroll_page_offset(offset, viewport, content, false));
+        }
+    }
+    if thumb_response.dragged() {
+        let delta = scroll_drag_delta(
+            thumb_response.drag_delta().y,
+            track.height(),
+            thumb.height(),
+            viewport,
+            content,
+        );
+        if delta != 0.0 {
+            next = Some(offset + delta);
+        }
+    }
+    next.map(|value| value.clamp(0.0, max_offset))
 }
 
 /// Область прокрутки с классической полосой Windows 2000.
 ///
-/// Поверх стандартной (но уже «сплошной», не плавающей) полосы egui рисуется
-/// фирменная дорожка, кнопки `▲` / `▼` и 3D-бегунок; клик по стрелке
-/// прокручивает содержимое на [`SCROLL_STEP`]. `fill` растягивает область на
-/// всё доступное место (`auto_shrink = false`), `max_height` ограничивает её.
+/// Встроенная полоса `egui` скрыта
+/// (`egui::scroll_area::ScrollBarVisibility::AlwaysHidden`): ту же полосу
+/// справа занимает собственная дорожка, кнопки `▲` / `▼` и 3D-бегунок, поэтому
+/// ни один виджет `egui` не перехватывает клики по полосе. Когда содержимое
+/// выше области, справа явно резервируется [`SCROLLBAR_WIDTH`] точек — текст не
+/// залезает под полосу прокрутки.
+///
+/// Полоса полностью интерактивна (0.97.1): стрелки прокручивают на
+/// [`SCROLL_STEP`], клик по дорожке — страницу [`SCROLL_PAGE`], бегунок
+/// перетаскивается мышью. Новое смещение применяется абсолютным значением
+/// через `ScrollArea::vertical_scroll_offset`, а прокрутка колёсиком мыши
+/// продолжает приходить из `output.state.offset.y`.
+///
+/// `fill` растягивает область на всё доступное место (`auto_shrink = false`),
+/// `max_height` ограничивает её. Возвращает прямоугольник нарисованной полосы
+/// прокрутки (`None`, если она не нужна) — по нему окна не начинают
+/// перетаскивание окна с полосы.
 pub fn scroll_area(
     ui: &mut egui::Ui,
     id_salt: &str,
     max_height: Option<f32>,
     fill: bool,
     add_contents: impl FnOnce(&mut egui::Ui),
-) {
+) -> Option<Rect> {
     let key = egui::Id::new(("mst-scroll", id_salt));
-    let step: f32 = ui.ctx().data(|d| d.get_temp(key.with("step")).unwrap_or(0.0));
-    let last: f32 = ui.ctx().data(|d| d.get_temp(key.with("offset")).unwrap_or(0.0));
+    // Нужна ли полоса, известно только после раскладки, поэтому резерв ширины
+    // берётся из прошлого кадра: ширина меняется на один кадр (как у анимаций
+    // egui), и сразу же запрашивается перерисовка.
+    let (pending, needed) = ui.ctx().data(|d| {
+        (
+            d.get_temp::<f32>(key.with("pending")),
+            d.get_temp::<bool>(key.with("needed")).unwrap_or(false),
+        )
+    });
 
-    let mut area = egui::ScrollArea::vertical().id_salt(id_salt);
+    let mut area = egui::ScrollArea::vertical()
+        .id_salt(id_salt)
+        // Стандартная полоса egui скрыта: иначе она занимает ту же полосу
+        // справа и перехватывает клики по нашему Win2000-скроллбару.
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden);
     if fill {
         area = area.auto_shrink([false, false]);
     }
     if let Some(height) = max_height {
         area = area.max_height(height);
     }
-    // Шаг от прошлого клика по стрелке применяется один раз и только к этой
-    // области (передаём абсолютное смещение, а не глобальную дельту прокрутки).
-    if step != 0.0 {
-        area = area.vertical_scroll_offset((last + step).max(0.0));
+    if needed {
+        // Резерв справа под полосу прокрутки: текст переносится до неё.
+        let width = (ui.available_width() - SCROLLBAR_WIDTH).max(SCROLLBAR_WIDTH);
+        area = area.max_width(width);
+    }
+    // Смещение от бегунка, дорожки или стрелок применяется один раз и только к
+    // этой области (передаём абсолютное значение, а не глобальную дельту).
+    if let Some(next) = pending {
+        area = area.vertical_scroll_offset(next.max(0.0));
     }
     let output = area.show(ui, add_contents);
     ui.ctx().data_mut(|d| {
-        let _ = d.remove_temp::<f32>(key.with("step"));
+        let _ = d.remove_temp::<f32>(key.with("pending"));
     });
     let offset = output.state.offset.y;
     ui.ctx()
@@ -171,19 +273,23 @@ pub fn scroll_area(
 
     let viewport = output.inner_rect;
     let content = output.content_size.y;
-    // Полоса нужна только когда содержимое выше области (и есть место под две
-    // квадратные кнопки-стрелки).
-    if content <= viewport.height() + 0.5 || viewport.height() <= SCROLLBAR_ARROW * 2.0 {
-        return;
+    // Полоса нужна только когда содержимое выше области.
+    let scrollable = content > viewport.height() + 0.5;
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(key.with("needed"), scrollable));
+    // ...и когда есть место под две квадратные кнопки-стрелки.
+    if !scrollable || viewport.height() <= SCROLLBAR_ARROW * 2.0 {
+        return None;
     }
     let bar = Rect::from_min_max(
         pos2(viewport.right(), viewport.top()),
         pos2(viewport.right() + SCROLLBAR_WIDTH, viewport.bottom()),
     );
-    let step = paint_scrollbar(ui, key, bar, offset, viewport.height(), content);
-    if step != 0.0 {
-        ui.ctx().data_mut(|d| d.insert_temp(key.with("step"), step));
+    if let Some(next) = paint_scrollbar(ui, key, bar, offset, viewport.height(), content) {
+        ui.ctx().data_mut(|d| d.insert_temp(key.with("pending"), next));
         ui.ctx().request_repaint();
     }
+    Some(bar)
 }
+
 

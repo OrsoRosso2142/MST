@@ -70,7 +70,7 @@ pub(super) fn field(ui: &mut egui::Ui, id: &str, height: f32, add: impl FnOnce(&
             .max_rect(inner)
             .layout(egui::Layout::top_down(egui::Align::LEFT)),
         |ui| {
-            theme::scroll_area(ui, id, Some(inner.height()), true, add);
+            let _ = theme::scroll_area(ui, id, Some(inner.height()), true, add);
         },
     );
 }

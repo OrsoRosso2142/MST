@@ -49,7 +49,7 @@ pub const WINDOW_SIZE: (f32, f32) = (620.0, 600.0);
 pub const MIN_WINDOW_SIZE: (f32, f32) = (500.0, 460.0);
 
 /// Версия программы, отображаемая в заголовке окна и статус-баре.
-pub const VERSION_LABEL: &str = "0.97";
+pub const VERSION_LABEL: &str = "0.97.1";
 
 /// Отступ версии в статус-баре от треугольного ресайз-грипа (точки).
 ///
@@ -368,7 +368,9 @@ impl TranslatorApp {
             let height = ui.available_height().max(120.0);
             let mut heights = blocks::BlockHeights::from_cfg(&cfg);
             let mut overhead = self.block_overhead;
-            theme::scroll_area(ui, "mst-main-scroll", Some(height), true, |ui| {
+            // Скроллбар Win2000 в главном окне: клик по дорожке/бегунку тоже
+            // перехватывается полосой, поэтому её прямоугольник не нужен.
+            let _ = theme::scroll_area(ui, "mst-main-scroll", Some(height), true, |ui| {
                 let start = ui.cursor().min.y;
                 self.draw_snip_section(ui, &cfg);
                 ui.add_space(4.0);
@@ -639,11 +641,11 @@ impl eframe::App for TranslatorApp {
 mod tests {
     use super::*;
 
-    /// Версия `0.97` отображается в заголовке окна и в статус-баре, а отступ
-    /// надписи `ver. 0.97` от ресайз-грипа — 18–20 px.
+    /// Версия `0.97.1` отображается в заголовке окна и в статус-баре, а отступ
+    /// надписи `ver. 0.97.1` от ресайз-грипа — 18–20 px.
     #[test]
-    fn version_and_status_bar_spacing_match_0_97() {
-        assert_eq!(VERSION_LABEL, "0.97");
+    fn version_and_status_bar_spacing_match_0_97_1() {
+        assert_eq!(VERSION_LABEL, "0.97.1");
         assert!(
             (18.0..=20.0).contains(&STATUS_VERSION_GAP),
             "отступ {} px вне диапазона 18–20",

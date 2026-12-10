@@ -20,9 +20,52 @@ pub const TOOLBAR_ENGINE_WIDTH: f32 = 190.0;
 ///
 /// 118 px вмещает самую длинную подпись (`Английский`, `Украинский`,
 /// `Болгарский`) в шрифте Tahoma 13 px: кнопка «Перевести область экрана…»,
-/// «Провайдер:» с селектором и «OCR:» с селектором укладываются в стандартную
-/// ширину окна 620 px без обрезки (версия 0.96.1).
+/// «Провайдер:» с селектором и «Язык текста:» с селектором укладываются в
+/// стандартную ширину окна 620 px без обрезки (версия 0.97.1).
 pub const TOOLBAR_OCR_WIDTH: f32 = 118.0;
+
+/// Ширина выпадающего списка модели OCR в верхней панели (точки).
+///
+/// 165 px вмещает подписи `PP-OCRv4 Mobile` и `PP-OCRv4 Server` в шрифте
+/// Tahoma 13 px вместе со стрелкой `▼` (версия 0.97.1).
+pub const TOOLBAR_MODEL_WIDTH: f32 = 165.0;
+
+/// Подпись языка распознавания в верхней панели (0.97.1).
+///
+/// Короткое `OCR:` заменено понятной подписью сбоку: `Язык текста: [ … ▼ ]`.
+pub const OCR_LANG_LABEL: &str = "Язык текста:";
+
+/// Подпись модели распознавания в верхней панели (0.97.1):
+/// `Модель: [ PP-OCRv4 Mobile ▼ ]`.
+pub const OCR_MODEL_LABEL: &str = "Модель:";
+
+/// Профили модели OCR для быстрого выбора в верхней панели (0.97.1).
+///
+/// Коды — ровно [`config::OCR_MODELS`] (`ppocrv4`, `ppocrv4-server`), поэтому
+/// выбор сразу пишется в `ocr.model`; подписи короткие, чтобы уместиться в
+/// [`TOOLBAR_MODEL_WIDTH`].
+pub const TOOLBAR_OCR_MODELS: [(&str, &str); 2] = [
+    (config::OCR_MODELS[0].0, "PP-OCRv4 Mobile"),
+    (config::OCR_MODELS[1].0, "PP-OCRv4 Server"),
+];
+
+/// Короткая подпись профиля модели OCR для верхней панели.
+///
+/// Известные профили показываются компактно (`PP-OCRv4 Mobile`,
+/// `PP-OCRv4 Server`), пустое значение — как быстрый профиль по умолчанию, а
+/// неизвестное имя (локальный профиль-каталог) — как есть.
+pub fn toolbar_model_label(model: &str) -> &str {
+    let name = model.trim();
+    if name.is_empty() {
+        return TOOLBAR_OCR_MODELS[0].1;
+    }
+    for (id, label) in TOOLBAR_OCR_MODELS {
+        if name.eq_ignore_ascii_case(id) {
+            return label;
+        }
+    }
+    config::ocr_model_label(model)
+}
 
 impl TranslatorApp {
     /// Собственный заголовок окна Win2000: градиент, название, три кнопки
@@ -272,9 +315,15 @@ impl TranslatorApp {
                     ui.spinner();
                 }
                 self.draw_engine_picker(ui, cfg);
-                self.draw_ocr_lang_picker(ui, cfg);
                 // Кнопки окна результата перевода.
                 self.draw_result_window_buttons(ui, cfg);
+            });
+            // Язык текста и модель OCR — соседние селекторы с подписями сбоку
+            // (0.97.1): `Язык текста: [ Английский ▼ ]  Модель: [ PP-OCRv4 Mobile ▼ ]`.
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 9.0;
+                self.draw_ocr_lang_picker(ui, cfg);
+                self.draw_ocr_model_picker(ui, cfg);
             });
             // Статус идёт отдельной строкой, чтобы селектор провайдера не
             // сдвигал его и не обрезался правым краем окна.
@@ -389,7 +438,7 @@ impl TranslatorApp {
     /// демон подхватывает файл по `mtime`, и следующий снимок области
     /// распознаётся уже моделью RapidOCR выбранного языка.
     fn draw_ocr_lang_picker(&mut self, ui: &mut egui::Ui, cfg: &Config) {
-        ui.label("OCR:");
+        ui.label(OCR_LANG_LABEL);
         let (response, picked) = theme::combo_response(
             ui,
             "mst-toolbar-ocr-lang",
@@ -410,6 +459,41 @@ impl TranslatorApp {
             tracing::info!(ocr_lang = %code, "язык OCR выбран в верхней панели");
             self.save_ocr(move |c| c.lang = code);
             self.shared.set_status(format!("Язык распознавания: {label}"));
+        }
+    }
+
+    /// Быстрый выбор модели распознавания в верхней панели (0.97.1).
+    ///
+    /// Стоит рядом с языком текста: `Модель: [ PP-OCRv4 Mobile ▼ ]`. Список —
+    /// [`TOOLBAR_OCR_MODELS`] (те же коды, что в [`config::OCR_MODELS`]:
+    /// `ppocrv4` — быстрая mobile-модель, `ppocrv4-server` — точная серверная).
+    /// Выбор сразу сохраняется в `~/.config/mst/config.json` (`ocr.model`):
+    /// фоновый демон подхватывает файл по `mtime` и перезагружает модель
+    /// RapidOCR без перезапуска.
+    fn draw_ocr_model_picker(&mut self, ui: &mut egui::Ui, cfg: &Config) {
+        ui.label(OCR_MODEL_LABEL);
+        let (response, picked) = theme::combo_response(
+            ui,
+            "mst-toolbar-ocr-model",
+            TOOLBAR_MODEL_WIDTH,
+            toolbar_model_label(&cfg.ocr.model),
+            &TOOLBAR_OCR_MODELS,
+        );
+        theme::tooltip(
+            response,
+            "Выбор модели распознавания RapidOCR: Mobile — быстрая (по умолчанию), \
+             Server — повышенная точность для сложных игровых шрифтов",
+        );
+        if let Some(id) = picked
+            && id != cfg.ocr.model
+        {
+            let label = toolbar_model_label(id);
+            let id = id.to_string();
+            tracing::info!(ocr_model = %id, "модель OCR выбрана в верхней панели");
+            self.save_ocr(move |c| c.model = id);
+            self.shared.set_status(format!(
+                "Модель OCR: {label} — фоновый демон перезагрузит модель"
+            ));
         }
     }
 }
@@ -620,8 +704,54 @@ mod tests {
             "ширина селектора OCR {} px",
             TOOLBAR_OCR_WIDTH
         );
-        let row = 180.0 + 65.0 + TOOLBAR_ENGINE_WIDTH + 40.0 + TOOLBAR_OCR_WIDTH;
-        assert!(row <= 620.0, "верхняя панель шире окна: {row} px");
+        // Подпись сбоку вместо короткого «OCR:» (0.97.1).
+        assert_eq!(OCR_LANG_LABEL, "Язык текста:");
+        // Язык текста и модель OCR стоят рядом на отдельной строке панели:
+        // `Язык текста: [ … ▼ ]  Модель: [ … ▼ ]` укладывается в окно 620 px.
+        let ocr_row = 95.0 + 9.0 + TOOLBAR_OCR_WIDTH + 9.0 + 70.0 + 9.0 + TOOLBAR_MODEL_WIDTH;
+        assert!(ocr_row <= 620.0, "строка OCR шире окна: {ocr_row} px");
+    }
+
+    /// Быстрый выбор модели OCR на главной панели (0.97.1): оба профиля из
+    /// `config::OCR_MODELS` (`ppocrv4` и `ppocrv4-server`) есть в списке, коды
+    /// совпадают и сохраняются в `cfg.ocr.model`, а подписи короткие — селектор
+    /// шириной 165 px не обрезает их.
+    #[test]
+    fn toolbar_model_picker_lists_and_saves_every_profile() {
+        assert_eq!(TOOLBAR_OCR_MODELS.len(), config::OCR_MODELS.len());
+        for ((id, label), (expected_id, _)) in TOOLBAR_OCR_MODELS.iter().zip(config::OCR_MODELS.iter())
+        {
+            assert_eq!(id, expected_id, "код профиля не совпадает с config::OCR_MODELS");
+            assert!(!label.is_empty(), "пустая подпись для {id}");
+            // Подпись умещается в 165 px (Tahoma 13 px — ~7 px на символ).
+            assert!(
+                label.chars().count() <= 20,
+                "подпись «{label}» длиннее 20 символов"
+            );
+            // Пункт списка сохраняется в `ocr.model` — ровно так селектор
+            // вызывает `save_ocr`, и значение переживает запись config.json.
+            let mut cfg = Config::default();
+            cfg.ocr.model = (*id).to_string();
+            let json = serde_json::to_string(&cfg).expect("сериализация конфига");
+            let back: Config = serde_json::from_str(&json).expect("десериализация конфига");
+            assert_eq!(back.ocr.model, *id, "модель {id} не сохранилась");
+        }
+        // Подписи и коды из требований на месте.
+        assert_eq!(TOOLBAR_OCR_MODELS[0], ("ppocrv4", "PP-OCRv4 Mobile"));
+        assert_eq!(
+            TOOLBAR_OCR_MODELS[1],
+            ("ppocrv4-server", "PP-OCRv4 Server")
+        );
+        assert_eq!(toolbar_model_label("ppocrv4"), "PP-OCRv4 Mobile");
+        assert_eq!(toolbar_model_label(" PPOCRv4-SERVER "), "PP-OCRv4 Server");
+        assert_eq!(toolbar_model_label(""), "PP-OCRv4 Mobile");
+        assert_eq!(toolbar_model_label("my-models"), "my-models");
+        assert_eq!(OCR_MODEL_LABEL, "Модель:");
+        assert!(
+            (150.0..=180.0).contains(&TOOLBAR_MODEL_WIDTH),
+            "ширина селектора модели {} px",
+            TOOLBAR_MODEL_WIDTH
+        );
     }
 }
 

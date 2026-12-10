@@ -913,16 +913,80 @@ mod tests {
         });
     }
 
+    /// Перетаскивание бегунка (0.97.1): смещение мыши переводится в прокрутку
+    /// контента, поэтому полный свободный ход дорожки
+    /// (`track_height - thumb_height`) даёт ровно `content - viewport`, а
+    /// нулевое смещение — `0.0`.
+    #[test]
+    fn scroll_drag_delta_maps_the_whole_track_to_the_content() {
+        let (track_height, thumb_height, viewport, content) = (168.0, 40.0, 100.0, 400.0);
+        let free = track_height - thumb_height;
+        let max_offset = content - viewport;
+        assert_eq!(
+            scroll_drag_delta(0.0, track_height, thumb_height, viewport, content),
+            0.0
+        );
+        assert!(
+            (scroll_drag_delta(free, track_height, thumb_height, viewport, content) - max_offset)
+                .abs()
+                < 1e-3,
+            "полный ход дорожки должен прокручивать до конца"
+        );
+        assert!(
+            (scroll_drag_delta(
+                free * 0.5,
+                track_height,
+                thumb_height,
+                viewport,
+                content
+            ) - max_offset * 0.5)
+                .abs()
+                < 1e-3,
+            "половина дорожки — половина прокрутки"
+        );
+        // Содержимое целиком видно — прокручивать некуда.
+        assert_eq!(
+            scroll_drag_delta(30.0, track_height, thumb_height, 400.0, 400.0),
+            0.0
+        );
+        // Вырожденная дорожка (бегунок во всю дорожку) не даёт NaN/∞.
+        let tiny = scroll_drag_delta(10.0, 20.0, 20.0, viewport, content);
+        assert!(tiny.is_finite() && tiny > 0.0, "delta = {tiny}");
+    }
+
+    /// Клик по дорожке листает страницу `viewport * 0.85` и не выходит за
+    /// пределы прокрутки (0.97.1).
+    #[test]
+    fn scroll_page_offset_moves_one_page_and_stays_in_range() {
+        assert_eq!(SCROLL_PAGE, 0.85);
+        let (viewport, content) = (100.0, 400.0);
+        assert!((scroll_page_offset(0.0, viewport, content, false) - 85.0).abs() < 1e-3);
+        assert!((scroll_page_offset(300.0, viewport, content, true) - 215.0).abs() < 1e-3);
+        // Вверх от нуля и вниз от конца — по границам, без переполнения.
+        assert_eq!(scroll_page_offset(0.0, viewport, content, true), 0.0);
+        assert_eq!(scroll_page_offset(300.0, viewport, content, false), 300.0);
+        // Короткое содержимое — прокрутки нет.
+        assert_eq!(scroll_page_offset(0.0, viewport, viewport, false), 0.0);
+    }
+
     /// Классическая область прокрутки рисуется без окна и не паникует.
     #[test]
     fn scroll_area_renders_headless() {
         egui::__run_test_ui(|ui| {
             apply(ui.ctx(), 13.0);
-            scroll_area(ui, "mst-test-scroll", Some(120.0), false, |ui| {
+            let bar = scroll_area(ui, "mst-test-scroll", Some(120.0), false, |ui| {
+                // Без загруженных шрифтов (headless) высота строк нулевая, поэтому
+                // содержимое задаётся явно: 600 px против области 120 px.
+                let _ = ui.allocate_exact_size(vec2(40.0, 600.0), Sense::hover());
                 for i in 0..40 {
                     ui.label(format!("строка {i}"));
                 }
             });
+            // Полоса нужна — прямоугольник известен и шириной ровно
+            // SCROLLBAR_WIDTH (16 px) справа от области.
+            let bar = bar.expect("полоса прокрутки должна быть нарисована");
+            assert!((bar.width() - SCROLLBAR_WIDTH).abs() < 1e-3, "bar = {bar:?}");
+            assert!(bar.height() > 0.0);
         });
     }
 
