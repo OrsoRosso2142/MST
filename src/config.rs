@@ -177,9 +177,10 @@ pub struct UiConfig {
     /// Сквозной клик мыши в игровом режиме окна результата (0.95.2).
     ///
     /// `true` — все клики и движения мыши проходят сквозь HUD прямо в игру;
-    /// переключается пробелом в окне или пунктом трея «Сквозной клик окна
-    /// перевода». Действует только при `result_window_game_mode == true`.
-    #[serde(default = "default_true")]
+    /// включается **только вручную** (0.95.7): кнопкой «Закрепить» на козырьке,
+    /// кнопкой/галочкой «Сквозной клик» или пунктом трея — без `Space` и
+    /// автотаймеров. Действует только при `result_window_game_mode == true`.
+    #[serde(default)]
     pub result_window_passthrough: bool,
 }
 
@@ -205,7 +206,7 @@ impl Default for UiConfig {
             history_height: 120.0,
             auto_copy_result: true,
             result_window_game_mode: false,
-            result_window_passthrough: true,
+            result_window_passthrough: false,
         }
     }
 }
@@ -397,7 +398,10 @@ pub struct Store {
 /// кириллицу — иначе русский текст распознавался латинскими «двойниками» букв.
 /// Ревизия 3 (0.93): игровая предобработка (2× + автоинверсия + Оцу) один раз
 /// включается принудительно — простой 1-прогонный пайплайн теперь основной.
-pub const CONFIG_REVISION: u32 = 3;
+/// Ревизия 4 (0.95.7): сквозной клик игрового HUD включается только вручную,
+/// поэтому старый `result_window_passthrough = true` сбрасывается — окно
+/// сначала можно спокойно перетащить на нужное место.
+pub const CONFIG_REVISION: u32 = 4;
 
 /// Одноразовая миграция конфигурации. Возвращает `true`, если что-то изменено.
 ///
@@ -408,6 +412,10 @@ pub const CONFIG_REVISION: u32 = 3;
 /// * До ревизии 3 игровая предобработка (`2×` CatmullRom + автоинверсия + Оцу)
 ///   могла быть выключена в 0.92 — в 0.93 она включена по умолчанию, поэтому
 ///   миграция включает её автоматически.
+/// * До ревизии 4 (0.95.7) сквозной клик игрового HUD включался автоматически
+///   (пробел, отпускание мыши, таймаут). Теперь он только ручной, поэтому старый
+///   `result_window_passthrough = true` сбрасывается: окно сначала можно
+///   перетащить и растянуть, а затем нажать «Закрепить».
 ///
 /// Явный выбор пользователя после обновления (ревизия уже актуальная) не
 /// трогается.
@@ -427,6 +435,8 @@ pub fn migrate(cfg: &mut Config) -> bool {
     // 0.93: простая игровая предобработка (2× + автоинверсия + Оцу) — всегда
     // включена у пользователя после обновления.
     cfg.ocr.game_preprocess = true;
+    // 0.95.7: сквозной клик — только вручную, без `Space` и автотаймеров.
+    cfg.ui.result_window_passthrough = false;
     cfg.config_revision = CONFIG_REVISION;
     true
 }
@@ -822,13 +832,14 @@ mod tests {
 
     /// Игровой режим окна результата (версия 0.95.2): новые поля сохраняются,
     /// а старый конфиг без них разбирается благодаря `#[serde(default)]` —
-    /// классическое окно и включённый сквозной клик.
+    /// классическое окно и **выключенный** сквозной клик (0.95.7).
     #[test]
     fn result_window_game_mode_defaults_and_roundtrip() {
-        // По умолчанию — классический вид Win2000, сквозной клик разрешён.
+        // По умолчанию — классический вид Win2000; сквозной клик выключен,
+        // чтобы игровое окно сначала можно было перетащить («Закрепить» — вручную).
         let cfg = Config::default();
         assert!(!cfg.ui.result_window_game_mode);
-        assert!(cfg.ui.result_window_passthrough);
+        assert!(!cfg.ui.result_window_passthrough);
 
         // Конфиг версии ≤ 0.95.1: полей ещё нет — они берутся по умолчанию.
         let mut value = serde_json::to_value(Config::default()).expect("config json");
@@ -840,20 +851,37 @@ mod tests {
         assert!(ui.remove("result_window_passthrough").is_some());
         let old: Config = serde_json::from_value(value).expect("старый конфиг");
         assert!(!old.ui.result_window_game_mode);
-        assert!(old.ui.result_window_passthrough);
+        assert!(!old.ui.result_window_passthrough);
 
-        // Игровой режим без сквозного клика: значения доходят до файла и назад.
+        // Игровой режим со сквозным кликом: значения доходят до файла и назад.
         let mut game = Config::default();
         game.ui.result_window_game_mode = true;
-        game.ui.result_window_passthrough = false;
+        game.ui.result_window_passthrough = true;
         game.ui.translation_window_opacity = 0.75;
         let json = serde_json::to_string(&game).expect("сериализация");
         assert!(json.contains("\"result_window_game_mode\":true"), "json: {json}");
-        assert!(json.contains("\"result_window_passthrough\":false"), "json: {json}");
+        assert!(json.contains("\"result_window_passthrough\":true"), "json: {json}");
         let back: Config = serde_json::from_str(&json).expect("десериализация");
         assert!(back.ui.result_window_game_mode);
-        assert!(!back.ui.result_window_passthrough);
+        assert!(back.ui.result_window_passthrough);
         assert!((back.ui.translation_window_opacity - 0.75).abs() < 1e-6);
+    }
+
+    /// Миграция ревизии 4 (0.95.7): старый включённый сквозной клик
+    /// сбрасывается — окно сначала перетаскивают, затем закрепляют вручную.
+    #[test]
+    fn old_config_gets_manual_passthrough() {
+        let mut cfg = Config::default();
+        cfg.config_revision = 3;
+        cfg.ui.result_window_game_mode = true;
+        cfg.ui.result_window_passthrough = true;
+        assert!(migrate(&mut cfg));
+        assert!(!cfg.ui.result_window_passthrough, "сквозной клик должен выключиться");
+        assert_eq!(cfg.config_revision, CONFIG_REVISION);
+        // Повторная миграция ручной выбор пользователя не трогает.
+        cfg.ui.result_window_passthrough = true;
+        assert!(!migrate(&mut cfg));
+        assert!(cfg.ui.result_window_passthrough);
     }
 }
 

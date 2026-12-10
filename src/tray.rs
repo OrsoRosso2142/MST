@@ -2,9 +2,9 @@
 //!
 //! Значок MST в трее KDE Plasma: левый клик открывает/показывает главное окно
 //! (`show-main`), меню повторяет действия «Перевести область экрана…»,
-//! «Открыть MST», «Сквозной клик окна перевода» (игровой HUD) и
-//! «Выход». Трей живёт в фоновом демоне и работает, даже если главное окно
-//! выгружено.
+//! «Открыть MST», «Сквозной клик окна перевода» (игровой HUD, включается и
+//! выключается только вручную — 0.95.7) и «Выход». Трей живёт в фоновом
+//! демоне и работает, даже если главное окно выгружено.
 
 use std::sync::Arc;
 
@@ -57,8 +57,10 @@ impl Tray for TrayHandler {
             }
             .into()
         };
-        // Сквозной клик игрового HUD переключается прямо из трея:
-        // окно результата подхватывает настройку по `mtime` конфига.
+        // Сквозной клик игрового HUD переключается прямо из трея — это
+        // единственный пункт меню для него (0.95.7): «Двигать HUD» и «Закрепить
+        // HUD» объединены в один флажок, никаких автотаймеров нет. Окно
+        // результата подхватывает настройку по `mtime` конфига.
         let passthrough = self.store.snapshot().ui.result_window_passthrough;
         let passthrough_item: MenuItem<TrayHandler> = CheckmarkItem {
             label: "Сквозной клик окна перевода".to_string(),
@@ -81,26 +83,6 @@ impl Tray for TrayHandler {
             item("Открыть MST", Command::ShowMain),
             MenuItem::Separator,
         ];
-        // Режим «Двигать HUD»: та же команда `--hud-move`, что
-        // и из системного сочетания KDE. Подпись показывает, что произойдёт.
-        let passthrough_on = self.store.snapshot().ui.result_window_passthrough;
-        items.push(
-            StandardItem {
-                label: if passthrough_on {
-                    "Двигать HUD".to_string()
-                } else {
-                    "Закрепить HUD".to_string()
-                },
-                activate: Box::new(|this: &mut TrayHandler| {
-                    // Причина смены режима для лога (0.95.4).
-                    tracing::info!(reason = "tray", "пункт трея «Двигать HUD / Закрепить HUD»");
-                    this.shared.push_command(Command::HudMove);
-                }),
-                ..Default::default()
-            }
-            .into(),
-        );
-        // Сквозной клик тоже переключается из трея.
         items.push(passthrough_item);
         items.push(MenuItem::Separator);
         items.push(item("Выход", Command::Quit));

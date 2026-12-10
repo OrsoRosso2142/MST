@@ -294,7 +294,8 @@ impl TranslatorApp {
     ///   `ui.translation_window` («открывать при новом переводе»), второй —
     ///   скрывает окно и выключает настройку.
     /// * **«Сквозной клик»** — только в игровом режиме: переключает
-    ///   `ui.result_window_passthrough`, чтобы перетащить HUD за козырёк.
+    ///   `ui.result_window_passthrough` вручную (0.95.7), чтобы перетащить HUD
+    ///   за козырёк или, наоборот, закрепить окно. Автотаймеров и `Space` нет.
     fn draw_result_window_buttons(&mut self, ui: &mut egui::Ui, cfg: &Config) {
         let visible = self.shared.lock().result_window_visible;
         if theme::tooltip(
@@ -323,11 +324,13 @@ impl TranslatorApp {
                     "Сквозной клик",
                     cfg.ui.result_window_passthrough,
                 ),
-                "Отключить сквозной клик, чтобы перетащить игровое окно за верхний козырёк",
+                "Включить или выключить сквозной клик игрового окна перевода. \
+                 Только вручную — без пробела и автотаймеров: выключите, чтобы \
+                 перетащить окно за козырёк, и включите кнопкой «Закрепить»",
             )
             .clicked()
         {
-            // Причина смены режима для лога (0.95.4): `RUST_LOG=info`.
+            // Причина смены режима для лога: `RUST_LOG=info`.
             tracing::info!(reason = "toolbar", "кнопка «Сквозной клик» в тулбаре");
             if !crate::ipc::send_command(&Command::HudMove) {
                 tracing::warn!("hud-move не доставлен: mst.sock не отвечает");
