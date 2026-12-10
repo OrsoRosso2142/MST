@@ -167,6 +167,20 @@ pub struct UiConfig {
     pub history_height: f32,
     /// Копировать готовый перевод области в буфер обмена автоматически.
     pub auto_copy_result: bool,
+    /// Игровой режим окна результата перевода (версия 0.95.2).
+    ///
+    /// `false` — классическое окно Windows 2000 с синим заголовком, кнопками
+    /// `_`/`□`/`×`, 3D-рамкой и нижней панелью; `true` — минималистичный
+    /// полупрозрачный HUD без заголовка и толстых рамок поверх игры.
+    #[serde(default)]
+    pub result_window_game_mode: bool,
+    /// Сквозной клик мыши в игровом режиме окна результата (0.95.2).
+    ///
+    /// `true` — все клики и движения мыши проходят сквозь HUD прямо в игру;
+    /// переключается пробелом в окне или пунктом трея «Сквозной клик окна
+    /// перевода». Действует только при `result_window_game_mode == true`.
+    #[serde(default = "default_true")]
+    pub result_window_passthrough: bool,
 }
 
 impl Default for UiConfig {
@@ -190,6 +204,8 @@ impl Default for UiConfig {
             ocr_text_height: 72.0,
             history_height: 120.0,
             auto_copy_result: true,
+            result_window_game_mode: false,
+            result_window_passthrough: true,
         }
     }
 }
@@ -798,6 +814,42 @@ mod tests {
         assert_eq!(back.ui.translation_window_size, Some((400.0, 300.0)));
         assert!((back.ui.translation_window_opacity - 0.75).abs() < 1e-6);
         assert!(!back.ui.translation_window_on_top);
+    }
+
+    /// Игровой режим окна результата (версия 0.95.2): новые поля сохраняются,
+    /// а старый конфиг без них разбирается благодаря `#[serde(default)]` —
+    /// классическое окно и включённый сквозной клик.
+    #[test]
+    fn result_window_game_mode_defaults_and_roundtrip() {
+        // По умолчанию — классический вид Win2000, сквозной клик разрешён.
+        let cfg = Config::default();
+        assert!(!cfg.ui.result_window_game_mode);
+        assert!(cfg.ui.result_window_passthrough);
+
+        // Конфиг версии ≤ 0.95.1: полей ещё нет — они берутся по умолчанию.
+        let mut value = serde_json::to_value(Config::default()).expect("config json");
+        let ui = value
+            .get_mut("ui")
+            .and_then(|ui| ui.as_object_mut())
+            .expect("раздел ui");
+        assert!(ui.remove("result_window_game_mode").is_some());
+        assert!(ui.remove("result_window_passthrough").is_some());
+        let old: Config = serde_json::from_value(value).expect("старый конфиг");
+        assert!(!old.ui.result_window_game_mode);
+        assert!(old.ui.result_window_passthrough);
+
+        // Игровой режим без сквозного клика: значения доходят до файла и назад.
+        let mut game = Config::default();
+        game.ui.result_window_game_mode = true;
+        game.ui.result_window_passthrough = false;
+        game.ui.translation_window_opacity = 0.75;
+        let json = serde_json::to_string(&game).expect("сериализация");
+        assert!(json.contains("\"result_window_game_mode\":true"), "json: {json}");
+        assert!(json.contains("\"result_window_passthrough\":false"), "json: {json}");
+        let back: Config = serde_json::from_str(&json).expect("десериализация");
+        assert!(back.ui.result_window_game_mode);
+        assert!(!back.ui.result_window_passthrough);
+        assert!((back.ui.translation_window_opacity - 0.75).abs() < 1e-6);
     }
 }
 

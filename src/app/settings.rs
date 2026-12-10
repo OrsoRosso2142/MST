@@ -11,6 +11,7 @@ use crate::hotkeys::ShortcutAction;
 use crate::theme;
 use crate::translate::EngineKind;
 use crate::translate::worker::Job;
+use crate::translation_window::{GAME_MODE_DEFAULT_OPACITY, clamp_opacity};
 
 use super::*;
 
@@ -614,6 +615,89 @@ impl TranslatorApp {
             {
                 self.save_ui(|c| c.auto_copy_result = auto_copy);
             }
+        });
+
+        // Окно результата: классический Win2000 или игровой HUD (0.95.2).
+        theme::group_box(ui, "Окно результата перевода", |ui| {
+            let game_mode = cfg.ui.result_window_game_mode;
+            ui.label("Режим окна «MST — перевод»:");
+            let mut pick_game = game_mode;
+            if theme::tooltip(
+                theme::radio(ui, !game_mode, "Классический (окно Windows 2000)"),
+                "Синий заголовок, 3D-рамка, кнопки _ □ × и нижняя панель \
+                 «Копировать | - 100% +»",
+            )
+            .clicked()
+            {
+                pick_game = false;
+            }
+            if theme::tooltip(
+                theme::radio(ui, game_mode, "Игровой (без рамок, сквозной клик)"),
+                "Минималистичный полупрозрачный HUD поверх игры: без заголовка и \
+                 толстых рамок, клики мыши проходят сквозь окно",
+            )
+            .clicked()
+            {
+                pick_game = true;
+            }
+            if pick_game != game_mode {
+                self.save_ui(|c| {
+                    c.result_window_game_mode = pick_game;
+                    // Игровой HUD по умолчанию полупрозрачный (80 %).
+                    if pick_game && (c.translation_window_opacity - 1.0).abs() < 1e-3 {
+                        c.translation_window_opacity = GAME_MODE_DEFAULT_OPACITY;
+                    }
+                });
+                self.shared.set_status(if pick_game {
+                    "Окно перевода: игровой режим (без рамок, сквозной клик)"
+                } else {
+                    "Окно перевода: классический режим Windows 2000"
+                });
+            }
+            let mut passthrough = cfg.ui.result_window_passthrough;
+            if theme::tooltip(
+                theme::checkbox(
+                    ui,
+                    &mut passthrough,
+                    "Сквозной клик в игровом режиме (Space — отключить)",
+                ),
+                "Клики и движения мыши проходят сквозь окно перевода прямо в игру. \
+                 Пробел в окне или пункт «Сквозной клик окна перевода» в трее \
+                 переключают этот режим в любой момент",
+            )
+            .changed()
+            {
+                self.save_ui(|c| c.result_window_passthrough = passthrough);
+            }
+            // Прозрачность окна результата: ползунок 20–100 % (0.95.2).
+            ui.horizontal(|ui| {
+                ui.label("Прозрачность:");
+                let mut percent = (clamp_opacity(cfg.ui.translation_window_opacity) * 100.0)
+                    .round();
+                if theme::tooltip(
+                    theme::trackbar(
+                        ui,
+                        "cfg-result-opacity",
+                        170.0,
+                        &mut percent,
+                        (20.0, 100.0),
+                        5.0,
+                    ),
+                    "Прозрачность окна результата перевода: 20 % (почти невидимое) — \
+                     100 % (непрозрачное)",
+                )
+                .changed()
+                {
+                    self.save_ui(|c| c.translation_window_opacity = percent / 100.0);
+                }
+                ui.label(format!("{percent:.0}%"));
+            });
+            ui.label(if game_mode {
+                "Игровой режим: HUD без заголовка и рамок, текст поверх любой сцены; \
+                 пробел или трей переключают сквозной клик."
+            } else {
+                "Классический режим: окно Windows 2000 с заголовком, рамкой и нижней панелью."
+            });
         });
 
         theme::group_box(ui, "Прочее", |ui| {

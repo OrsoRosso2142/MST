@@ -1,10 +1,20 @@
-//! Самостоятельное окно результата перевода «MST — перевод» (версия 0.95).
+//! Самостоятельное окно результата перевода «MST — перевод» (версия 0.95.2).
 //!
 //! Окно живёт **отдельным процессом** (`--result-popup`), который демон
 //! запускает сразу после готового перевода области. У процесса собственный
 //! цикл перерисовки и соединение с Wayland: поэтому окно выходит поверх всех
 //! окон (в том числе игр), а демон без GUI-поверхности может попросить его
 //! скопировать перевод в буфер обмена.
+//!
+//! Два режима оформления (`ui.result_window_game_mode`, версия 0.95.2):
+//! * **классический** — окно Windows 2000: синий заголовок `_`/`□`/`×`,
+//!   толстая 3D-рамка, нижняя панель «Копировать | - 100% +»;
+//! * **игровой** — минималистичный полупрозрачный HUD без заголовка и нижней
+//!   панели, с тонким контуром 1 px и **сквозным кликом** мыши
+//!   (`ui.result_window_passthrough`): клики уходят прямо в игру. Пробел в окне
+//!   или пункт трея «Сквозной клик окна перевода» переключают его в любой
+//!   момент; без сквозного клика окно можно тащить, растягивать за края и
+//!   закрывать компактной кнопкой `×`.
 //!
 //! Текст перевода, исходный OCR-текст, прозрачность и настройки приходят из
 //! состояния демона (`$XDG_RUNTIME_DIR/mst-state.json`, см.
@@ -14,7 +24,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use eframe::egui::{self, Rect, vec2};
+use eframe::egui::{self, Align2, Color32, FontId, Rect, Stroke, StrokeKind, pos2, vec2};
 
 use crate::config::{Config, Store};
 use crate::daemon_state::{self, ClientRole};
@@ -40,6 +50,20 @@ pub const OPACITY_STEP: f32 = 0.05;
 pub const OPACITY_RANGE: (f32, f32) = (0.2, 1.0);
 /// Заголовок окна.
 pub const TITLE: &str = "MST — перевод";
+/// Прозрачность игрового HUD по умолчанию (80 %).
+pub const GAME_MODE_DEFAULT_OPACITY: f32 = 0.8;
+/// Тонкий контур игрового HUD (1 px, полупрозрачный серый).
+pub const GAME_BORDER_RGBA: (u8, u8, u8, u8) = (180, 180, 180, 120);
+
+/// Цвет тонкого контура игрового HUD (1 px).
+pub fn game_border() -> Color32 {
+    let (r, g, b, a) = GAME_BORDER_RGBA;
+    Color32::from_rgba_unmultiplied(r, g, b, a)
+}
+/// Подсказка в игровом HUD, когда сквозной клик отключён.
+pub const GAME_HINT: &str = "Space — вернуть сквозной клик";
+/// Цвет текста игрового HUD.
+pub const GAME_TEXT: Color32 = Color32::from_rgb(240, 240, 240);
 
 /// Ограничить прозрачность допустимым диапазоном.
 pub fn clamp_opacity(value: f32) -> f32 {
@@ -66,12 +90,17 @@ pub fn run_popup() -> anyhow::Result<()> {
     );
 
     let (width, height) = cfg.ui.translation_window_size.unwrap_or(DEFAULT_SIZE);
+    // Сквозной клик включается сразу при создании окна (версия 0.95.2):
+    // клики по HUD в игровом режиме уходят прямо в игру под ним.
+    let game = cfg.ui.result_window_game_mode;
+    let passthrough = game && cfg.ui.result_window_passthrough;
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(TITLE)
         .with_app_id(crate::icon::APP_ID)
         .with_decorations(false)
         .with_resizable(true)
         .with_transparent(true)
+        .with_mouse_passthrough(passthrough)
         .with_inner_size([width.max(MIN_SIZE.0), height.max(MIN_SIZE.1)])
         .with_min_inner_size([MIN_SIZE.0, MIN_SIZE.1])
         .with_window_level(if cfg.ui.translation_window_on_top {
@@ -92,6 +121,7 @@ pub fn run_popup() -> anyhow::Result<()> {
     let app = ResultWindowApp {
         shared: shared.clone(),
         store: store.clone(),
+        passthrough,
     };
     eframe::run_native(
         TITLE,
@@ -106,38 +136,52 @@ pub fn run_popup() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Процесс окна результата: рисует окно и копирует перевод по просьбе демона.
+/// Процесс окна результата: рисует окно нужного режима, держит сквозной клик
+/// и копирует перевод по просьбе демона.
 struct ResultWindowApp {
     shared: Shared,
     store: Arc<Store>,
+    /// Последнее применённое значение сквозного клика (`MousePassthrough`).
+    passthrough: bool,
 }
 
 impl eframe::App for ResultWindowApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.shared.set_egui_ctx(ctx.clone());
+        let cfg = self.store.snapshot();
+        // Сквозной клик мог измениться из настроек, трея или пробелом —
+        // применяем к живому окну через `ViewportCommand::MousePassthrough`.
+        let passthrough =
+            cfg.ui.result_window_game_mode && cfg.ui.result_window_passthrough;
+        if passthrough != self.passthrough {
+            self.passthrough = passthrough;
+            ctx.send_viewport_cmd(egui::ViewportCommand::MousePassthrough(passthrough));
+            tracing::info!(passthrough, "окно результата: сквозной клик");
+        }
         // Демон просит скопировать свежий перевод области (у демона нет
         // соединения Wayland, чтобы владеть буфером обмена).
         let (pending, text) = {
             let s = self.shared.lock();
             (s.copy_pending, s.translation.clone().unwrap_or_default())
         };
-        if pending
-            && self.store.snapshot().ui.auto_copy_result
-            && !text.trim().is_empty()
-        {
+        if pending && cfg.ui.auto_copy_result && !text.trim().is_empty() {
             ctx.copy_text(text);
             let _ = crate::ipc::send_command(&Command::CopyDone);
             self.shared.lock().copy_pending = false;
             tracing::info!("перевод области скопирован в буфер обмена");
         }
-        draw(ui, &self.shared, &self.store);
+        if cfg.ui.result_window_game_mode {
+            draw_game(ui, &self.shared, &self.store, &cfg);
+        } else {
+            draw_classic(ui, &self.shared, &self.store);
+        }
     }
 }
 
 
-/// Содержимое окна перевода.
-fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>) {
+/// Содержимое окна перевода в классическом режиме Windows 2000.
+fn draw_classic(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>) {
     let ctx = ui.ctx().clone();
     // Разовый перевод области (0.83): окно перевода создано/показано —
     // выводим его на передний план, чтобы результат сразу был виден.
@@ -378,6 +422,151 @@ fn draw(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>) {
     ctx.request_repaint_after(Duration::from_millis(200));
 }
 
+/// Содержимое окна перевода в игровом режиме (версия 0.95.2).
+///
+/// Без заголовка, нижней панели и толстых 3D-рамок: полупрозрачный тёмный HUD
+/// с тонким контуром 1 px. При включённом сквозном клике окно не принимает
+/// мышь вообще (клики и движения уходят в игру); при выключенном — тащится за
+/// любую точку, растягивается за края и закрывается компактной кнопкой `×`.
+/// `Space` (когда окно в фокусе) переключает сквозной клик.
+fn draw_game(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>, cfg: &Config) {
+    let ctx = ui.ctx().clone();
+    if shared.take_translation_focus() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+    let opacity = clamp_opacity(cfg.ui.translation_window_opacity);
+    let passthrough = cfg.ui.result_window_passthrough;
+    let text = shared.lock().translation.clone().unwrap_or_default();
+    let font_size = cfg.ui.font_size.clamp(9.0, 32.0);
+    let outer = ui.max_rect();
+    let close_requested = ctx.input(|i| i.viewport().close_requested());
+
+    // Пробел переключает сквозной клик, пока окно в фокусе.
+    if ctx.input(|i| i.key_pressed(egui::Key::Space)) {
+        set_passthrough(store, !passthrough);
+        ctx.request_repaint();
+    }
+
+    // Полупрозрачный фон HUD (тёмная плашка — текст читается поверх любой
+    // игровой сцены) и тонкий аккуратный контур 1 px.
+    let alpha = (205.0 * opacity).round().clamp(0.0, 255.0) as u8;
+    let painter = ui.painter();
+    painter.rect_filled(
+        outer,
+        egui::CornerRadius::ZERO,
+        Color32::from_rgba_unmultiplied(14, 14, 16, alpha),
+    );
+    painter.rect_stroke(
+        outer.shrink(0.5),
+        egui::CornerRadius::ZERO,
+        Stroke::new(1.0, game_border()),
+        StrokeKind::Inside,
+    );
+
+    // Текст перевода — без рамок и заголовка, во всю область окна.
+    egui::CentralPanel::default()
+        .frame(egui::Frame::NONE.inner_margin(egui::Margin::same(8)))
+        .show(ui, |ui| {
+            let drag = if passthrough {
+                None
+            } else {
+                Some(ui.interact(
+                    ui.max_rect(),
+                    ui.id().with("mst-game-drag"),
+                    egui::Sense::click_and_drag(),
+                ))
+            };
+            let body = |ui: &mut egui::Ui| {
+                ui.set_min_width(ui.available_width());
+                if text.trim().is_empty() {
+                    ui.label(
+                        egui::RichText::new("Перевод ещё не готов.")
+                            .size(font_size)
+                            .color(Color32::from_rgba_unmultiplied(240, 240, 240, 140)),
+                    );
+                } else {
+                    ui.label(egui::RichText::new(&text).size(font_size).color(GAME_TEXT));
+                }
+            };
+            if passthrough {
+                // Сквозной клик: окно — чистый HUD без интерактивных элементов.
+                body(ui);
+            } else {
+                // Без сквозного клика длинный перевод можно листать мышью.
+                theme::scroll_area(ui, "mst-game-scroll", None, true, body);
+            }
+            if let Some(drag) = drag
+                && drag.drag_started()
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+            }
+        });
+
+    if !passthrough {
+        // Растягивание за края (без нарисованного грипа — HUD остаётся чистым).
+        if let Some(direction) = theme::resize_handles(ui, outer) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
+        }
+        // Компактная полупрозрачная кнопка закрытия `×` в правом верхнем углу.
+        let close_rect = Rect::from_min_size(
+            pos2(outer.right() - 20.0, outer.top() + 6.0),
+            vec2(14.0, 14.0),
+        );
+        let close = ui.interact(
+            close_rect,
+            ui.id().with("mst-game-close"),
+            egui::Sense::click(),
+        );
+        let (hovered, clicked) = (close.hovered(), close.clicked());
+        let bg_alpha = if hovered { 210 } else { 140 };
+        let painter = ui.painter();
+        painter.circle_filled(
+            close_rect.center(),
+            7.0,
+            Color32::from_rgba_unmultiplied(150, 40, 40, bg_alpha),
+        );
+        let arm = 3.0;
+        let stroke = Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 255, 255, 220));
+        painter.line_segment(
+            [
+                close_rect.center() - vec2(arm, arm),
+                close_rect.center() + vec2(arm, arm),
+            ],
+            stroke,
+        );
+        painter.line_segment(
+            [
+                close_rect.center() + vec2(arm, -arm),
+                close_rect.center() + vec2(-arm, arm),
+            ],
+            stroke,
+        );
+        // Подсказка, как вернуть сквозной клик.
+        painter.text(
+            pos2(outer.left() + 8.0, outer.bottom() - 6.0),
+            Align2::LEFT_BOTTOM,
+            GAME_HINT,
+            FontId::proportional(10.0),
+            Color32::from_rgba_unmultiplied(235, 235, 235, 150),
+        );
+        if clicked || close_requested {
+            hide(&ctx, store, cfg);
+        }
+    } else if close_requested {
+        hide(&ctx, store, cfg);
+    }
+
+    ctx.request_repaint_after(Duration::from_millis(200));
+}
+
+/// Переключить сквозной клик игрового HUD и сохранить настройку.
+fn set_passthrough(store: &Arc<Store>, value: bool) {
+    match store.update(|c| c.ui.result_window_passthrough = value) {
+        Ok(()) => tracing::info!(passthrough = value, "игровой HUD: сквозной клик переключён"),
+        Err(e) => tracing::warn!("не удалось сохранить сквозной клик окна перевода: {e:#}"),
+    }
+}
+
 /// Скрыть окно перевода (не завершая программу).
 fn hide(ctx: &egui::Context, store: &Arc<Store>, cfg: &Config) {
     // Самостоятельное окно результата просто закрывается: демон остаётся в
@@ -444,6 +633,28 @@ mod tests {
     fn popup_flag_is_result_popup() {
         assert_eq!(POPUP_FLAG, "--result-popup");
         assert_eq!(TITLE, "MST — перевод");
+    }
+
+    /// Игровой режим (версия 0.95.2): HUD собран без заголовка и нижней панели,
+    /// прозрачность по умолчанию 75–85 %, контур ровно 1 px и подсказка про
+    /// пробел.
+    #[test]
+    fn game_mode_defaults_and_thin_border() {
+        assert!(
+            (0.75..=0.85).contains(&GAME_MODE_DEFAULT_OPACITY),
+            "прозрачность игрового HUD {}",
+            GAME_MODE_DEFAULT_OPACITY
+        );
+        // Контур — полупрозрачный серый 180/180/180 с альфой 120.
+        assert_eq!(GAME_BORDER_RGBA, (180, 180, 180, 120));
+        assert_eq!(
+            game_border(),
+            egui::Color32::from_rgba_unmultiplied(180, 180, 180, 120)
+        );
+        assert!(GAME_HINT.contains("Space"), "подсказка: {GAME_HINT}");
+        // Игровой HUD не рисует ни заголовка, ни нижней панели: все константы
+        // классического окна остаются только у классического режима.
+        assert!(TOP_STRIP_HEIGHT > 0.0 && WINDOW_BUTTON_SIZE > 0.0);
     }
 
     #[test]

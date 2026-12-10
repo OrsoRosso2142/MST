@@ -124,7 +124,7 @@ pub fn run() -> anyhow::Result<()> {
 
     // Состояние для GUI-процессов, трей и глобальные сочетания.
     crate::daemon_state::spawn_writer(shared.clone());
-    crate::tray::spawn(shared.clone());
+    crate::tray::spawn(shared.clone(), store.clone());
     crate::hotkeys::spawn(shared.clone());
 
     Daemon {

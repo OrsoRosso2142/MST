@@ -1,17 +1,22 @@
 //! System tray (StatusNotifierItem / AppIndicator) via `ksni`.
 //!
-//! Значок MST в трее KDE Plasma: левый клик показывает/скрывает главное окно
-//! (`ViewportCommand::Visible(true)` + `Minimized(false)` + `Focus`), меню
-//! повторяет действия «Перевести область экрана…», «Показать/Скрыть окно» и
-//! «Выход». Работает и тогда, когда окно свёрнуто в трей (0.91).
+//! Значок MST в трее KDE Plasma: левый клик открывает/показывает главное окно
+//! (`show-main`), меню повторяет действия «Перевести область экрана…»,
+//! «Открыть MST», «Сквозной клик окна перевода» (игровой HUD, версия 0.95.2) и
+//! «Выход». Трей живёт в фоновом демоне и работает, даже если главное окно
+//! выгружено.
 
-use ksni::menu::{MenuItem, StandardItem};
+use std::sync::Arc;
+
+use ksni::menu::{CheckmarkItem, MenuItem, StandardItem};
 use ksni::Tray;
 
+use crate::config::Store;
 use crate::shared::{Command, Shared};
 
 struct TrayHandler {
     shared: Shared,
+    store: Arc<Store>,
 }
 
 impl Tray for TrayHandler {
@@ -52,9 +57,30 @@ impl Tray for TrayHandler {
             }
             .into()
         };
+        // Сквозной клик игрового HUD переключается прямо из трея (0.95.2):
+        // окно результата подхватывает настройку по `mtime` конфига.
+        let passthrough = self.store.snapshot().ui.result_window_passthrough;
+        let passthrough_item: MenuItem<TrayHandler> = CheckmarkItem {
+            label: "Сквозной клик окна перевода".to_string(),
+            checked: passthrough,
+            activate: Box::new(|this: &mut TrayHandler| {
+                let next = !this.store.snapshot().ui.result_window_passthrough;
+                match this.store.update(|c| c.ui.result_window_passthrough = next) {
+                    Ok(()) => {
+                        tracing::info!(passthrough = next, "трей: сквозной клик окна перевода")
+                    }
+                    Err(e) => tracing::warn!("трей: сквозной клик не сохранён: {e:#}"),
+                }
+                this.shared.wake_ui();
+            }),
+            ..Default::default()
+        }
+        .into();
         vec![
             item("Перевести область экрана…", Command::SnipTranslate),
             item("Открыть MST", Command::ShowMain),
+            MenuItem::Separator,
+            passthrough_item,
             MenuItem::Separator,
             item("Выход", Command::Quit),
         ]
@@ -62,7 +88,7 @@ impl Tray for TrayHandler {
 }
 
 /// Spawn the tray service on a dedicated thread (best-effort).
-pub fn spawn(shared: Shared) {
+pub fn spawn(shared: Shared, store: Arc<Store>) {
     std::thread::Builder::new()
         .name("tray".to_owned())
         .spawn(move || {
@@ -75,7 +101,7 @@ pub fn spawn(shared: Shared) {
             };
             rt.block_on(async move {
                 use ksni::TrayMethods;
-                match (TrayHandler { shared }).spawn().await {
+                match (TrayHandler { shared, store }).spawn().await {
                     Ok(handle) => {
                         tracing::info!("tray service started");
                         std::mem::forget(handle);
@@ -87,3 +113,4 @@ pub fn spawn(shared: Shared) {
         })
         .ok();
 }
+

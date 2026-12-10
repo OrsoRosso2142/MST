@@ -215,6 +215,123 @@ pub fn checkbox(ui: &mut egui::Ui, checked: &mut bool, label: &str) -> egui::Res
     response
 }
 
+/// Классическая радиокнопка Windows 2000: круг с точкой и подписью.
+///
+/// Используется для взаимоисключающего выбора (например, режим окна
+/// результата перевода: классический / игровой, версия 0.95.2).
+pub fn radio(ui: &mut egui::Ui, selected: bool, label: &str) -> egui::Response {
+    let font = TextStyle::Button.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, Color32::PLACEHOLDER);
+    let diameter = 12.0;
+    let gap = 6.0;
+    let height = galley.size().y.max(diameter) + 2.0;
+    let width = diameter + gap + galley.size().x;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let center = pos2(rect.left() + diameter * 0.5, rect.center().y);
+        let painter = ui.painter();
+        let radius = diameter * 0.5;
+        painter.circle_filled(center, radius, FIELD_BG);
+        // Вдавленное кольцо: тёмная дуга снизу-справа, светлая — сверху-слева.
+        painter.circle_stroke(center, radius, Stroke::new(1.0, BEVEL_DARK));
+        painter.circle_stroke(
+            center - vec2(0.5, 0.5),
+            radius - 1.0,
+            Stroke::new(1.0, BEVEL_HILIGHT),
+        );
+        if selected {
+            painter.circle_filled(center, radius * 0.45, TEXT);
+        }
+        painter.galley(
+            pos2(rect.left() + diameter + gap, rect.center().y - galley.size().y * 0.5),
+            galley,
+            TEXT,
+        );
+    }
+    response
+}
+
+/// Горизонтальный ползунок (трекбар) в стиле Windows 2000.
+///
+/// Возвращает [`egui::Response`]; `response.changed()` — значение изменилось
+/// (шаг `step`, диапазон `range`). Используется для прозрачности окна
+/// результата перевода (20–100 %, версия 0.95.2).
+pub fn trackbar(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    width: f32,
+    value: &mut f32,
+    range: (f32, f32),
+    step: f32,
+) -> egui::Response {
+    let id = ui.make_persistent_id(("mst-trackbar", id_salt));
+    let height = 20.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
+    let mut response = ui.interact(rect, id, Sense::click_and_drag());
+    let (lo, hi) = (range.0.min(range.1), range.1.max(range.0));
+    let span = (hi - lo).max(f32::EPSILON);
+    let thumb_width = 11.0;
+    let track = Rect::from_min_max(
+        pos2(rect.left() + thumb_width * 0.5, rect.center().y - 2.0),
+        pos2(rect.right() - thumb_width * 0.5, rect.center().y + 2.0),
+    );
+
+    if (response.clicked() || response.dragged())
+        && let Some(pointer) = response.interact_pointer_pos()
+    {
+        let t = ((pointer.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0);
+        let raw = lo + t * span;
+        let snapped = if step > 0.0 {
+            (raw / step).round() * step
+        } else {
+            raw
+        };
+        let next = snapped.clamp(lo, hi);
+        if (next - *value).abs() > f32::EPSILON {
+            *value = next;
+            response.mark_changed();
+        }
+    }
+    // Клавиатура: стрелки влево/вправо, когда трекбар в фокусе.
+    if response.has_focus() {
+        let delta = ui.input(|i| {
+            if i.key_pressed(egui::Key::ArrowRight) {
+                step
+            } else if i.key_pressed(egui::Key::ArrowLeft) {
+                -step
+            } else {
+                0.0
+            }
+        });
+        if delta != 0.0 {
+            let next = (*value + delta).clamp(lo, hi);
+            if (next - *value).abs() > f32::EPSILON {
+                *value = next;
+                response.mark_changed();
+            }
+        }
+    }
+
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        // Вдавленная канавка трекбара.
+        painter.rect_filled(track, CornerRadius::ZERO, FIELD_BG);
+        bevel(painter, track, false);
+        // Классический объёмный ползунок.
+        let t = ((*value - lo) / span).clamp(0.0, 1.0);
+        let thumb_center = pos2(track.left() + t * track.width(), rect.center().y);
+        let thumb = Rect::from_center_size(thumb_center, vec2(thumb_width, 15.0));
+        painter.rect_filled(thumb, CornerRadius::ZERO, FACE);
+        bevel(painter, thumb, true);
+        // Вертикальная «насечка» на ползунке.
+        let grip = Rect::from_center_size(thumb.center(), vec2(3.0, 7.0));
+        painter.rect_filled(grip, CornerRadius::ZERO, BEVEL_SHADOW);
+    }
+    response.on_hover_cursor(egui::CursorIcon::ResizeHorizontal)
+}
+
 /// Текстовое поле с вдавленной фаской на белом фоне.
 pub fn text_edit(
     ui: &mut egui::Ui,
