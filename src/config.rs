@@ -282,6 +282,15 @@ pub struct UiConfig {
     /// Диапазон [`RESULT_PADDING_RANGE`] (2–24 px), по умолчанию 8 px.
     #[serde(default = "default_result_padding")]
     pub translation_window_padding: f32,
+    /// Автоматически подстраивать высоту окна перевода под длину текста
+    /// (0.97.4).
+    ///
+    /// `true` — окно `MST — перевод` само увеличивает высоту под многострочные
+    /// диалоги (до безопасного максимума: 680 точек или 75 % высоты монитора) и
+    /// уменьшает её для коротких переводов. Ширина окна остаётся такой, какую
+    /// выбрал пользователь. По умолчанию включено.
+    #[serde(default = "default_true")]
+    pub translation_window_auto_height: bool,
 }
 
 impl UiConfig {
@@ -326,6 +335,7 @@ impl Default for UiConfig {
             translation_window_classic_text_color: DEFAULT_RESULT_CLASSIC_TEXT_COLOR,
             translation_window_bg_color: DEFAULT_RESULT_BG_COLOR,
             translation_window_padding: DEFAULT_RESULT_PADDING,
+            translation_window_auto_height: true,
         }
     }
 }
@@ -1083,6 +1093,40 @@ mod tests {
         assert_eq!(back.ui.translation_window_size, Some((400.0, 300.0)));
         assert!((back.ui.translation_window_opacity - 0.75).abs() < 1e-6);
         assert!(!back.ui.translation_window_on_top);
+    }
+
+    /// Автоподстройка высоты окна перевода (0.97.4): по умолчанию включена,
+    /// явное значение сохраняется, а старый конфиг без поля разбирается
+    /// благодаря `#[serde(default = "default_true")]`.
+    #[test]
+    fn translation_window_auto_height_is_on_by_default_and_roundtrips() {
+        let cfg = Config::default();
+        assert!(
+            cfg.ui.translation_window_auto_height,
+            "автоподстройка высоты включена по умолчанию"
+        );
+        let json = serde_json::to_string(&cfg).expect("сериализация");
+        assert!(
+            json.contains("\"translation_window_auto_height\":true"),
+            "json: {json}"
+        );
+
+        // Конфиг версии 0.97.3: поля ещё нет — автоподстройка включается.
+        let mut value = serde_json::to_value(Config::default()).expect("config json");
+        let ui = value
+            .get_mut("ui")
+            .and_then(|ui| ui.as_object_mut())
+            .expect("раздел ui");
+        assert!(ui.remove("translation_window_auto_height").is_some());
+        let old: Config = serde_json::from_value(value).expect("старый конфиг");
+        assert!(old.ui.translation_window_auto_height);
+
+        // Явное выключение пользователем сохраняется.
+        let mut off = Config::default();
+        off.ui.translation_window_auto_height = false;
+        let json = serde_json::to_string(&off).expect("сериализация");
+        let back: Config = serde_json::from_str(&json).expect("десериализация");
+        assert!(!back.ui.translation_window_auto_height);
     }
 
     /// Игровой режим окна результата (версия 0.95.2): новые поля сохраняются,

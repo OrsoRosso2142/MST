@@ -855,6 +855,43 @@ impl TranslatorApp {
             {
                 self.save_ui(|c| c.translation_window = open);
             }
+            // Автоподстройка высоты под длину текста (0.97.4): длинные диалоги
+            // видны целиком, короткий перевод не оставляет пустого места.
+            let mut auto_height = cfg.ui.translation_window_auto_height;
+            if theme::tooltip(
+                theme::checkbox(
+                    ui,
+                    &mut auto_height,
+                    "Автоматически подстраивать высоту под длину текста",
+                ),
+                "Окно «MST — перевод» само увеличивает высоту под многострочные \
+                 диалоги (до 680 точек или 75 % высоты экрана) и уменьшает её для \
+                 коротких переводов. Ширина окна остаётся такой, какую выбрали вы",
+            )
+            .changed()
+            {
+                self.save_ui(|c| c.translation_window_auto_height = auto_height);
+                self.shared.set_status(if auto_height {
+                    "Окно перевода: высота подстраивается под длину текста"
+                } else {
+                    "Окно перевода: высота окна фиксирована"
+                });
+            }
+            // «Сбросить размер окна» (0.97.4): сохранённый размер забывается, и
+            // следующее окно открывается стандартным 480×320.
+            if theme::tooltip(
+                theme::button(ui, "Сбросить размер окна"),
+                "Забыть сохранённый размер окна перевода: следующее окно откроется \
+                 стандартным 480×320 (при включённой автоподстройке высота затем \
+                 подстроится под текст)",
+            )
+            .clicked()
+            {
+                self.save_ui(|c| c.translation_window_size = None);
+                self.shared.set_status(
+                    "Размер окна перевода сброшен: стандартный 480×320",
+                );
+            }
             let mut passthrough = cfg.ui.result_window_passthrough;
             if theme::tooltip(
                 theme::checkbox(ui, &mut passthrough, "Сквозной клик в игровом режиме"),

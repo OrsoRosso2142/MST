@@ -36,7 +36,10 @@ use crate::theme;
 /// Флаг CLI: открыть только компактное окно результата перевода.
 pub const POPUP_FLAG: &str = crate::cli::RESULT_POPUP_FLAG;
 /// Размер окна по умолчанию (точки).
-pub const DEFAULT_SIZE: (f32, f32) = (380.0, 240.0);
+///
+/// Версия 0.97.4: 480×320 вместо 380×240 — стандартное окно сразу вмещает
+/// крупные многострочные абзацы игровых диалогов.
+pub const DEFAULT_SIZE: (f32, f32) = (480.0, 320.0);
 /// Минимальный размер окна (точки).
 ///
 /// В версии 0.64 сверху — синий заголовок Win2000 с тремя кнопками `_`, `□`,
@@ -88,6 +91,117 @@ pub const HUD_HANDLE_LABEL: &str = "Тяните за козырёк";
 pub const HUD_MOVE_FRAME_RGBA: (u8, u8, u8, u8) = (255, 176, 0, 255);
 /// Заглушка окна, пока перевода ещё нет.
 pub const RESULT_PLACEHOLDER: &str = "Ожидание перевода…";
+/// Максимальная безопасная высота окна перевода при автоподстройке (0.97.4).
+///
+/// Окно не растягивается выше, чтобы не уйти за нижний край экрана: длинный
+/// текст листается полосой прокрутки (в классическом режиме и в игровом HUD без
+/// сквозного клика).
+pub const MAX_AUTO_HEIGHT: f32 = 680.0;
+/// Доля высоты монитора, выше которой окно перевода не растягивается (0.97.4).
+pub const MAX_AUTO_HEIGHT_MONITOR_SHARE: f32 = 0.75;
+/// Порог (точки), ниже которого высота окна не меняется (0.97.4).
+///
+/// Меньшие расхождения — погрешность раскладки egui, из-за которой окно
+/// дёргалось бы на каждом кадре.
+pub const AUTO_HEIGHT_EPSILON: f32 = 4.0;
+/// Высота нижней панели классического окна (`Копировать | - 100% +`) с учётом
+/// отступов панели (0.97.4).
+pub const CLASSIC_BOTTOM_PANEL_HEIGHT: f32 = 30.0;
+/// Высота вдавленного поля перевода классического окна: отступ 4 px с каждой
+/// стороны и фаска 1 px (0.97.4).
+pub const CLASSIC_FIELD_INSET: f32 = 10.0;
+/// Резерв под козырьком игрового HUD для подсказки «Нажмите «Закрепить»…».
+pub const HUD_HINT_RESERVE: f32 = 12.0;
+
+/// Высота синей полоски заголовка классического окна (0.97.4).
+pub fn classic_strip_height() -> f32 {
+    TOP_STRIP_HEIGHT.max(WINDOW_BUTTON_SIZE + 6.0)
+}
+
+/// Максимальная безопасная высота окна перевода (0.97.4).
+///
+/// `monitor_height` — высота монитора в точках (`ViewportInfo::monitor_size`);
+/// `None` (композитор ещё не сообщил размер) — предел [`MAX_AUTO_HEIGHT`].
+/// Окно никогда не поднимается выше 75 % высоты экрана и не опускается ниже
+/// [`MIN_SIZE`], поэтому оно не уходит за нижний край и не становится уже
+/// минимального размера.
+pub fn max_auto_height(monitor_height: Option<f32>) -> f32 {
+    match monitor_height {
+        Some(height) if height.is_finite() && height > 0.0 => (height
+            * MAX_AUTO_HEIGHT_MONITOR_SHARE)
+            .min(MAX_AUTO_HEIGHT)
+            .max(MIN_SIZE.1),
+        _ => MAX_AUTO_HEIGHT,
+    }
+}
+
+/// Высота «обвязки» окна перевода вокруг текста (0.97.4).
+///
+/// Игровой HUD: полоса козырька [`HUD_HANDLE_HEIGHT`] сверху и отступы текста
+/// (`padding`) сверху и снизу. Классическое окно: синий заголовок (отступ 8 px +
+/// полоска), нижняя панель с кнопками и вдавленное поле перевода.
+pub fn window_chrome_height(game_mode: bool, padding: f32) -> f32 {
+    if game_mode {
+        HUD_HANDLE_HEIGHT + HUD_HINT_RESERVE + 2.0 * padding
+    } else {
+        8.0 + classic_strip_height() + CLASSIC_BOTTOM_PANEL_HEIGHT + CLASSIC_FIELD_INSET
+            + 2.0 * padding
+    }
+}
+
+/// Ширина, по которой переносится текст перевода (0.97.4).
+///
+/// Из ширины вьюпорта вычитаются отступы текста и внутренние рамки поля
+/// (в классическом окне — 4 px отступа и фаска вдавленного поля), а в игровом
+/// HUD — резерв под полосу прокрутки, которая появляется без сквозного клика.
+pub fn result_text_wrap_width(game_mode: bool, inner_width: f32, padding: f32) -> f32 {
+    let width = inner_width.max(MIN_SIZE.0) - 2.0 * padding;
+    let inset = if game_mode {
+        theme::SCROLLBAR_WIDTH * 0.5
+    } else {
+        2.0 * (4.0 + 1.0)
+    };
+    (width - inset).max(1.0)
+}
+
+/// Высота текста перевода при переносе по ширине `wrap_width` (0.97.4).
+///
+/// Раскладка выполняется тем же шрифтом, размером и цветом, что и отрисовка
+/// ([`ResultTextStyle`]), поэтому число строк совпадает с тем, что видит
+/// пользователь. Пустой текст высоты не требует.
+pub fn wrapped_text_height(
+    ctx: &egui::Context,
+    text: &str,
+    style: &ResultTextStyle,
+    wrap_width: f32,
+) -> f32 {
+    if text.trim().is_empty() {
+        return 0.0;
+    }
+    ctx.fonts_mut(|fonts| {
+        fonts
+            .layout(
+                text.to_owned(),
+                style.font.clone(),
+                style.color,
+                wrap_width.max(1.0),
+            )
+            .size()
+            .y
+    })
+}
+
+/// Требуемая высота окна перевода под текст (0.97.4).
+///
+/// Складывает высоту текста с обвязкой окна и ограничивает результат снизу
+/// `min_height` ([`MIN_SIZE.1`]) и сверху `max_height`
+/// ([`max_auto_height`]): короткий перевод не оставляет пустого места, длинный
+/// не выходит за пределы экрана.
+pub fn auto_window_height(text_height: f32, chrome: f32, min_height: f32, max_height: f32) -> f32 {
+    let min_height = min_height.max(0.0);
+    let max_height = max_height.max(min_height);
+    (text_height.max(0.0) + chrome.max(0.0)).clamp(min_height, max_height)
+}
 
 /// Цвет яркой рамки режима перемещения (2 px).
 pub fn hud_move_frame() -> Color32 {
@@ -573,6 +687,9 @@ impl eframe::App for ResultWindowApp {
         }
         self.on_top = on_top;
         self.game_mode = cfg.ui.result_window_game_mode;
+        // Автоподстройка высоты под длину текста (0.97.4): длинные игровые
+        // диалоги видны целиком, короткий перевод не оставляет пустого места.
+        self.apply_auto_height(&ctx, &cfg);
         // Пользовательский шрифт окна перевода (`.ttf`/`.otf`) регистрируется
         // один раз на путь (0.97.2).
         ensure_result_font(&ctx, &cfg.ui.translation_window_font_family);
@@ -619,6 +736,71 @@ impl eframe::App for ResultWindowApp {
 }
 
 
+impl ResultWindowApp {
+    /// Подстроить высоту окна перевода под объём переведённого текста
+    /// (0.97.4).
+    ///
+    /// Ширина остаётся такой, какую выбрал пользователь, — меняется только
+    /// высота:
+    /// * высота текста считается раскладкой egui по фактической ширине
+    ///   вьюпорта, шрифту, размеру и отступам из вкладки «Окно перевода»;
+    /// * к тексту добавляется «обвязка» окна — козырёк HUD в игровом режиме,
+    ///   синий заголовок и нижняя панель в классическом
+    ///   ([`window_chrome_height`]);
+    /// * результат ограничен снизу [`MIN_SIZE.1`] и сверху
+    ///   [`max_auto_height`] (680 точек или 75 % высоты монитора), поэтому окно
+    ///   не уходит за нижний край экрана, а слишком длинный текст листается
+    ///   полосой прокрутки (в игровом HUD со сквозным кликом текст обрезается —
+    ///   это осознанный режим «чистого HUD»);
+    /// * `ViewportCommand::InnerSize` уходит только при расхождении больше
+    ///   [`AUTO_HEIGHT_EPSILON`] и никогда — для развёрнутого на весь экран окна.
+    fn apply_auto_height(&self, ctx: &egui::Context, cfg: &Config) {
+        if !cfg.ui.translation_window_auto_height {
+            return;
+        }
+        let Some(text) = self
+            .translation
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+        else {
+            return;
+        };
+        let (inner_rect, monitor_size, maximized) = ctx.input(|i| {
+            let viewport = i.viewport();
+            (
+                viewport.inner_rect,
+                viewport.monitor_size,
+                viewport.maximized.unwrap_or(false),
+            )
+        });
+        // Развёрнутое на весь экран окно автоподстройка не трогает.
+        if maximized {
+            return;
+        }
+        let Some(inner) = inner_rect else {
+            return;
+        };
+        let game_mode = cfg.ui.result_window_game_mode;
+        let style = result_text_style(ctx, &cfg.ui, game_mode);
+        let width = inner.width().max(MIN_SIZE.0);
+        let wrap_width = result_text_wrap_width(game_mode, width, style.padding);
+        let text_height = wrapped_text_height(ctx, text, &style, wrap_width);
+        let chrome = window_chrome_height(game_mode, style.padding);
+        let max_height = max_auto_height(monitor_size.map(|size| size.y));
+        let target = auto_window_height(text_height, chrome, MIN_SIZE.1, max_height);
+        if (target - inner.height()).abs() > AUTO_HEIGHT_EPSILON {
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(vec2(width, target)));
+            tracing::info!(
+                current = inner.height(),
+                target,
+                text_height,
+                wrap_width,
+                "окно перевода: высота подстроена под длину текста"
+            );
+        }
+    }
+}
+
 /// Содержимое окна перевода в классическом режиме Windows 2000.
 fn draw_classic(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>) {
     let ctx = ui.ctx().clone();
@@ -657,7 +839,7 @@ fn draw_classic(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>) {
             bottom: 0,
         }))
         .show(ui, |ui| {
-            let strip_height = TOP_STRIP_HEIGHT.max(WINDOW_BUTTON_SIZE + 6.0);
+            let strip_height = classic_strip_height();
             let (strip_rect, strip) = ui.allocate_exact_size(
                 vec2(ui.available_width(), strip_height),
                 egui::Sense::click_and_drag(),
@@ -1562,6 +1744,115 @@ mod tests {
         assert!(commands.contains(&ViewportCommand::Minimized(false)));
         assert!(commands.contains(&ViewportCommand::Focus));
         assert_eq!(commands.len(), 2);
+    }
+
+    /// Автоподстройка высоты (0.97.4): одна строка упирается в минимальную
+    /// высоту, 15 строк дают высоту «текст + обвязка окна», а очень длинный
+    /// текст ограничивается сверху `max_height` — окно не уходит за нижний край
+    /// экрана, и остаётся полоса прокрутки.
+    #[test]
+    fn auto_height_follows_the_text_length_and_is_capped() {
+        let ctx = egui::Context::default();
+        // Шрифт окна перевода регистрируется так же, как в `run_popup`.
+        theme::install_fonts(&ctx);
+        theme::apply(&ctx, theme::UI_FONT_SIZE);
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let cfg = Config::default();
+            let style = result_text_style(ui.ctx(), &cfg.ui, true);
+            let padding = style.padding;
+            let wrap = result_text_wrap_width(true, DEFAULT_SIZE.0, padding);
+            assert!(
+                wrap > 0.0 && wrap < DEFAULT_SIZE.0,
+                "ширина переноса {wrap} вне окна"
+            );
+
+            let max_height = max_auto_height(Some(1080.0));
+            assert_eq!(max_height, MAX_AUTO_HEIGHT);
+            let chrome = window_chrome_height(true, padding);
+            assert!(chrome > 0.0);
+
+            // Короткий перевод (одна строка) — высота упирается в минимум.
+            let short = wrapped_text_height(ui.ctx(), "Короткий перевод.", &style, wrap);
+            assert!(short > 0.0, "одна строка: {short}");
+            let height = auto_window_height(short, chrome, MIN_SIZE.1, max_height);
+            assert_eq!(height, MIN_SIZE.1, "одна строка: высота {height}");
+
+            // 15 строк — высота под текст, но ниже безопасного максимума.
+            let long: String = (1..=15)
+                .map(|i| format!("Строка {i}: длинный игровой диалог."))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let long_height = wrapped_text_height(ui.ctx(), &long, &style, wrap);
+            assert!(
+                long_height > short * 5.0,
+                "15 строк: {long_height} против {short}"
+            );
+            let height = auto_window_height(long_height, chrome, MIN_SIZE.1, max_height);
+            assert!(
+                height > MIN_SIZE.1 && height <= max_height,
+                "15 строк: высота {height}"
+            );
+            assert!(
+                (height - (long_height + chrome)).abs() < 0.5,
+                "высота {height} != текст {long_height} + обвязка {chrome}"
+            );
+
+            // Очень длинный текст — упор в безопасный максимум.
+            let huge: String = (1..=400)
+                .map(|i| format!("Строка {i}: очень длинный диалог с переносом."))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let huge_height = wrapped_text_height(ui.ctx(), &huge, &style, wrap);
+            assert!(huge_height > max_height, "400 строк: {huge_height}");
+            let height = auto_window_height(huge_height, chrome, MIN_SIZE.1, max_height);
+            assert_eq!(
+                height, max_height,
+                "длинный текст должен упираться в максимум"
+            );
+        });
+    }
+
+    /// Стандартный размер окна увеличен до 480×320 (0.97.4): крупный
+    /// многострочный абзац помещается с первого открытия.
+    #[test]
+    fn default_size_fits_long_dialogs() {
+        assert_eq!(DEFAULT_SIZE, (480.0, 320.0));
+        assert!(DEFAULT_SIZE.0 >= 480.0, "ширина {}", DEFAULT_SIZE.0);
+        assert!(DEFAULT_SIZE.1 >= 320.0, "высота {}", DEFAULT_SIZE.1);
+        assert!(MIN_SIZE.0 < DEFAULT_SIZE.0 && MIN_SIZE.1 < DEFAULT_SIZE.1);
+        assert!(MAX_AUTO_HEIGHT > DEFAULT_SIZE.1, "предел автовысоты");
+    }
+
+    /// Предел автовысоты зависит от монитора (0.97.4): 75 % его высоты, но не
+    /// больше 680 точек и не меньше минимального размера окна. Обвязка окна
+    /// классического режима выше, чем у игрового HUD.
+    #[test]
+    fn max_auto_height_follows_the_monitor() {
+        assert_eq!(max_auto_height(None), MAX_AUTO_HEIGHT);
+        assert_eq!(max_auto_height(Some(f32::NAN)), MAX_AUTO_HEIGHT);
+        assert_eq!(max_auto_height(Some(0.0)), MAX_AUTO_HEIGHT);
+        assert_eq!(max_auto_height(Some(1080.0)), MAX_AUTO_HEIGHT);
+        // Ноутбук 768 точек: 75 % — 576 точек, окно не закрывает весь экран.
+        assert!((max_auto_height(Some(768.0)) - 576.0).abs() < 0.5);
+        // Совсем низкий экран — не ниже минимальной высоты окна.
+        assert_eq!(max_auto_height(Some(100.0)), MIN_SIZE.1);
+        assert!(max_auto_height(Some(100.0)) >= MIN_SIZE.1);
+
+        // Обвязка: HUD — козырёк и отступы текста, классика — заголовок,
+        // нижняя панель и вдавленное поле.
+        let hud = window_chrome_height(true, 8.0);
+        let classic = window_chrome_height(false, 8.0);
+        assert!(
+            (hud - (HUD_HANDLE_HEIGHT + HUD_HINT_RESERVE + 16.0)).abs() < 0.01,
+            "обвязка HUD {hud}"
+        );
+        assert!(classic > hud, "классическая обвязка {classic} против {hud}");
+        // Вдавленное поле классического окна переносит текст уже, чем HUD.
+        let inner = DEFAULT_SIZE.0;
+        assert!(
+            result_text_wrap_width(false, inner, 8.0) < result_text_wrap_width(true, inner, 8.0),
+            "классическое поле должно быть уже HUD"
+        );
     }
 
 }
