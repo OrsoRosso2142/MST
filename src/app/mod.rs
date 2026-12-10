@@ -28,15 +28,18 @@ use crate::translate::worker::JobSender;
 enum SettingsTab {
     Ocr,
     Translate,
+    /// Оформление и поведение окна «MST — перевод» (0.97.2).
+    ResultWindow,
     Hotkeys,
     System,
 }
 
 impl SettingsTab {
     /// Подписи вкладок в порядке отображения.
-    const ALL: [(SettingsTab, &'static str); 4] = [
+    const ALL: [(SettingsTab, &'static str); 5] = [
         (SettingsTab::Ocr, "OCR (RapidOCR)"),
         (SettingsTab::Translate, "Перевод и прокси"),
+        (SettingsTab::ResultWindow, "Окно перевода"),
         (SettingsTab::Hotkeys, "Горячие клавиши"),
         (SettingsTab::System, "Система"),
     ];
@@ -49,7 +52,7 @@ pub const WINDOW_SIZE: (f32, f32) = (620.0, 600.0);
 pub const MIN_WINDOW_SIZE: (f32, f32) = (500.0, 460.0);
 
 /// Версия программы, отображаемая в заголовке окна и статус-баре.
-pub const VERSION_LABEL: &str = "0.97.1";
+pub const VERSION_LABEL: &str = "0.97.2";
 
 /// Отступ версии в статус-баре от треугольного ресайз-грипа (точки).
 ///
@@ -641,11 +644,11 @@ impl eframe::App for TranslatorApp {
 mod tests {
     use super::*;
 
-    /// Версия `0.97.1` отображается в заголовке окна и в статус-баре, а отступ
-    /// надписи `ver. 0.97.1` от ресайз-грипа — 18–20 px.
+    /// Версия `0.97.2` отображается в заголовке окна и в статус-баре, а отступ
+    /// надписи `ver. 0.97.2` от ресайз-грипа — 18–20 px.
     #[test]
-    fn version_and_status_bar_spacing_match_0_97_1() {
-        assert_eq!(VERSION_LABEL, "0.97.1");
+    fn version_and_status_bar_spacing_match_0_97_2() {
+        assert_eq!(VERSION_LABEL, "0.97.2");
         assert!(
             (18.0..=20.0).contains(&STATUS_VERSION_GAP),
             "отступ {} px вне диапазона 18–20",
@@ -664,8 +667,8 @@ mod tests {
         assert!(min_w >= 480.0, "минимальная ширина {min_w} мала для панелей");
     }
 
-    /// Кнопки вкладок настроек: OCR (RapidOCR), перевод и прокси, горячие
-    /// клавиши, система — без вкладок захвата/оверлея.
+    /// Кнопки вкладок настроек: OCR (RapidOCR), перевод и прокси, окно
+    /// перевода, горячие клавиши, система — без вкладок захвата/оверлея.
     #[test]
     fn settings_tabs_cover_the_new_architecture() {
         let labels: Vec<&str> = SettingsTab::ALL.iter().map(|(_, label)| *label).collect();
@@ -674,11 +677,20 @@ mod tests {
             vec![
                 "OCR (RapidOCR)",
                 "Перевод и прокси",
+                "Окно перевода",
                 "Горячие клавиши",
                 "Система"
             ]
         );
         assert!(!labels.iter().any(|l| l.contains("Захват")));
+        // Отдельная вкладка оформления окна результата (0.97.2).
+        assert!(labels.contains(&"Окно перевода"));
+        assert_eq!(
+            SettingsTab::ALL
+                .iter()
+                .position(|(tab, _)| *tab == SettingsTab::ResultWindow),
+            Some(2)
+        );
     }
 
     /// «Открыть папку» в «О программе» ведёт в родительский каталог файла.

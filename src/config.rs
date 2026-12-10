@@ -135,6 +135,65 @@ fn default_true() -> bool {
     true
 }
 
+/// Размер шрифта текста перевода в окне `MST — перевод` по умолчанию (0.97.2).
+pub const DEFAULT_RESULT_FONT_SIZE: f32 = 15.0;
+/// Внутренний отступ текста от краёв окна перевода по умолчанию (0.97.2).
+pub const DEFAULT_RESULT_PADDING: f32 = 8.0;
+/// Семейство шрифта окна перевода по умолчанию: Wine Tahoma интерфейса (0.97.2).
+pub const DEFAULT_RESULT_FONT_FAMILY: &str = "proportional";
+/// Светлый цвет текста игрового HUD по умолчанию (0.97.2).
+pub const DEFAULT_RESULT_TEXT_COLOR: [u8; 4] = [240, 240, 240, 255];
+/// Чёрный цвет текста классического окна Win2000 по умолчанию (0.97.2).
+pub const DEFAULT_RESULT_CLASSIC_TEXT_COLOR: [u8; 4] = [0, 0, 0, 255];
+/// Цвет подложки игрового HUD по умолчанию — тёмный графит (0.97.2).
+pub const DEFAULT_RESULT_BG_COLOR: [u8; 4] = [14, 14, 16, 255];
+/// Допустимый диапазон размера шрифта окна перевода (точки, 0.97.2).
+pub const RESULT_FONT_SIZE_RANGE: (f32, f32) = (10.0, 36.0);
+/// Допустимый диапазон внутренних отступов текста окна перевода (0.97.2).
+pub const RESULT_PADDING_RANGE: (f32, f32) = (2.0, 24.0);
+
+/// Ограничить размер шрифта окна перевода допустимым диапазоном.
+pub fn clamp_result_font_size(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(RESULT_FONT_SIZE_RANGE.0, RESULT_FONT_SIZE_RANGE.1)
+    } else {
+        DEFAULT_RESULT_FONT_SIZE
+    }
+}
+
+/// Ограничить внутренний отступ текста окна перевода допустимым диапазоном.
+pub fn clamp_result_padding(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(RESULT_PADDING_RANGE.0, RESULT_PADDING_RANGE.1)
+    } else {
+        DEFAULT_RESULT_PADDING
+    }
+}
+
+fn default_result_font_size() -> f32 {
+    DEFAULT_RESULT_FONT_SIZE
+}
+
+fn default_result_font_family() -> String {
+    DEFAULT_RESULT_FONT_FAMILY.to_owned()
+}
+
+fn default_result_text_color() -> [u8; 4] {
+    DEFAULT_RESULT_TEXT_COLOR
+}
+
+fn default_result_classic_text_color() -> [u8; 4] {
+    DEFAULT_RESULT_CLASSIC_TEXT_COLOR
+}
+
+fn default_result_bg_color() -> [u8; 4] {
+    DEFAULT_RESULT_BG_COLOR
+}
+
+fn default_result_padding() -> f32 {
+    DEFAULT_RESULT_PADDING
+}
+
 /// Настройки окна и интерфейса (версия 0.91: сворачиваемые блоки).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -190,6 +249,51 @@ pub struct UiConfig {
     /// автотаймеров. Действует только при `result_window_game_mode == true`.
     #[serde(default)]
     pub result_window_passthrough: bool,
+    /// Размер шрифта текста перевода в окне `MST — перевод` (0.97.2).
+    ///
+    /// Независим от мелкого системного шрифта интерфейса: диапазон
+    /// [`RESULT_FONT_SIZE_RANGE`] (10–36 px), по умолчанию 15 px.
+    #[serde(default = "default_result_font_size")]
+    pub translation_window_font_size: f32,
+    /// Шрифт текста перевода (0.97.2).
+    ///
+    /// `"proportional"` — основной шрифт Wine Tahoma, `"monospace"` —
+    /// моноширинный, иное значение — путь к `.ttf`/`.otf`-файлу на диске
+    /// (шрифт загружается в egui при первом кадре окна перевода).
+    #[serde(default = "default_result_font_family")]
+    pub translation_window_font_family: String,
+    /// Жирное начертание текста перевода поверх игр (0.97.2).
+    #[serde(default)]
+    pub translation_window_bold: bool,
+    /// Цвет текста игрового HUD: `[r, g, b, a]` (0.97.2).
+    #[serde(default = "default_result_text_color")]
+    pub translation_window_text_color: [u8; 4],
+    /// Цвет текста классического окна Win2000: `[r, g, b, a]` (0.97.2).
+    #[serde(default = "default_result_classic_text_color")]
+    pub translation_window_classic_text_color: [u8; 4],
+    /// Цвет подложки игрового HUD: `[r, g, b, a]` (0.97.2).
+    ///
+    /// Альфа-канал дополнительно умножается на
+    /// `translation_window_opacity` (ползунок «Прозрачность окна», 20–100 %).
+    #[serde(default = "default_result_bg_color")]
+    pub translation_window_bg_color: [u8; 4],
+    /// Внутренний отступ текста от краёв окна перевода (0.97.2).
+    ///
+    /// Диапазон [`RESULT_PADDING_RANGE`] (2–24 px), по умолчанию 8 px.
+    #[serde(default = "default_result_padding")]
+    pub translation_window_padding: f32,
+}
+
+impl UiConfig {
+    /// Размер шрифта окна перевода, ограниченный [`RESULT_FONT_SIZE_RANGE`].
+    pub fn result_font_size(&self) -> f32 {
+        clamp_result_font_size(self.translation_window_font_size)
+    }
+
+    /// Отступ текста окна перевода, ограниченный [`RESULT_PADDING_RANGE`].
+    pub fn result_padding(&self) -> f32 {
+        clamp_result_padding(self.translation_window_padding)
+    }
 }
 
 impl Default for UiConfig {
@@ -215,6 +319,13 @@ impl Default for UiConfig {
             auto_copy_result: true,
             result_window_game_mode: false,
             result_window_passthrough: false,
+            translation_window_font_size: DEFAULT_RESULT_FONT_SIZE,
+            translation_window_font_family: DEFAULT_RESULT_FONT_FAMILY.to_owned(),
+            translation_window_bold: false,
+            translation_window_text_color: DEFAULT_RESULT_TEXT_COLOR,
+            translation_window_classic_text_color: DEFAULT_RESULT_CLASSIC_TEXT_COLOR,
+            translation_window_bg_color: DEFAULT_RESULT_BG_COLOR,
+            translation_window_padding: DEFAULT_RESULT_PADDING,
         }
     }
 }
@@ -825,6 +936,96 @@ mod tests {
         assert!(!cfg.ui.show_history);
         assert_eq!(cfg.config_revision, 2);
     }
+
+    /// Оформление окна перевода (0.97.2): все новые поля сохраняются и
+    /// читаются, а старый `config.json` без них загружается со значениями по
+    /// умолчанию (`#[serde(default)]`), не теряя остальные настройки.
+    #[test]
+    fn result_window_style_defaults_and_roundtrip() {
+        let cfg = Config::default();
+        assert_eq!(cfg.ui.translation_window_font_size, 15.0);
+        assert_eq!(cfg.ui.translation_window_font_family, "proportional");
+        assert!(!cfg.ui.translation_window_bold);
+        assert_eq!(cfg.ui.translation_window_text_color, [240, 240, 240, 255]);
+        assert_eq!(
+            cfg.ui.translation_window_classic_text_color,
+            [0, 0, 0, 255]
+        );
+        assert_eq!(cfg.ui.translation_window_bg_color, [14, 14, 16, 255]);
+        assert_eq!(cfg.ui.translation_window_padding, 8.0);
+        // По умолчанию окно перевода всегда поверх остальных окон (0.97.2).
+        assert!(cfg.ui.translation_window_on_top);
+
+        let mut custom = Config::default();
+        custom.ui.translation_window_font_size = 26.0;
+        custom.ui.translation_window_font_family = "/usr/share/fonts/TTF/DejaVuSans.ttf".to_string();
+        custom.ui.translation_window_bold = true;
+        custom.ui.translation_window_text_color = [255, 235, 59, 255];
+        custom.ui.translation_window_classic_text_color = [10, 36, 106, 255];
+        custom.ui.translation_window_bg_color = [0, 0, 0, 200];
+        custom.ui.translation_window_padding = 14.0;
+        custom.ui.result_window_game_mode = true;
+        let json = serde_json::to_string(&custom).expect("сериализация конфига");
+        assert!(json.contains("\"translation_window_font_size\":26"), "json: {json}");
+        assert!(json.contains("translation_window_font_family"), "json: {json}");
+        assert!(json.contains("\"translation_window_bold\":true"), "json: {json}");
+        assert!(json.contains("translation_window_classic_text_color"), "json: {json}");
+        let back: Config = serde_json::from_str(&json).expect("десериализация конфига");
+        assert_eq!(back.ui.translation_window_font_size, 26.0);
+        assert_eq!(
+            back.ui.translation_window_font_family,
+            "/usr/share/fonts/TTF/DejaVuSans.ttf"
+        );
+        assert!(back.ui.translation_window_bold);
+        assert_eq!(back.ui.translation_window_text_color, [255, 235, 59, 255]);
+        assert_eq!(
+            back.ui.translation_window_classic_text_color,
+            [10, 36, 106, 255]
+        );
+        assert_eq!(back.ui.translation_window_bg_color, [0, 0, 0, 200]);
+        assert_eq!(back.ui.translation_window_padding, 14.0);
+
+        // Старый config.json без полей оформления: значения по умолчанию.
+        let old = r#"{
+            "config_revision": 5,
+            "ui": { "translation_window_opacity": 0.75, "translation_window_on_top": false }
+        }"#;
+        let old: Config = serde_json::from_str(old).expect("старый конфиг читается");
+        assert!((old.ui.translation_window_opacity - 0.75).abs() < 1e-6);
+        assert!(!old.ui.translation_window_on_top);
+        assert_eq!(old.ui.translation_window_font_size, 15.0);
+        assert_eq!(old.ui.translation_window_font_family, "proportional");
+        assert!(!old.ui.translation_window_bold);
+        assert_eq!(old.ui.translation_window_text_color, [240, 240, 240, 255]);
+        assert_eq!(old.ui.translation_window_classic_text_color, [0, 0, 0, 255]);
+        assert_eq!(old.ui.translation_window_bg_color, [14, 14, 16, 255]);
+        assert_eq!(old.ui.translation_window_padding, 8.0);
+    }
+
+    /// Размер шрифта (10–36 px) и отступы (2–24 px) окна перевода
+    /// ограничиваются допустимым диапазоном (0.97.2).
+    #[test]
+    fn result_window_font_size_and_padding_are_clamped() {
+        assert_eq!(RESULT_FONT_SIZE_RANGE, (10.0, 36.0));
+        assert_eq!(RESULT_PADDING_RANGE, (2.0, 24.0));
+        assert_eq!(clamp_result_font_size(1.0), 10.0);
+        assert_eq!(clamp_result_font_size(200.0), 36.0);
+        assert_eq!(clamp_result_font_size(f32::NAN), DEFAULT_RESULT_FONT_SIZE);
+        assert_eq!(clamp_result_padding(-5.0), 2.0);
+        assert_eq!(clamp_result_padding(100.0), 24.0);
+        assert_eq!(clamp_result_padding(f32::INFINITY), DEFAULT_RESULT_PADDING);
+
+        let mut cfg = Config::default();
+        cfg.ui.translation_window_font_size = 4.0;
+        cfg.ui.translation_window_padding = 99.0;
+        assert_eq!(cfg.ui.result_font_size(), 10.0);
+        assert_eq!(cfg.ui.result_padding(), 24.0);
+        cfg.ui.translation_window_font_size = 22.0;
+        cfg.ui.translation_window_padding = 12.0;
+        assert_eq!(cfg.ui.result_font_size(), 22.0);
+        assert_eq!(cfg.ui.result_padding(), 12.0);
+    }
+
 
     /// Провайдер, выбранный в верхней панели, сохраняется в
     /// `translate.engine` и мгновенно подхватывается вторым процессом

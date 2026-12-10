@@ -100,6 +100,237 @@ pub fn clamp_opacity(value: f32) -> f32 {
     value.clamp(OPACITY_RANGE.0, OPACITY_RANGE.1)
 }
 
+/// Варианты выбора шрифта окна перевода в настройках (0.97.2).
+pub const RESULT_FONT_OPTIONS: [(&str, &str); 2] = [
+    ("proportional", "Wine Tahoma (интерфейс)"),
+    ("monospace", "Моноширинный (Monospace)"),
+];
+
+/// Имя семьи шрифтов для пользовательского `.ttf`/`.otf`-файла (0.97.2).
+pub const RESULT_CUSTOM_FAMILY: &str = "MST-Result";
+
+/// Быстрые пресеты цвета текста окна перевода (0.97.2).
+pub const RESULT_TEXT_PRESETS: [(&str, [u8; 4]); 5] = [
+    ("Белый", [240, 240, 240, 255]),
+    ("Жёлтый (субтитры)", [255, 235, 59, 255]),
+    ("Зелёный", [120, 230, 120, 255]),
+    ("Голубой", [130, 220, 255, 255]),
+    ("Чёрный", [0, 0, 0, 255]),
+];
+
+/// Быстрые пресеты цвета подложки игрового HUD (0.97.2).
+pub const RESULT_BG_PRESETS: [(&str, [u8; 4]); 3] = [
+    ("Тёмный графит", [14, 14, 16, 255]),
+    ("Чёрный", [0, 0, 0, 255]),
+    ("Тёмно-синий Win2000", [10, 36, 106, 255]),
+];
+
+/// Пример текста для живого предпросмотра оформления (0.97.2).
+pub const RESULT_PREVIEW_SAMPLE: &str =
+    "Пример перевода: The quick brown fox jumps over the lazy dog → «Быстрая \
+     коричневая лиса прыгает через ленивую собаку»";
+
+/// Цвет из конфигурации (`[r, g, b, a]`) в [`Color32`].
+pub fn rgba_to_color(rgba: [u8; 4]) -> Color32 {
+    Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3])
+}
+
+/// Похоже ли значение настройки на путь к файлу шрифта (`.ttf`/`.otf`).
+pub fn is_font_file(family: &str) -> bool {
+    std::path::Path::new(family.trim())
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ttf") || ext.eq_ignore_ascii_case("otf"))
+}
+
+/// Семейство шрифта текста перевода по настройке
+/// `ui.translation_window_font_family` (0.97.2).
+///
+/// `"monospace"` — моноширинный шрифт; путь к существующему `.ttf`/`.otf` —
+/// семья [`RESULT_CUSTOM_FAMILY`] (файл регистрируется в
+/// [`ensure_result_font`]); всё остальное, в том числе пустое значение и
+/// несуществующий файл, — Wine Tahoma интерфейса.
+pub fn result_font_family(family: &str) -> egui::FontFamily {
+    let name = family.trim();
+    if name.eq_ignore_ascii_case("monospace") {
+        return egui::FontFamily::Monospace;
+    }
+    if is_font_file(name) && std::path::Path::new(name).is_file() {
+        return egui::FontFamily::Name(RESULT_CUSTOM_FAMILY.into());
+    }
+    egui::FontFamily::Proportional
+}
+
+/// Зарегистрировать пользовательский шрифт окна перевода в egui (0.97.2).
+///
+/// Файл читается с диска один раз: путь запоминается в `ctx.data`, а при смене
+/// файла шрифт регистрируется заново под именем с хешем пути. Ошибка чтения
+/// только логируется — окно продолжает рисоваться шрифтом интерфейса.
+pub fn ensure_result_font(ctx: &egui::Context, family: &str) {
+    let name = family.trim();
+    if !is_font_file(name) {
+        return;
+    }
+    let key = egui::Id::new("mst-result-font-path");
+    if ctx.data(|d| d.get_temp::<String>(key)).as_deref() == Some(name) {
+        return;
+    }
+    let bytes = match std::fs::read(name) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            tracing::warn!(path = name, "шрифт окна перевода не прочитан: {e}");
+            return;
+        }
+    };
+    // Имя шрифта содержит хеш пути: смена файла регистрирует новый шрифт, а
+    // повторный кадр с тем же путём ничего не перезагружает.
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(name, &mut hasher);
+    let font_name = format!("mst-result-{:x}", std::hash::Hasher::finish(&hasher));
+    ctx.add_font(egui::epaint::text::FontInsert::new(
+        &font_name,
+        egui::FontData::from_owned(bytes),
+        vec![egui::epaint::text::InsertFontFamily {
+            family: egui::FontFamily::Name(RESULT_CUSTOM_FAMILY.into()),
+            priority: egui::epaint::text::FontPriority::Highest,
+        }],
+    ));
+    ctx.data_mut(|d| d.insert_temp(key, name.to_owned()));
+    tracing::info!(path = name, "шрифт окна перевода загружен");
+}
+
+/// Зарегистрирована ли уже семья [`RESULT_CUSTOM_FAMILY`] в этом контексте.
+///
+/// Нужно, чтобы не отдать egui неизвестную семью шрифтов: `Fonts` паникует,
+/// если семья не привязана ни к одному шрифту. Поэтому кадр, в котором
+/// пользовательский `.ttf` только поставлен в очередь загрузки, рисуется
+/// шрифтом интерфейса.
+pub fn result_custom_font_ready(ctx: &egui::Context) -> bool {
+    ctx.fonts(|fonts| {
+        fonts
+            .definitions()
+            .families
+            .contains_key(&egui::FontFamily::Name(RESULT_CUSTOM_FAMILY.into()))
+    })
+}
+
+/// Семейство шрифта текста перевода с учётом фактически загруженных шрифтов.
+pub fn result_font_family_ready(ctx: &egui::Context, family: &str) -> egui::FontFamily {
+    let family = result_font_family(family);
+    if matches!(family, egui::FontFamily::Name(_)) && !result_custom_font_ready(ctx) {
+        return egui::FontFamily::Proportional;
+    }
+    family
+}
+
+/// Оформление текста перевода, собранное из настроек (0.97.2).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResultTextStyle {
+    /// Шрифт: размер `translation_window_font_size` и выбранная семья.
+    pub font: FontId,
+    /// Цвет текста: `translation_window_text_color` для игрового HUD,
+    /// `translation_window_classic_text_color` для окна Windows 2000.
+    pub color: Color32,
+    /// Жирное начертание: вторая отрисовка со сдвигом 0.6 px.
+    pub bold: bool,
+    /// Внутренний отступ текста от краёв окна.
+    pub padding: f32,
+}
+
+/// Собрать оформление текста окна перевода из конфигурации (0.97.2).
+///
+/// `game_mode = true` — игровой HUD (светлый текст по умолчанию), `false` —
+/// классическое белое окно Win2000 (чёрный текст по умолчанию). Пользовательский
+/// шрифт (`.ttf`/`.otf`) регистрируется здесь же; пока egui не применил его,
+/// используется шрифт интерфейса — паники на неизвестной семье не будет.
+pub fn result_text_style(
+    ctx: &egui::Context,
+    cfg: &crate::config::UiConfig,
+    game_mode: bool,
+) -> ResultTextStyle {
+    let rgba = if game_mode {
+        cfg.translation_window_text_color
+    } else {
+        cfg.translation_window_classic_text_color
+    };
+    ensure_result_font(ctx, &cfg.translation_window_font_family);
+    ResultTextStyle {
+        font: FontId::new(
+            cfg.result_font_size(),
+            result_font_family_ready(ctx, &cfg.translation_window_font_family),
+        ),
+        color: rgba_to_color(rgba),
+        bold: cfg.translation_window_bold,
+        padding: cfg.result_padding(),
+    }
+}
+
+/// Нарисовать текст перевода с переносом по ширине и (при необходимости)
+/// жирным начертанием — двойной отрисовкой со сдвигом 0.6 px (0.97.2).
+pub fn paint_result_text(ui: &mut egui::Ui, text: &str, style: &ResultTextStyle) -> egui::Rect {
+    let wrap = ui.available_width().max(1.0);
+    let galley = ui
+        .painter()
+        .layout(text.to_owned(), style.font.clone(), style.color, wrap);
+    let size = galley.size().max(vec2(1.0, 1.0));
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let painter = ui.painter();
+    painter.galley(rect.min, galley.clone(), style.color);
+    if style.bold {
+        painter.galley(rect.min + vec2(0.6, 0.0), galley, style.color);
+    }
+    rect
+}
+
+/// Нарисовать текст перевода внутри заданного прямоугольника — используется
+/// живым предпросмотром в настройках (0.97.2).
+pub fn paint_result_text_in(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    text: &str,
+    style: &ResultTextStyle,
+) {
+    let galley = painter.layout(
+        text.to_owned(),
+        style.font.clone(),
+        style.color,
+        rect.width().max(1.0),
+    );
+    painter.galley(rect.min, galley.clone(), style.color);
+    if style.bold {
+        painter.galley(rect.min + vec2(0.6, 0.0), galley, style.color);
+    }
+}
+
+/// Уровень окна перевода по настройке `ui.translation_window_on_top` (0.97.2).
+pub fn window_level(on_top: bool) -> egui::WindowLevel {
+    if on_top {
+        egui::WindowLevel::AlwaysOnTop
+    } else {
+        egui::WindowLevel::Normal
+    }
+}
+
+/// Нужно ли отправить `ViewportCommand::WindowLevel` в этом кадре (0.97.2).
+///
+/// Уровень подтверждается:
+/// * при первом кадре и любом изменении настройки (`on_top != applied`) — в том
+///   числе когда пользователь выключил «держать поверх всех окон»;
+/// * при получении фокуса и переключении режима «игровой / классический»
+///   (`focus`, `mode_changed`), но только если окно должно быть сверху: KWin
+///   иногда снимает уровень после показа окна или смены режима.
+pub fn should_apply_window_level(
+    on_top: bool,
+    applied: bool,
+    focus: bool,
+    mode_changed: bool,
+) -> bool {
+    if on_top != applied {
+        return true;
+    }
+    on_top && (focus || mode_changed)
+}
+
 /// Работаем ли под Wayland (в том числе XWayland-клиенты Wayland-сессии).
 ///
 /// На Wayland клиент не может ни узнать координаты своего окна, ни задать их,
@@ -237,6 +468,9 @@ pub fn run_popup() -> anyhow::Result<()> {
         shared: shared.clone(),
         store: store.clone(),
         passthrough,
+        // Первый кадр всегда подтверждает уровень окна (0.97.2).
+        on_top: false,
+        game_mode: game,
     };
     eframe::run_native(
         TITLE,
@@ -258,6 +492,14 @@ struct ResultWindowApp {
     store: Arc<Store>,
     /// Последнее применённое значение сквозного клика (`MousePassthrough`).
     passthrough: bool,
+    /// Последнее применённое значение «окно поверх всех окон» (0.97.2).
+    ///
+    /// Начинается с `false`, поэтому первый же кадр подтверждает уровень
+    /// `WindowLevel::AlwaysOnTop`, даже если `ViewportBuilder` его уже задал.
+    on_top: bool,
+    /// Последний применённый режим окна: смена «игровой / классический» заново
+    /// подтверждает уровень окна (0.97.2).
+    game_mode: bool,
 }
 
 impl eframe::App for ResultWindowApp {
@@ -265,6 +507,30 @@ impl eframe::App for ResultWindowApp {
         let ctx = ui.ctx().clone();
         self.shared.set_egui_ctx(ctx.clone());
         let cfg = self.store.snapshot();
+        // Окно перевода всегда поверх остальных окон (0.97.2): уровень
+        // подтверждается при первом кадре, при изменении настройки, при
+        // получении фокуса и при смене режима — иначе KWin на Wayland может
+        // опустить окно под игру или браузер.
+        let on_top = cfg.ui.translation_window_on_top;
+        let focus = self.shared.take_translation_focus();
+        if focus {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        let mode_changed = self.game_mode != cfg.ui.result_window_game_mode;
+        if should_apply_window_level(on_top, self.on_top, focus, mode_changed) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(window_level(on_top)));
+            tracing::info!(
+                on_top,
+                focus,
+                mode_changed,
+                "окно перевода: уровень окна подтверждён"
+            );
+        }
+        self.on_top = on_top;
+        self.game_mode = cfg.ui.result_window_game_mode;
+        // Пользовательский шрифт окна перевода (`.ttf`/`.otf`) регистрируется
+        // один раз на путь (0.97.2).
+        ensure_result_font(&ctx, &cfg.ui.translation_window_font_family);
         // Сквозной клик мог измениться из настроек, трея, `--hud-move` или
         // кнопкой «Закрепить» — применяем к живому окну через `MousePassthrough`.
         let passthrough =
@@ -311,18 +577,18 @@ impl eframe::App for ResultWindowApp {
 /// Содержимое окна перевода в классическом режиме Windows 2000.
 fn draw_classic(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>) {
     let ctx = ui.ctx().clone();
-    // Разовый перевод области (0.83): окно перевода создано/показано —
-    // выводим его на передний план, чтобы результат сразу был виден.
-    if shared.take_translation_focus() {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-    }
+    // Фокус и подтверждение уровня окна обрабатываются в `ResultWindowApp::ui`
+    // (0.97.2), поэтому окно перевода гарантированно остаётся поверх всех.
     let cfg = store.snapshot();
     let opacity = clamp_opacity(cfg.ui.translation_window_opacity);
     let close_requested = ctx.input(|i| i.viewport().close_requested());
     let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
     let released = ctx.input(|i| i.pointer.any_released());
     let text = shared.lock().translation.clone().unwrap_or_default();
-    let font_size = cfg.ui.font_size.clamp(9.0, 32.0);
+    // Оформление текста из вкладки «Окно перевода» (0.97.2): свой размер
+    // шрифта, шрифт, жирность, цвет классического окна и отступы.
+    let style = result_text_style(&ctx, &cfg.ui, false);
+    let padding = style.padding;
     // Внешний прямоугольник вьюпорта: по нему рисуется тонкая рамка окна и
     // вычисляются экранные координаты окна для маскирования в OCR.
     let outer_rect = ui.max_rect();
@@ -427,12 +693,14 @@ fn draw_classic(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>) {
         });
 
     // Центральное белое вдавленное поле перевода со скроллом Win2000.
+    // Внутренний отступ текста задаётся вкладкой «Окно перевода» (0.97.2).
+    let pad = padding.round().clamp(0.0, 24.0) as i8;
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.inner_margin(egui::Margin {
-            left: 8,
-            right: 8,
-            top: 4,
-            bottom: 4,
+            left: pad,
+            right: pad,
+            top: pad,
+            bottom: pad,
         }))
         .show(ui, |ui| {
             let body_height = ui.available_height().max(10.0);
@@ -459,10 +727,14 @@ fn draw_classic(ui: &mut egui::Ui, shared: &Shared, store: &Arc<Store>) {
                     true,
                     |ui| {
                         if text.trim().is_empty() {
-                            ui.label(RESULT_PLACEHOLDER);
+                            // Заглушка тем же шрифтом, но приглушённого цвета.
+                            let mut placeholder = style.clone();
+                            placeholder.color = theme::with_alpha(style.color, 0.6);
+                            paint_result_text(ui, RESULT_PLACEHOLDER, &placeholder);
                         } else {
-                            // Label переносит строки по ширине доступной области.
-                            ui.label(egui::RichText::new(&text).size(font_size));
+                            // Перенос строк по ширине с выбранным шрифтом,
+                            // размером, жирностью и цветом (0.97.2).
+                            paint_result_text(ui, &text, &style);
                         }
                     },
                 );
@@ -573,25 +845,21 @@ fn draw_game(
     cfg: &Config,
 ) -> bool {
     let ctx = ui.ctx().clone();
-    if shared.take_translation_focus() {
-        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-    }
+    // Фокус и уровень окна подтверждаются в `ResultWindowApp::ui` (0.97.2).
     let opacity = clamp_opacity(cfg.ui.translation_window_opacity);
     let passthrough = cfg.ui.result_window_passthrough;
     let text = shared.lock().translation.clone().unwrap_or_default();
-    let font_size = cfg.ui.font_size.clamp(9.0, 32.0);
+    // Оформление текста и подложки из вкладки «Окно перевода» (0.97.2).
+    let style = result_text_style(&ctx, &cfg.ui, true);
+    let padding = style.padding;
     let outer = ui.max_rect();
     let mut close = ctx.input(|i| i.viewport().close_requested());
 
-    // Полупрозрачный фон HUD (тёмная плашка — текст читается поверх любой
-    // игровой сцены).
-    let alpha = (205.0 * opacity).round().clamp(0.0, 255.0) as u8;
+    // Полупрозрачный фон HUD: цвет подложки задаётся в настройках, альфа-канал
+    // умножается на ползунок «Прозрачность окна» (20–100 %).
+    let background = theme::with_alpha(rgba_to_color(cfg.ui.translation_window_bg_color), opacity);
     let painter = ui.painter();
-    painter.rect_filled(
-        outer,
-        egui::CornerRadius::ZERO,
-        Color32::from_rgba_unmultiplied(14, 14, 16, alpha),
-    );
+    painter.rect_filled(outer, egui::CornerRadius::ZERO, background);
     // В закреплённом режиме — тонкий контур 1 px, в режиме перемещения —
     // яркая рамка 2 px, чтобы режим был заметен на любом фоне (0.95.4).
     if passthrough {
@@ -627,26 +895,26 @@ fn draw_game(
     }
 
     // Текст перевода: верхний отступ всегда резервирует место под козырёк,
-    // поэтому текст не прыгает при переключении режимов (0.95.4).
+    // поэтому текст не прыгает при переключении режимов (0.95.4). Остальные
+    // отступы задаются вкладкой «Окно перевода» (0.97.2).
+    let pad = padding.round().clamp(0.0, 24.0) as i8;
     let mut scrollbar: Option<Rect> = None;
     egui::CentralPanel::default()
         .frame(egui::Frame::NONE.inner_margin(egui::Margin {
-            left: 8,
-            right: 8,
-            top: 8 + HUD_HANDLE_HEIGHT as i8,
-            bottom: 8,
+            left: pad,
+            right: pad,
+            top: pad + HUD_HANDLE_HEIGHT as i8,
+            bottom: pad,
         }))
         .show(ui, |ui| {
             let body = |ui: &mut egui::Ui| {
                 ui.set_min_width(ui.available_width());
                 if text.trim().is_empty() {
-                    ui.label(
-                        egui::RichText::new(RESULT_PLACEHOLDER)
-                            .size(font_size)
-                            .color(Color32::from_rgba_unmultiplied(240, 240, 240, 140)),
-                    );
+                    let mut placeholder = style.clone();
+                    placeholder.color = theme::with_alpha(style.color, 0.55);
+                    paint_result_text(ui, RESULT_PLACEHOLDER, &placeholder);
                 } else {
-                    ui.label(egui::RichText::new(&text).size(font_size).color(GAME_TEXT));
+                    paint_result_text(ui, &text, &style);
                 }
             };
             if passthrough {
@@ -673,13 +941,14 @@ fn draw_game(
         // 3) Козырёк — оверлей поверх содержимого, с приоритетом над краями.
         close |= draw_hud_handle(ui, store, passthrough);
 
-        // Подсказка, как включить сквозной клик (только кнопкой, 0.95.7).
+        // Подсказка, как включить сквозной клик (только кнопкой, 0.95.7):
+        // цвет — тот же светлый, что и цвет текста HUD по умолчанию (0.97.2).
         ui.painter().text(
             pos2(outer.left() + 8.0, outer.bottom() - 6.0),
             Align2::LEFT_BOTTOM,
             GAME_HINT,
             FontId::proportional(10.0),
-            Color32::from_rgba_unmultiplied(235, 235, 235, 150),
+            theme::with_alpha(GAME_TEXT, 0.6),
         );
     }
 
@@ -1147,5 +1416,201 @@ mod tests {
         assert!(thin > 0.0 && thin <= 2.0, "тонкая рамка {thin} px");
         assert!(thin < thick, "рамка окна перевода не тоньше главного окна");
     }
+
+    /// Оформление текста окна перевода берётся из настроек (0.97.2): размер
+    /// шрифта 10–36 px, жирность, отступы 2–24 px и разные цвета для игрового
+    /// HUD и классического окна Win2000.
+    #[test]
+    fn result_text_style_follows_the_settings() {
+        egui::__run_test_ui(|ui| {
+            let ctx = ui.ctx();
+            let mut cfg = Config::default();
+            let hud = result_text_style(ctx, &cfg.ui, true);
+            assert_eq!(hud.font.size, 15.0);
+            assert_eq!(hud.font.family, egui::FontFamily::Proportional);
+            assert_eq!(hud.color, egui::Color32::from_rgb(240, 240, 240));
+            assert!(!hud.bold);
+            assert_eq!(hud.padding, 8.0);
+            // Классическое окно — чёрный текст на белом поле.
+            assert_eq!(
+                result_text_style(ctx, &cfg.ui, false).color,
+                egui::Color32::BLACK
+            );
+
+            cfg.ui.translation_window_font_size = 30.0;
+            cfg.ui.translation_window_bold = true;
+            cfg.ui.translation_window_padding = 16.0;
+            cfg.ui.translation_window_font_family = "monospace".to_string();
+            cfg.ui.translation_window_text_color = [255, 235, 59, 255];
+            let hud = result_text_style(ctx, &cfg.ui, true);
+            assert_eq!(hud.font.size, 30.0);
+            assert_eq!(hud.font.family, egui::FontFamily::Monospace);
+            assert!(hud.bold);
+            assert_eq!(hud.padding, 16.0);
+            assert_eq!(hud.color, egui::Color32::from_rgb(255, 235, 59));
+
+            // Значения вне диапазона обрезаются: 10–36 px и 2–24 px.
+            cfg.ui.translation_window_font_size = 100.0;
+            cfg.ui.translation_window_padding = 0.0;
+            let hud = result_text_style(ctx, &cfg.ui, true);
+            assert_eq!(hud.font.size, 36.0);
+            assert_eq!(hud.padding, 2.0);
+            cfg.ui.translation_window_font_size = 1.0;
+            cfg.ui.translation_window_padding = 200.0;
+            let hud = result_text_style(ctx, &cfg.ui, true);
+            assert_eq!(hud.font.size, 10.0);
+            assert_eq!(hud.padding, 24.0);
+        });
+    }
+
+    /// Шрифт окна перевода: `proportional` / `monospace` / путь к `.ttf`/`.otf`
+    /// (0.97.2). Несуществующий файл безопасно откатывается на Wine Tahoma.
+    #[test]
+    fn result_font_family_detects_the_font_kind() {
+        assert!(is_font_file("/usr/share/fonts/TTF/DejaVuSans.ttf"));
+        assert!(is_font_file("C:\\fonts\\font.OTF"));
+        assert!(!is_font_file("proportional"));
+        assert!(!is_font_file("monospace"));
+        assert!(!is_font_file(""));
+        assert_eq!(
+            result_font_family("proportional"),
+            egui::FontFamily::Proportional
+        );
+        assert_eq!(
+            result_font_family(" Monospace "),
+            egui::FontFamily::Monospace
+        );
+        assert_eq!(result_font_family(""), egui::FontFamily::Proportional);
+        assert_eq!(
+            result_font_family("/nope/missing.ttf"),
+            egui::FontFamily::Proportional
+        );
+        assert_eq!(RESULT_CUSTOM_FAMILY, "MST-Result");
+        // Оба варианта выбора есть в списке настроек.
+        let ids: Vec<&str> = RESULT_FONT_OPTIONS.iter().map(|(id, _)| *id).collect();
+        assert_eq!(ids, vec!["proportional", "monospace"]);
+    }
+
 }
+
+    /// Уровень окна перевода: по умолчанию поверх всех, а команда
+    /// `WindowLevel` уходит на первом кадре, при смене настройки, при фокусе и
+    /// при смене режима (0.97.2).
+    #[test]
+    fn result_window_is_kept_on_top() {
+        let cfg = Config::default();
+        assert!(
+            cfg.ui.translation_window_on_top,
+            "по умолчанию окно перевода поверх всех окон"
+        );
+        assert_eq!(window_level(true), egui::WindowLevel::AlwaysOnTop);
+        assert_eq!(window_level(false), egui::WindowLevel::Normal);
+        // Первый кадр: `applied = false` → уровень подтверждается.
+        assert!(should_apply_window_level(true, false, false, false));
+        // Ничего не изменилось — повторно не отправляем.
+        assert!(!should_apply_window_level(true, true, false, false));
+        // Фокус и смена режима заново подтверждают AlwaysOnTop.
+        assert!(should_apply_window_level(true, true, true, false));
+        assert!(should_apply_window_level(true, true, false, true));
+        // Пользователь выключил «поверх всех» — команда Normal уходит один раз.
+        assert!(should_apply_window_level(false, true, false, false));
+        assert!(!should_apply_window_level(false, false, false, false));
+        assert!(!should_apply_window_level(false, false, true, true));
+    }
+
+    /// Пресеты цветов и предпросмотр (0.97.2): подписи из требований, цвет
+    /// подложки с учётом прозрачности окна.
+    #[test]
+    fn result_color_presets_cover_the_required_colors() {
+        let names: Vec<&str> = RESULT_TEXT_PRESETS.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            names,
+            vec!["Белый", "Жёлтый (субтитры)", "Зелёный", "Голубой", "Чёрный"]
+        );
+        assert_eq!(
+            RESULT_TEXT_PRESETS[0].1,
+            crate::config::DEFAULT_RESULT_TEXT_COLOR
+        );
+        assert_eq!(RESULT_TEXT_PRESETS[4].1, [0, 0, 0, 255]);
+        let backgrounds: Vec<&str> = RESULT_BG_PRESETS.iter().map(|(name, _)| *name).collect();
+        assert_eq!(
+            backgrounds,
+            vec!["Тёмный графит", "Чёрный", "Тёмно-синий Win2000"]
+        );
+        assert_eq!(
+            RESULT_BG_PRESETS[0].1,
+            crate::config::DEFAULT_RESULT_BG_COLOR
+        );
+        assert_eq!(RESULT_BG_PRESETS[2].1, [10, 36, 106, 255]);
+        assert!(RESULT_PREVIEW_SAMPLE.contains("Пример перевода"));
+        // Альфа подложки умножается на прозрачность окна (20–100 %).
+        let opaque = theme::with_alpha(rgba_to_color(RESULT_BG_PRESETS[0].1), 1.0);
+        assert_eq!(opaque.a(), 255);
+        let half = theme::with_alpha(rgba_to_color(RESULT_BG_PRESETS[0].1), 0.5);
+        assert_eq!(half.a(), 128);
+    }
+
+    /// Отрисовка текста перевода и живой предпросмотр работают без окна.
+    #[test]
+    fn result_text_renders_headless() {
+        egui::__run_test_ui(|ui| {
+            theme::apply(ui.ctx(), 13.0);
+            let mut cfg = Config::default();
+            cfg.ui.translation_window_bold = true;
+            let style = result_text_style(ui.ctx(), &cfg.ui, true);
+            let rect = paint_result_text(ui, "Привет, MST!", &style);
+            assert!(rect.width() >= 0.0 && rect.height() >= 0.0);
+            paint_result_text_in(ui.painter(), rect, RESULT_PREVIEW_SAMPLE, &style);
+            // Регистрация шрифта не паникует ни для варианта по умолчанию, ни
+            // для отсутствующего файла.
+            ensure_result_font(ui.ctx(), "proportional");
+            ensure_result_font(ui.ctx(), "/nope/missing.ttf");
+        });
+    }
+
+    /// Пользовательский `.ttf` подхватывается на следующем кадре (0.97.2):
+    /// первый кадр рисуется шрифтом интерфейса (egui ещё не применил файл), а
+    /// второй — уже выбранным шрифтом, без паники на неизвестной семье.
+    #[test]
+    fn custom_font_is_used_from_the_next_frame() {
+        let Some(path) = [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        ]
+        .into_iter()
+        .find(|path| std::path::Path::new(path).is_file())
+        else {
+            return; // в системе нет .ttf — проверять нечего
+        };
+        let ctx = egui::Context::default();
+        let mut cfg = Config::default();
+        cfg.ui.translation_window_font_family = path.to_string();
+        let mut families: Vec<Option<egui::FontFamily>> = Vec::new();
+        for _ in 0..2 {
+            // `run_ui` может выполнить несколько проходов за кадр — берём семью
+            // первого прохода, чтобы не плодить записи.
+            let mut recorded = None;
+            let _ = ctx.run_ui(Default::default(), |ui| {
+                let style = result_text_style(ui.ctx(), &cfg.ui, true);
+                if recorded.is_none() {
+                    recorded = Some(style.font.family.clone());
+                }
+                let _ = paint_result_text(ui, "MST — перевод", &style);
+            });
+            families.push(recorded);
+        }
+        assert_eq!(
+            families.first().cloned().flatten(),
+            Some(egui::FontFamily::Proportional),
+            "первый кадр — шрифт интерфейса: {families:?}"
+        );
+        assert_eq!(
+            families.get(1).cloned().flatten(),
+            Some(egui::FontFamily::Name(RESULT_CUSTOM_FAMILY.into())),
+            "второй кадр — пользовательский шрифт: {families:?}"
+        );
+        assert!(result_custom_font_ready(&ctx));
+    }
+
 

@@ -1,8 +1,9 @@
 //! Модальное окно настроек MST 0.9.
 //!
-//! Четыре вкладки: **OCR (RapidOCR)**, **Перевод и прокси**, **Горячие
-//! клавиши** и **Система**. Настроек непрерывного захвата, FPS, стабилизации
-//! кадра и оверлея больше нет — этих подсистем в версии 0.9 не существует.
+//! Пять вкладок: **OCR (RapidOCR)**, **Перевод и прокси**, **Окно перевода**
+//! (оформление окна `MST — перевод`, версия 0.97.2), **Горячие клавиши** и
+//! **Система**. Настроек непрерывного захвата, FPS, стабилизации кадра и
+//! оверлея больше нет — этих подсистем в версии 0.9 не существует.
 
 use eframe::egui;
 
@@ -30,7 +31,9 @@ impl TranslatorApp {
             &mut pos,
             560.0,
             |ui| {
-                ui.horizontal(|ui| {
+                // Вкладок стало пять (0.97.2): на узком окне они переносятся,
+                // а не обрезаются правым краем.
+                ui.horizontal_wrapped(|ui| {
                     for (candidate, label) in SettingsTab::ALL {
                         if theme::tab(ui, label, tab == candidate) {
                             tab = candidate;
@@ -47,6 +50,7 @@ impl TranslatorApp {
                             self.settings_proxy(ui, cfg);
                         }
                         SettingsTab::Hotkeys => self.settings_hotkeys(ui, cfg),
+                        SettingsTab::ResultWindow => self.settings_result_window(ui, cfg),
                         SettingsTab::System => self.settings_system(ui, ctx, cfg),
                     }
                 });
@@ -593,8 +597,9 @@ impl TranslatorApp {
 }
 
 impl TranslatorApp {
-    /// Вкладка «Система»: автозапуск демона (systemd --user), окно результата,
-    /// пути, выход.
+    /// Вкладка «Система»: автозапуск демона (systemd --user), пути, выход.
+    /// Настройки окна перевода живут на отдельной вкладке «Окно перевода»
+    /// (0.97.2).
     fn settings_system(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, cfg: &Config) {
         theme::group_box(ui, "Автозапуск и трей", |ui| {
             let mut installed = crate::autostart::is_installed();
@@ -654,107 +659,6 @@ impl TranslatorApp {
             .changed()
             {
                 self.save_ui(|c| c.auto_copy_result = auto_copy);
-            }
-        });
-
-        // Окно результата: классический Win2000 или игровой HUD.
-        theme::group_box(ui, "Окно результата перевода", |ui| {
-            let game_mode = cfg.ui.result_window_game_mode;
-            ui.label("Режим окна «MST — перевод»:");
-            let mut pick_game = game_mode;
-            if theme::tooltip(
-                theme::radio(ui, !game_mode, "Классический (окно Windows 2000)"),
-                "Синий заголовок, 3D-рамка, кнопки _ □ × и нижняя панель \
-                 «Копировать | - 100% +»",
-            )
-            .clicked()
-            {
-                pick_game = false;
-            }
-            if theme::tooltip(
-                theme::radio(ui, game_mode, "Игровой (без рамок, сквозной клик)"),
-                "Минималистичный полупрозрачный HUD поверх игры: без заголовка и \
-                 толстых рамок, клики мыши проходят сквозь окно",
-            )
-            .clicked()
-            {
-                pick_game = true;
-            }
-            if pick_game != game_mode {
-                self.save_ui(|c| {
-                    c.result_window_game_mode = pick_game;
-                    // Игровой HUD по умолчанию полупрозрачный (80 %).
-                    if pick_game && (c.translation_window_opacity - 1.0).abs() < 1e-3 {
-                        c.translation_window_opacity = GAME_MODE_DEFAULT_OPACITY;
-                    }
-                    // Сквозной клик включается только вручную (0.95.7): при входе
-                    // в игровой режим окно сначала можно перетащить и растянуть,
-                    // а затем нажать «Закрепить» на козырьке.
-                    if pick_game {
-                        c.result_window_passthrough = false;
-                    }
-                });
-                self.shared.set_status(if pick_game {
-                    "Окно перевода: игровой режим — перетащите окно за козырёк и нажмите «Закрепить»"
-                } else {
-                    "Окно перевода: классический режим Windows 2000"
-                });
-            }
-            let mut passthrough = cfg.ui.result_window_passthrough;
-            if theme::tooltip(
-                theme::checkbox(
-                    ui,
-                    &mut passthrough,
-                    "Сквозной клик в игровом режиме",
-                ),
-                "Клики и движения мыши проходят сквозь окно перевода прямо в игру. \
-                 Включается только вручную — кнопкой «Закрепить» на козырьке, этой \
-                 галочкой, кнопкой в верхней панели или пунктом трея; без пробела \
-                 и автотаймеров",
-            )
-            .changed()
-            {
-                self.save_ui(|c| c.result_window_passthrough = passthrough);
-            }
-            // Прозрачность окна результата: ползунок 20–100 %.
-            ui.horizontal(|ui| {
-                ui.label("Прозрачность:");
-                let mut percent = (clamp_opacity(cfg.ui.translation_window_opacity) * 100.0)
-                    .round();
-                if theme::tooltip(
-                    theme::trackbar(
-                        ui,
-                        "cfg-result-opacity",
-                        170.0,
-                        &mut percent,
-                        (20.0, 100.0),
-                        5.0,
-                    ),
-                    "Прозрачность окна результата перевода: 20 % (почти невидимое) — \
-                     100 % (непрозрачное)",
-                )
-                .changed()
-                {
-                    self.save_ui(|c| c.translation_window_opacity = percent / 100.0);
-                }
-                ui.label(format!("{percent:.0}%"));
-            });
-            ui.label(if game_mode {
-                "Игровой режим: HUD без заголовка и рамок, текст поверх любой сцены; \
-                 сквозной клик включается вручную — кнопкой «Закрепить» на козырьке, \
-                 кнопкой в верхней панели или пунктом трея."
-            } else {
-                "Классический режим: окно Windows 2000 с заголовком, рамкой и нижней панелью."
-            });
-            // Ограничение Wayland: позицию окна клиент не знает и не задаёт
-            //.
-            if crate::translation_window::is_wayland() {
-                ui.add(egui::Label::new(
-                    "Wayland: позиция окна перевода не сохраняется — задайте правило окна \
-                     KWin (Системные настройки → Правила окон → «MST — перевод» → \
-                     «Положение» → «Применить сначала»).",
-                )
-                .wrap());
             }
         });
 
@@ -860,6 +764,411 @@ mod tests {
         assert_eq!(names.len(), HOTKEY_PRESETS.len(), "пресеты повторяются");
         assert!(HOTKEY_PRESETS.contains(&"Alt+Q"));
         assert!(HOTKEY_PRESETS.contains(&"Print"));
+    }
+}
+
+
+impl TranslatorApp {
+    /// Вкладка «Окно перевода» (0.97.2): режим окна `MST — перевод`, шрифт,
+    /// размер, жирность, цвета текста и подложки, прозрачность, отступы и
+    /// живой предпросмотр.
+    ///
+    /// Все значения сохраняются в `~/.config/mst/config.json`
+    /// (`ui.translation_window_*`): окно перевода — отдельный процесс, поэтому
+    /// оно подхватывает изменения по `mtime` конфигурации без перезапуска.
+    fn settings_result_window(&mut self, ui: &mut egui::Ui, cfg: &Config) {
+        self.result_window_mode_group(ui, cfg);
+        self.result_window_font_group(ui, cfg);
+        self.result_window_color_group(ui, cfg);
+    }
+}
+
+
+impl TranslatorApp {
+    /// Группа «Режим и поведение»: режим окна, «поверх всех окон», автопоказ,
+    /// сквозной клик и прозрачность.
+    fn result_window_mode_group(&mut self, ui: &mut egui::Ui, cfg: &Config) {
+        theme::group_box(ui, "Режим и поведение", |ui| {
+            let game_mode = cfg.ui.result_window_game_mode;
+            ui.label("Режим окна «MST — перевод»:");
+            let mut pick_game = game_mode;
+            if theme::tooltip(
+                theme::radio(ui, !game_mode, "Классический (окно Windows 2000)"),
+                "Синий заголовок, 3D-рамка, кнопки _ □ × и нижняя панель \
+                 «Копировать | - 100% +»",
+            )
+            .clicked()
+            {
+                pick_game = false;
+            }
+            if theme::tooltip(
+                theme::radio(ui, game_mode, "Игровой (без рамок, сквозной клик)"),
+                "Минималистичный полупрозрачный HUD поверх игры: без заголовка и \
+                 толстых рамок, клики мыши проходят сквозь окно",
+            )
+            .clicked()
+            {
+                pick_game = true;
+            }
+            if pick_game != game_mode {
+                self.save_ui(|c| {
+                    c.result_window_game_mode = pick_game;
+                    // Игровой HUD по умолчанию полупрозрачный (80 %).
+                    if pick_game && (c.translation_window_opacity - 1.0).abs() < 1e-3 {
+                        c.translation_window_opacity = GAME_MODE_DEFAULT_OPACITY;
+                    }
+                    // Сквозной клик включается только вручную (0.95.7).
+                    if pick_game {
+                        c.result_window_passthrough = false;
+                    }
+                });
+                self.shared.set_status(if pick_game {
+                    "Окно перевода: игровой режим — перетащите окно за козырёк и нажмите «Закрепить»"
+                } else {
+                    "Окно перевода: классический режим Windows 2000"
+                });
+            }
+            // «Держать поверх всех окон» (0.97.2): окно перевода подтверждает
+            // уровень AlwaysOnTop при первом кадре, при получении фокуса и при
+            // смене режима, поэтому не уходит под игру или браузер.
+            let mut on_top = cfg.ui.translation_window_on_top;
+            if theme::tooltip(
+                theme::checkbox(ui, &mut on_top, "Держать окно перевода поверх всех окон"),
+                "Окно «MST — перевод» постоянно подтверждает уровень AlwaysOnTop \
+                 (первый кадр, фокус, смена режима) — оно не уходит под игру или браузер",
+            )
+            .changed()
+            {
+                self.save_ui(|c| c.translation_window_on_top = on_top);
+                self.shared.set_status(if on_top {
+                    "Окно перевода: всегда поверх всех окон"
+                } else {
+                    "Окно перевода: обычный уровень окна"
+                });
+            }
+            let mut open = cfg.ui.translation_window;
+            if theme::tooltip(
+                theme::checkbox(ui, &mut open, "Открывать автоматически при новом переводе"),
+                "Показывать окно «MST — перевод» сразу после готового перевода области",
+            )
+            .changed()
+            {
+                self.save_ui(|c| c.translation_window = open);
+            }
+            let mut passthrough = cfg.ui.result_window_passthrough;
+            if theme::tooltip(
+                theme::checkbox(ui, &mut passthrough, "Сквозной клик в игровом режиме"),
+                "Клики и движения мыши проходят сквозь окно перевода прямо в игру. \
+                 Включается только вручную — кнопкой «Закрепить» на козырьке, этой \
+                 галочкой, кнопкой в верхней панели или пунктом трея; без пробела \
+                 и автотаймеров",
+            )
+            .changed()
+            {
+                self.save_ui(|c| c.result_window_passthrough = passthrough);
+            }
+            // Прозрачность окна: ползунок 20–100 %.
+            ui.horizontal(|ui| {
+                ui.label("Прозрачность окна:");
+                let mut percent =
+                    (clamp_opacity(cfg.ui.translation_window_opacity) * 100.0).round();
+                if theme::tooltip(
+                    theme::trackbar(
+                        ui,
+                        "cfg-result-opacity",
+                        170.0,
+                        &mut percent,
+                        (20.0, 100.0),
+                        5.0,
+                    ),
+                    "Прозрачность окна перевода: 20 % (почти невидимое) — \
+                     100 % (непрозрачное)",
+                )
+                .changed()
+                {
+                    self.save_ui(|c| c.translation_window_opacity = percent / 100.0);
+                }
+                ui.label(format!("{percent:.0}%"));
+            });
+            ui.label(if game_mode {
+                "Игровой режим: HUD без заголовка и рамок, текст поверх любой сцены; \
+                 сквозной клик включается вручную — кнопкой «Закрепить» на козырьке, \
+                 кнопкой в верхней панели или пунктом трея."
+            } else {
+                "Классический режим: окно Windows 2000 с заголовком, рамкой и нижней панелью."
+            });
+            // Ограничение Wayland: позицию окна клиент не знает и не задаёт.
+            if crate::translation_window::is_wayland() {
+                ui.add(egui::Label::new(
+                    "Wayland: позиция окна перевода не сохраняется — задайте правило окна \
+                     KWin (Системные настройки → Правила окна → «MST — перевод» → \
+                     «Положение» → «Применить сначала»).",
+                )
+                .wrap());
+            }
+        });
+    }
+}
+
+
+impl TranslatorApp {
+    /// Группа «Шрифт и текст»: шрифт (Wine Tahoma / моноширинный / свой
+    /// `.ttf`/`.otf`), размер 10–36 px, жирность и отступы 2–24 px (0.97.2).
+    fn result_window_font_group(&mut self, ui: &mut egui::Ui, cfg: &Config) {
+        theme::group_box(ui, "Шрифт и текст", |ui| {
+            let family = cfg.ui.translation_window_font_family.trim().to_string();
+            let custom = crate::translation_window::is_font_file(&family);
+            ui.horizontal(|ui| {
+                ui.label("Шрифт:");
+                let current = if custom {
+                    "Свой шрифт (.ttf/.otf)"
+                } else {
+                    theme::label_for(&family, &crate::translation_window::RESULT_FONT_OPTIONS)
+                };
+                if let Some(id) = theme::combo(
+                    ui,
+                    "cfg-result-font",
+                    250.0,
+                    current,
+                    &crate::translation_window::RESULT_FONT_OPTIONS,
+                ) {
+                    let label =
+                        theme::label_for(id, &crate::translation_window::RESULT_FONT_OPTIONS);
+                    self.save_ui(|c| c.translation_window_font_family = id.to_string());
+                    self.shared
+                        .set_status(format!("Шрифт окна перевода: {label}"));
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Свой шрифт (.ttf/.otf):");
+                let mut path = if custom { family.clone() } else { String::new() };
+                if theme::text_edit(ui, &mut path, 240.0, false, "/usr/share/fonts/…/font.ttf")
+                    .changed()
+                {
+                    let value = if path.trim().is_empty() {
+                        config::DEFAULT_RESULT_FONT_FAMILY.to_string()
+                    } else {
+                        path.trim().to_string()
+                    };
+                    self.save_ui(move |c| c.translation_window_font_family = value);
+                }
+            });
+            ui.label(
+                "Путь к любому .ttf/.otf-файлу: шрифт загружается в окно перевода \
+                 автоматически (кириллица должна быть в самом файле).",
+            );
+            // Размер шрифта: ползунок 10–36 px и кнопки `-` / `+`.
+            ui.horizontal(|ui| {
+                ui.label("Размер шрифта:");
+                let mut size = cfg.ui.result_font_size();
+                let mut changed = theme::trackbar(
+                    ui,
+                    "cfg-result-font-size",
+                    150.0,
+                    &mut size,
+                    config::RESULT_FONT_SIZE_RANGE,
+                    1.0,
+                )
+                .changed();
+                if theme::tooltip(
+                    theme::button(ui, "-"),
+                    "Уменьшить шрифт перевода на 1 px",
+                )
+                .clicked()
+                {
+                    size = (size - 1.0).max(config::RESULT_FONT_SIZE_RANGE.0);
+                    changed = true;
+                }
+                if theme::tooltip(
+                    theme::button(ui, "+"),
+                    "Увеличить шрифт перевода на 1 px",
+                )
+                .clicked()
+                {
+                    size = (size + 1.0).min(config::RESULT_FONT_SIZE_RANGE.1);
+                    changed = true;
+                }
+                if changed {
+                    let size = config::clamp_result_font_size(size);
+                    self.save_ui(move |c| c.translation_window_font_size = size);
+                }
+                ui.label(format!(
+                    "{:.0} px",
+                    config::clamp_result_font_size(size)
+                ));
+            });
+            let mut bold = cfg.ui.translation_window_bold;
+            if theme::tooltip(
+                theme::checkbox(ui, &mut bold, "Жирный шрифт"),
+                "Жирное начертание перевода — лучше читается поверх светлых игровых сцен",
+            )
+            .changed()
+            {
+                self.save_ui(|c| c.translation_window_bold = bold);
+            }
+            // Отступы текста от краёв окна: 2–24 px.
+            ui.horizontal(|ui| {
+                ui.label("Отступы текста:");
+                let mut padding = cfg.ui.result_padding();
+                if theme::trackbar(
+                    ui,
+                    "cfg-result-padding",
+                    150.0,
+                    &mut padding,
+                    config::RESULT_PADDING_RANGE,
+                    1.0,
+                )
+                .changed()
+                {
+                    let padding = config::clamp_result_padding(padding);
+                    self.save_ui(move |c| c.translation_window_padding = padding);
+                }
+                ui.label(format!(
+                    "{:.0} px",
+                    config::clamp_result_padding(padding)
+                ));
+            });
+        });
+    }
+}
+
+
+impl TranslatorApp {
+    /// Группа «Цвета и предпросмотр»: пресеты и палитра цвета текста и
+    /// подложки HUD, живой предпросмотр и сброс оформления (0.97.2).
+    fn result_window_color_group(&mut self, ui: &mut egui::Ui, cfg: &Config) {
+        theme::group_box(ui, "Цвета и предпросмотр", |ui| {
+            let game_mode = cfg.ui.result_window_game_mode;
+            ui.label(if game_mode {
+                "Цвет текста (игровой HUD):"
+            } else {
+                "Цвет текста (классическое окно):"
+            });
+            ui.horizontal_wrapped(|ui| {
+                for (name, rgba) in crate::translation_window::RESULT_TEXT_PRESETS {
+                    if theme::tooltip(
+                        theme::button(ui, name),
+                        format!("Быстрый цвет текста: {name}"),
+                    )
+                    .clicked()
+                    {
+                        self.save_ui(move |c| {
+                            if c.result_window_game_mode {
+                                c.translation_window_text_color = rgba;
+                            } else {
+                                c.translation_window_classic_text_color = rgba;
+                            }
+                        });
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Палитра текста:");
+                let current = if game_mode {
+                    cfg.ui.translation_window_text_color
+                } else {
+                    cfg.ui.translation_window_classic_text_color
+                };
+                let mut color = crate::translation_window::rgba_to_color(current);
+                if ui.color_edit_button_srgba(&mut color).changed() {
+                    let rgba = color.to_array();
+                    self.save_ui(move |c| {
+                        if c.result_window_game_mode {
+                            c.translation_window_text_color = rgba;
+                        } else {
+                            c.translation_window_classic_text_color = rgba;
+                        }
+                    });
+                }
+            });
+            ui.label("Цвет подложки игрового HUD:");
+            ui.horizontal_wrapped(|ui| {
+                for (name, rgba) in crate::translation_window::RESULT_BG_PRESETS {
+                    if theme::tooltip(
+                        theme::button(ui, name),
+                        format!("Цвет подложки HUD: {name}"),
+                    )
+                    .clicked()
+                    {
+                        self.save_ui(move |c| c.translation_window_bg_color = rgba);
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Палитра подложки:");
+                let mut color = crate::translation_window::rgba_to_color(
+                    cfg.ui.translation_window_bg_color,
+                );
+                if ui.color_edit_button_srgba(&mut color).changed() {
+                    let rgba = color.to_array();
+                    self.save_ui(move |c| c.translation_window_bg_color = rgba);
+                }
+            });
+            self.result_window_preview(ui, cfg);
+            if theme::tooltip(
+                theme::button(ui, "Сбросить оформление по умолчанию"),
+                "Вернуть шрифт Wine Tahoma 15 px, светлый текст HUD, чёрный текст \
+                 классического окна, тёмную подложку и отступы 8 px",
+            )
+            .clicked()
+            {
+                self.save_ui(|c| {
+                    c.translation_window_font_family =
+                        config::DEFAULT_RESULT_FONT_FAMILY.to_string();
+                    c.translation_window_font_size = config::DEFAULT_RESULT_FONT_SIZE;
+                    c.translation_window_bold = false;
+                    c.translation_window_text_color = config::DEFAULT_RESULT_TEXT_COLOR;
+                    c.translation_window_classic_text_color =
+                        config::DEFAULT_RESULT_CLASSIC_TEXT_COLOR;
+                    c.translation_window_bg_color = config::DEFAULT_RESULT_BG_COLOR;
+                    c.translation_window_padding = config::DEFAULT_RESULT_PADDING;
+                });
+                self.shared
+                    .set_status("Оформление окна перевода сброшено по умолчанию");
+            }
+        });
+    }
+}
+
+
+impl TranslatorApp {
+    /// Компактный живой предпросмотр: фон, отступы, шрифт, размер, жирность и
+    /// цвет текста ровно такие, как в окне `MST — перевод` (0.97.2).
+    fn result_window_preview(&self, ui: &mut egui::Ui, cfg: &Config) {
+        theme::group_box(ui, "Живой предпросмотр", |ui| {
+            let game_mode = cfg.ui.result_window_game_mode;
+            let style =
+                crate::translation_window::result_text_style(ui.ctx(), &cfg.ui, game_mode);
+            let background = if game_mode {
+                theme::with_alpha(
+                    crate::translation_window::rgba_to_color(
+                        cfg.ui.translation_window_bg_color,
+                    ),
+                    clamp_opacity(cfg.ui.translation_window_opacity),
+                )
+            } else {
+                theme::FIELD_BG
+            };
+            let width = ui.available_width().max(200.0);
+            let height = (style.font.size * 3.2).max(56.0);
+            let (rect, _) =
+                ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+            let painter = ui.painter();
+            painter.rect_filled(rect, egui::CornerRadius::ZERO, background);
+            painter.rect_stroke(
+                rect,
+                egui::CornerRadius::ZERO,
+                egui::Stroke::new(1.0, theme::BEVEL_DARK),
+                egui::StrokeKind::Inside,
+            );
+            let inner = rect.shrink(style.padding);
+            crate::translation_window::paint_result_text_in(
+                painter,
+                inner,
+                crate::translation_window::RESULT_PREVIEW_SAMPLE,
+                &style,
+            );
+        });
     }
 }
 
